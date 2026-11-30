@@ -10,8 +10,9 @@ mod raw_body;
 mod websocket;
 mod xai;
 mod xai_save;
-use fixture::Fixture;
+use fixture::{Fixture, OPENAI_STANDARD_COST_TICKS};
 use gateway_core::{engine::ExecutionOutcome, upstream::UpstreamSendState};
+use serde_json::json;
 use std::{sync::atomic::Ordering, time::Duration};
 
 #[tokio::test]
@@ -19,8 +20,19 @@ async fn real_core_openai_and_sdk_adapter_preserve_scope_observed_tier_and_singl
     let Some(f) = Fixture::new().await else {
         return;
     };
-    for (index, mode) in ["http", "http-stream"].into_iter().enumerate() {
-        let mut started = f.start(mode).await;
+    let cases = [
+        ("http", "default", OPENAI_STANDARD_COST_TICKS),
+        ("http-stream", "priority", 2 * OPENAI_STANDARD_COST_TICKS),
+        ("http-stream", "ultrafast", 6 * OPENAI_STANDARD_COST_TICKS),
+    ];
+    for (index, (mode, tier, cost)) in cases.into_iter().enumerate() {
+        let mut started = f
+            .start_with_fields(
+                mode,
+                json!({"service_tier": tier}).as_object().unwrap().clone(),
+                None,
+            )
+            .await;
         assert_eq!(f.server.requests.lock().unwrap().len(), index);
         let events = started.session.collect_uncommitted().await.unwrap();
         assert_eq!(events.len(), 2);
@@ -41,10 +53,10 @@ async fn real_core_openai_and_sdk_adapter_preserve_scope_observed_tier_and_singl
         assert_eq!(row.usage.input_tokens, Some(10));
         assert_eq!(row.usage.output_tokens, Some(2));
         assert_eq!(row.service_tier.as_deref(), Some("priority"));
-        assert_eq!(row.cost.total().unwrap().amount().scaled(), 420_000);
+        assert_eq!(row.cost.total().unwrap().amount().scaled(), cost);
         assert_eq!(
             f.core.charges.lock().unwrap()[index].amount_usd.scaled(),
-            420_000
+            cost
         );
         assert_eq!(
             f.core.charges.lock().unwrap()[index].request_id,
@@ -57,11 +69,11 @@ async fn real_core_openai_and_sdk_adapter_preserve_scope_observed_tier_and_singl
         assert!(!requests[index].contains("fixture-forbidden-secret"));
         assert!(!requests[index].contains("cookie:"));
     }
-    assert_eq!(f.core.requests.lock().unwrap().len(), 2);
-    assert_eq!(f.core.attempts.lock().unwrap().len(), 2);
+    assert_eq!(f.core.requests.lock().unwrap().len(), cases.len());
+    assert_eq!(f.core.attempts.lock().unwrap().len(), cases.len());
     assert_eq!(
         f.core.commits.load(Ordering::SeqCst),
-        2,
+        cases.len(),
         "each buffered JSON response commits once"
     );
     f.close().await;
@@ -84,10 +96,13 @@ async fn real_core_adapter_tail_fault_keeps_native_metering_and_never_replays_se
         assert_eq!(rows[0].outcome, ExecutionOutcome::Failed);
         assert_eq!(rows[0].send_state, UpstreamSendState::Sent);
         assert_eq!(rows[0].attempt_count, 1);
-        assert_eq!(rows[0].cost.total().unwrap().amount().scaled(), 420_000);
+        assert_eq!(
+            rows[0].cost.total().unwrap().amount().scaled(),
+            OPENAI_STANDARD_COST_TICKS
+        );
         assert_eq!(
             f.core.charges.lock().unwrap()[0].amount_usd.scaled(),
-            420_000
+            OPENAI_STANDARD_COST_TICKS
         );
         assert_eq!(f.server.requests.lock().unwrap().len(), 1);
     }

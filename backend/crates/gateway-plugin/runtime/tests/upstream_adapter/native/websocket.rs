@@ -1,4 +1,7 @@
-use super::{continuation::assert_replay_required, fixture::Fixture};
+use super::{
+    continuation::assert_replay_required,
+    fixture::{Fixture, OPENAI_STANDARD_COST_TICKS},
+};
 use futures::{SinkExt, StreamExt};
 use gateway_core::{
     engine::{
@@ -339,7 +342,7 @@ async fn real_core_websocket_adapters_reuse_original_connection_without_idle_acc
                     .iter()
                     .all(|c| c.amount_usd.scaled()
                         == if provider == "openai" {
-                            420_000
+                            OPENAI_STANDARD_COST_TICKS
                         } else {
                             570_000
                         })

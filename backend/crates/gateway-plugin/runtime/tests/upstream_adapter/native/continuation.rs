@@ -1,4 +1,4 @@
-use super::fixture::Fixture;
+use super::fixture::{Fixture, OPENAI_STANDARD_COST_TICKS};
 use gateway_core::{
     engine::{
         ExecutionOutcome,
@@ -67,7 +67,7 @@ async fn real_core_native_adapter_continuation_roundtrips_through_original_redis
                 .iter()
                 .all(|charge| charge.amount_usd.scaled()
                     == if provider == "openai" {
-                        420_000
+                        OPENAI_STANDARD_COST_TICKS
                     } else {
                         570_000
                     })

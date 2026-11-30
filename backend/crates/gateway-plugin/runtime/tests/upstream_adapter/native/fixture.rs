@@ -32,6 +32,8 @@ use std::{
     time::Duration,
 };
 
+pub(super) const OPENAI_STANDARD_COST_TICKS: u128 = 210_000;
+
 pub(super) struct Fixture {
     pub manager: PluginManager,
     pub installed: PluginView,
@@ -82,9 +84,8 @@ fn snapshot(
         )
         .unwrap(),
     ));
-    // The original pricing owner applies the local 1.5x multiplier. OpenAI Fast
-    // derives 2x Standard (420_000 ticks); xAI keeps its explicit Fast rate
-    // (570_000 ticks). The legacy OpenAI Fast override must not win.
+    // The local 1.5x multiplier gives 210_000 ticks for OpenAI Standard.
+    // OpenAI speed tiers derive from Standard; xAI retains its explicit Fast rate.
     let price: ModelPriceOverride = serde_json::from_value(json!({"multiplierBps":15000,"bands":{
         "standard":{"input":"1","output":"2","cacheRead":"0","cacheWrite":"0"},
         "fast":{"input":"3","output":"4","cacheRead":"0","cacheWrite":"0"}
