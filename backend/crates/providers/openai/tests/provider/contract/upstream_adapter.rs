@@ -169,6 +169,61 @@ async fn upstream_adapter_uses_selected_account_frozen_model_and_local_tier_bill
     assert_eq!(failure.send_state(), UpstreamSendState::NotSent);
 }
 #[tokio::test]
+async fn upstream_adapter_bills_openai_protocol_using_the_requested_tier() {
+    use gateway_protocol::openai::events::TokenUsage;
+    use provider_openai::transport::usage::{OpenAiBillingUsage, openai_billing_breakdown};
+
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_provider_contract").await;
+    let provider = provider(&store);
+    let usage = Usage {
+        input_tokens: Some(100),
+        output_tokens: Some(10),
+        ..Usage::default()
+    };
+    let billing_usage = OpenAiBillingUsage::from(TokenUsage {
+        input_tokens: 100,
+        output_tokens: 10,
+        ..TokenUsage::default()
+    });
+    for requested in [Some("priority"), Some("ultrafast"), None] {
+        let adapter = Arc::new(Adapter::default());
+        let plan = Arc::new(Plan {
+            adapter: adapter.clone(),
+            cancellation: CancellationToken::new(),
+            reject: false,
+        });
+        let mut body = Map::from_iter([
+            ("model".to_owned(), json!("gpt-5.4")),
+            ("input".to_owned(), json!("hello")),
+        ]);
+        if let Some(requested) = requested {
+            body.insert("service_tier".to_owned(), json!(requested));
+        }
+        let operation = Operation::Generate(GenerateRequest::from_protocol_payload(
+            ProtocolPayload::json_object("openai", body).unwrap(),
+        ));
+        let mut output = provider
+            .execute(planned_request("openai", operation), adapter_context(plan))
+            .await
+            .unwrap();
+        assert!(output.next().await.unwrap().is_err());
+        let invocation = adapter.invocation.lock().unwrap().take().unwrap();
+        let expected = openai_billing_breakdown("gpt-5.4", billing_usage, requested)
+            .unwrap()
+            .calculated_cost();
+
+        for observed in [None, Some("default"), Some("auto"), Some("priority")] {
+            assert_eq!(
+                invocation.account.calculate_cost(observed, &usage),
+                Some(expected.clone()),
+                "requested={requested:?}, observed={observed:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn upstream_adapter_revocation_before_poll_never_invokes_plugin() {
     let store = Arc::new(MemoryAccountStore::default());
     create_account(&store, "acct_provider_contract").await;

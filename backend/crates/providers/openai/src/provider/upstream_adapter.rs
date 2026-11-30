@@ -74,16 +74,14 @@ impl CodexProvider {
         };
         let account_selection_wait_ms =
             u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let requested_service_tier = match &operation {
-            Operation::Generate(generate)
-                if generate.protocol_payload().protocol() == PROVIDER_NAME =>
-            {
+        // A native request without an explicit tier still uses Standard pricing.
+        let requested_service_tier = (generate.protocol_payload().protocol() == PROVIDER_NAME)
+            .then(|| {
                 let request =
                     CodexResponsesRequest::from_body(generate.protocol_payload().body().clone());
                 normalize_service_tier(request.service_tier())
-            }
-            _ => None,
-        };
+                    .unwrap_or_else(|| "default".to_owned())
+            });
         let lease = Arc::new(lease);
         let metadata = ProviderCallMetadata::new(
             ProviderKind::new(PROVIDER_NAME).map_err(|_| {
@@ -179,7 +177,7 @@ impl UpstreamAccountConnection for SelectedConnection {
     }
 
     fn calculate_cost(&self, tier: Option<&str>, usage: &Usage) -> Option<CalculatedCost> {
-        // Preserve local native billing: observed tier overrides request tier; model stays frozen.
+        // Native OpenAI pricing follows the request. Opaque adapter protocols can report a tier.
         let usage = gateway_protocol::openai::events::TokenUsage {
             input_tokens: usage.input_tokens?,
             output_tokens: usage.output_tokens?,
@@ -192,9 +190,7 @@ impl UpstreamAccountConnection for SelectedConnection {
         openai_billing_breakdown_with_override(
             self.model.as_str(),
             OpenAiBillingUsage::from(usage),
-            normalize_service_tier(tier)
-                .as_deref()
-                .or(self.requested_service_tier.as_deref()),
+            self.requested_service_tier.as_deref().or(tier),
             self.context
                 .pricing()
                 .get(PROVIDER_NAME)
