@@ -115,32 +115,58 @@ fn image_and_subagent_policy_applies_before_admission_and_after_attempt_middlewa
             Arc::new(UnusedContinuation),
             Arc::new(RecordingClientApiKeyUsage::default()),
         );
+        let client = service.authenticate("sk_start_test").unwrap();
+        for body in [
+            json!({"client_metadata":{"x-openai-subagent":"guardian"}}),
+            json!({"input":[{"type":"function_call","name":"spawn_agent"}]}),
+        ] {
+            let payload =
+                ProtocolPayload::json_object("openai", body.as_object().unwrap().clone()).unwrap();
+            let operation = Operation::Generate(GenerateRequest::from_protocol_payload(payload));
+            client.check_group_permissions(&operation).unwrap();
+        }
         for transport in [ClientTransport::HttpJson, ClientTransport::WebSocket] {
-            for (body, code) in [
+            for (body, context, code) in [
                 (
                     json!({"model":"gpt-start","input":"hello","tools":[{"type":"image_generation"}]}),
+                    json!({}),
                     "image_generation_disabled",
                 ),
                 (
                     json!({"model":"gpt-start","input":[{"type":"additional_tools","tools":[{"type":"image_generation"}]}]}),
+                    json!({}),
                     "image_generation_disabled",
                 ),
                 (
                     json!({"model":"gpt-start","input":"hello","tool_choice":{"type":"allowed_tools","tools":[{"type":"image_generation"}]}}),
+                    json!({}),
                     "image_generation_disabled",
                 ),
                 (
                     json!({"model":"gpt-start","input":"hello","tool_choice":{"type":"image_generation"}}),
+                    json!({}),
                     "image_generation_disabled",
                 ),
                 (
                     json!({"model":"gpt-start","input":"hello","client_metadata":{"x-openai-subagent":"collab_spawn"}}),
+                    json!({}),
+                    "subagents_disabled",
+                ),
+                (
+                    json!({"model":"gpt-start","input":"hello"}),
+                    json!({"subagent":"thread_spawn"}),
+                    "subagents_disabled",
+                ),
+                (
+                    json!({"model":"gpt-start","input":"hello"}),
+                    json!({"turn_metadata":r#"{"subagent_kind":"thread_spawn"}"#}),
                     "subagents_disabled",
                 ),
             ] {
                 let operation = Operation::Generate(GenerateRequest::from_protocol_payload(
                     ProtocolPayload::json_object("openai", body.as_object().unwrap().clone())
-                        .unwrap(),
+                        .unwrap()
+                        .with_context(context.as_object().unwrap().clone()),
                 ));
                 let mut denied = request(&service, transport);
                 denied.operation = operation.clone();
