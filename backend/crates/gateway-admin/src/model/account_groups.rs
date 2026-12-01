@@ -3,7 +3,10 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
-use gateway_core::{account::AccountStatusFacts, routing::AccountGroupId};
+use gateway_core::{
+    account::{AccountModelAccess, AccountStatusFacts, FastMode},
+    routing::AccountGroupId,
+};
 
 use super::{PageSize, Revision, observability::DecimalAmount};
 
@@ -118,9 +121,37 @@ pub struct AccountGroupListQuery {
     pub enabled: Option<bool>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountGroupPolicy {
+    pub model_access: AccountModelAccess,
+    pub fast_mode: FastMode,
+    pub allow_image_generation: bool,
+    pub allow_subagents: bool,
+}
+
+impl Default for AccountGroupPolicy {
+    fn default() -> Self {
+        Self {
+            model_access: AccountModelAccess::default(),
+            fast_mode: FastMode::Default,
+            allow_image_generation: true,
+            allow_subagents: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AccountGroupPolicyPatch {
+    pub model_access: Option<AccountModelAccess>,
+    pub fast_mode: Option<FastMode>,
+    pub allow_image_generation: Option<bool>,
+    pub allow_subagents: Option<bool>,
+}
+
 /// Complete account group summary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountGroupRecord {
+    pub policy: AccountGroupPolicy,
     pub budget: gateway_core::engine::budget::ClientBudgetLimits,
     pub model_multipliers: BTreeMap<String, GroupModelMultiplier>,
     pub id: AccountGroupId,
@@ -152,6 +183,7 @@ pub struct AccountGroupPage {
 /// Create an account group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateAccountGroup {
+    pub policy: AccountGroupPolicy,
     pub budget: gateway_core::engine::budget::ClientBudgetLimits,
     pub model_multipliers: BTreeMap<String, GroupModelMultiplier>,
     pub name: String,
@@ -162,6 +194,7 @@ pub struct CreateAccountGroup {
 /// Store-ready create command with a generated stable ID.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewAccountGroup {
+    pub policy: AccountGroupPolicy,
     pub budget: gateway_core::engine::budget::ClientBudgetLimits,
     pub model_multipliers: BTreeMap<String, GroupModelMultiplier>,
     pub id: AccountGroupId,
@@ -173,6 +206,7 @@ pub struct NewAccountGroup {
 /// Update an account group's descriptive fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateAccountGroup {
+    pub policy: AccountGroupPolicyPatch,
     pub budget: gateway_core::engine::budget::ClientBudgetLimits,
     pub model_multipliers: BTreeMap<String, GroupModelMultiplier>,
     pub id: AccountGroupId,

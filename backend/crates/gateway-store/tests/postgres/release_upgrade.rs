@@ -107,6 +107,10 @@ async fn v3_11_4_upgrades_through_production_migrator_without_rewriting_existing
             "sk_uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu"
         );
         assert_eq!(runtime.client_api_keys[0].group_ids.len(), 1);
+        assert_eq!(
+            runtime.account_groups[0].policy,
+            gateway_admin::model::account_groups::AccountGroupPolicy::default(),
+        );
         pool.close().await;
     }
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!("drop database {name}")))

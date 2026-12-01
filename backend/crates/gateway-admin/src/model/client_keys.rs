@@ -184,6 +184,43 @@ pub struct UpdateClientKey {
     pub limits: RateLimits,
 }
 
+/// Selectively update settings on keys owned by the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchUpdateClientKeys {
+    pub ids: Vec<ClientApiKeyId>,
+    pub enabled: Option<bool>,
+    pub group_ids: Option<Vec<AccountGroupId>>,
+    pub max_concurrency: Option<u64>,
+    pub requests_per_minute: Option<u64>,
+}
+
+impl BatchUpdateClientKeys {
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        (1..=1000).contains(&self.ids.len())
+            && self
+                .ids
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                == self.ids.len()
+            && self
+                .group_ids
+                .as_ref()
+                .is_none_or(|groups| groups.len() == 1)
+            && self
+                .max_concurrency
+                .is_none_or(|value| i64::try_from(value).is_ok())
+            && self
+                .requests_per_minute
+                .is_none_or(|value| i64::try_from(value).is_ok())
+            && (self.enabled.is_some()
+                || self.group_ids.is_some()
+                || self.max_concurrency.is_some()
+                || self.requests_per_minute.is_some())
+    }
+}
+
 /// 修改 Client Key 启用状态。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetClientKeyEnabled {

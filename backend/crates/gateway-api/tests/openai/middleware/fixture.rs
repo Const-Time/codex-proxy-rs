@@ -693,6 +693,7 @@ impl PluginProcess for Plugin {
 }
 #[derive(Default)]
 pub(crate) struct Effects {
+    pub(crate) entry_rejections: Mutex<Vec<EntryRejection>>,
     pub(crate) revoke_catalog_before_lookup: Mutex<Option<PluginAccess>>,
     pub(crate) catalog_gate: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     pub(crate) catalog_calls: AtomicUsize,
@@ -778,6 +779,11 @@ impl ClientBudgetPort for Effects {
 }
 #[async_trait]
 impl ExecutionStore for Effects {
+    async fn record_entry_rejection(&self, rejection: EntryRejection) -> Result<(), StoreError> {
+        self.entry_rejections.lock().unwrap().push(rejection);
+        Ok(())
+    }
+
     fn maintain_request(
         &self,
         _: &gateway_core::engine::ModelRequestId,
@@ -1222,6 +1228,62 @@ impl Fixture {
         )
         .await
     }
+
+    pub(crate) async fn with_restricted_group(mode: Mode) -> Self {
+        use gateway_core::{
+            policy::{PlaintextClientApiKey, RateLimits},
+            routing::{ConfigRevision, snapshot::*},
+            settings::SettingsValues,
+        };
+        use std::collections::BTreeMap;
+
+        struct GroupFacts(SnapshotFacts);
+        impl SnapshotStorePort for GroupFacts {
+            fn load_snapshot_facts(
+                &self,
+            ) -> BoxFuture<'_, Result<SnapshotFacts, SnapshotStoreError>> {
+                Box::pin(async { Ok(self.0.clone()) })
+            }
+            fn current_config_revision(
+                &self,
+            ) -> BoxFuture<'_, Result<ConfigRevision, SnapshotStoreError>> {
+                Box::pin(async { Ok(self.0.config_revision()) })
+            }
+        }
+
+        let fixture = Self::new(mode, true).await;
+        let revision = ConfigRevision::new(2).unwrap();
+        let group = AccountGroupId::new("grp_00000000000000000000000000000001").unwrap();
+        let account = ProviderAccountId::new("acct_api_test").unwrap();
+        let facts = SnapshotFacts::new(
+            revision,
+            revision,
+            SettingsValues::new(3, 0, "smart", BTreeMap::new(), None, None),
+            vec![SnapshotClientPolicyFacts::new(
+                ClientApiKeyId::new("key_api_test").unwrap(),
+                PlaintextClientApiKey::new("sk_middleware").unwrap(),
+                vec![group.clone()],
+                RateLimits::unlimited(),
+            )],
+            vec![
+                SnapshotAccountGroupFacts::new(group.clone(), "Restricted".into(), true)
+                    .with_image_generation(false)
+                    .with_subagents(false),
+            ],
+            vec![SnapshotProviderAccountFacts::new(account.clone(), "openai")],
+            vec![SnapshotAccountGroupMemberFacts::new(group, account)],
+        );
+        let providers =
+            ProviderRegistry::new([fixture.effects.clone() as Arc<dyn Provider>]).unwrap();
+        let snapshot =
+            RuntimeSnapshotCompiler::new(Arc::new(GroupFacts(facts)), Arc::new(providers))
+                .compile()
+                .await
+                .unwrap();
+        fixture.snapshots.publish(snapshot);
+        fixture
+    }
+
     pub(crate) async fn with_mounts(mode: Mode, mounts: Vec<PluginMiddlewareMount>) -> Self {
         Self::with_features(mode, mounts, &[]).await
     }
@@ -1529,6 +1591,10 @@ struct PostStartExecution {
     effects: Arc<Effects>,
 }
 impl ExecutionService for PostStartExecution {
+    fn record_entry_rejection(&self, rejection: EntryRejection) -> BoxFuture<'_, ()> {
+        self.inner.record_entry_rejection(rejection)
+    }
+
     fn client_model_catalog<'a>(
         &'a self,
         client: &'a AuthenticatedClient,

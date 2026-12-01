@@ -10,8 +10,10 @@ import BaseForm from '@/components/base/BaseForm/index.vue'
 import BaseInput from '@/components/base/BaseInput.vue'
 import BaseModal from '@/components/base/BaseModal/index.vue'
 import BaseSelect from '@/components/base/BaseSelect.vue'
+import BaseSwitch from '@/components/base/BaseSwitch.vue'
 import BaseTextarea from '@/components/base/BaseTextarea.vue'
 import MultiplierScopeSelect from '@/components/MultiplierScopeSelect.vue'
+import AccountModelAccessField from '@/views/accounts/components/AccountModelAccessField.vue'
 import { useGroupModelOptions } from '../composables/useGroupModelOptions'
 import { ACCOUNT_GROUP_COLOR_PRESETS } from '../constants'
 
@@ -26,16 +28,19 @@ const open = defineModel<boolean>({ required: true })
 const form = defineModel<AccountGroupFormValue>('form', { required: true })
 const { options: modelOptions, loading: loadingModels, message: modelMessage, reload: reloadModels } = useGroupModelOptions(open, () => props.group)
 const title = computed(() => props.group ? '编辑分组' : '创建分组')
-const description = computed(() => props.group
-  ? '修改分组名称和用途说明。'
-  : '创建后，可在账号管理中将账号加入这个分组。')
+const fastModeOptions = [
+  { value: 'default', label: '跟随客户端' },
+  { value: 'disabled', label: '禁用 Fast 和 Ultrafast' },
+  { value: 'enabled', label: '强制 Fast' },
+  { value: 'ultrafast', label: '强制 Ultrafast' },
+]
 </script>
 
 <template>
   <BaseModal
     v-model="open"
     :title="title"
-    :description="description"
+    :description="group ? undefined : '创建后，可在账号管理中将账号加入这个分组。'"
     size="md"
     :dismissible="!saving"
   >
@@ -56,6 +61,14 @@ const description = computed(() => props.group
           :disabled="saving"
         />
       </BaseFormItem>
+      <AccountModelAccessField v-model="form.modelAccess" :model-options="modelOptions" :model-options-loading="loadingModels" :disabled="saving" />
+      <BaseFormItem label="Fast 模式">
+        <BaseSelect v-model="form.fastMode" :options="fastModeOptions" :disabled="saving" />
+      </BaseFormItem>
+      <div class="flex flex-wrap gap-x-6 gap-y-3">
+        <BaseSwitch v-model="form.allowImageGeneration" label="允许生成图片" show-label :disabled="saving" />
+        <BaseSwitch v-model="form.allowSubagents" label="允许协作子代理" show-label :disabled="saving" />
+      </div>
       <div class="grid gap-4 sm:grid-cols-2">
         <BaseFormItem label="每用户日限额（USD）">
           <BaseInput v-model="form.dailyLimitUsd" type="number" min="0" step="any" aria-label="每用户日限额" :disabled="saving" />

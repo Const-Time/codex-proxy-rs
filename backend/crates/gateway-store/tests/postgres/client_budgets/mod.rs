@@ -1720,6 +1720,7 @@ async fn group_budget_updates_preserve_usage_and_disable_live_access() {
         .await
         .unwrap();
     let mut update = UpdateAccountGroup {
+        policy: Default::default(),
         model_multipliers: Default::default(),
         id: group_id("key"),
         name: "key".into(),

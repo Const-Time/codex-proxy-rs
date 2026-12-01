@@ -8,6 +8,7 @@ pub mod connection;
 pub mod continuation;
 pub mod coordinator;
 pub mod execution;
+mod group_permissions;
 pub mod middleware;
 pub mod model_routing;
 pub mod nested;

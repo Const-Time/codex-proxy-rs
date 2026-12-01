@@ -5,10 +5,11 @@ use std::fmt;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use gateway_admin::model::client_keys::{
-    ClientKeyCursor, ClientKeyCursorValue as DomainCursorValue, ClientKeyListQuery,
-    ClientKeyMutation, ClientKeyPage, ClientKeyPageSize, ClientKeyRecord, ClientKeySecret,
-    ClientKeySort as DomainSort, ClientKeySortField as DomainSortField, CreateClientKey,
-    CreatedClientKey, DeleteClientKey, SetClientKeyEnabled, SortDirection, UpdateClientKey,
+    BatchUpdateClientKeys, ClientKeyCursor, ClientKeyCursorValue as DomainCursorValue,
+    ClientKeyListQuery, ClientKeyMutation, ClientKeyPage, ClientKeyPageSize, ClientKeyRecord,
+    ClientKeySecret, ClientKeySort as DomainSort, ClientKeySortField as DomainSortField,
+    CreateClientKey, CreatedClientKey, DeleteClientKey, SetClientKeyEnabled, SortDirection,
+    UpdateClientKey,
 };
 use gateway_core::{
     policy::{ClientApiKeyId, RateLimits},
@@ -669,6 +670,10 @@ where
     Router::new()
         .route("/api/admin/client-keys", get(list_client_keys::<S>))
         .route(
+            "/api/admin/client-keys/batch-update",
+            post(batch_update_client_keys::<S>),
+        )
+        .route(
             "/api/admin/client-keys/create",
             post(create_client_key::<S>),
         )
@@ -707,6 +712,80 @@ where
         .map_err(map_service_error)?;
     let data = ClientKeyListData::try_from(result).map_err(|_| AdminError::internal())?;
     Ok(AdminResponse::new(StatusCode::OK, AdminEnvelope::ok(data)))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BatchUpdateClientKeysRequest {
+    ids: Vec<String>,
+    enabled: Option<bool>,
+    group_ids: Option<Vec<String>>,
+    max_concurrency: Option<u64>,
+    requests_per_minute: Option<u64>,
+}
+
+impl BatchUpdateClientKeysRequest {
+    fn into_command(self) -> Result<BatchUpdateClientKeys, WireValidationError> {
+        if !(1..=1000).contains(&self.ids.len()) {
+            return Err(WireValidationError::new("ids"));
+        }
+        if let Some(limit) = self.max_concurrency {
+            validate_limit(limit, "maxConcurrency")?;
+        }
+        if let Some(limit) = self.requests_per_minute {
+            validate_limit(limit, "requestsPerMinute")?;
+        }
+        Ok(BatchUpdateClientKeys {
+            ids: self
+                .ids
+                .into_iter()
+                .map(|id| client_key_id(id, "ids"))
+                .collect::<Result<_, _>>()?,
+            enabled: self.enabled,
+            group_ids: self.group_ids.map(validate_group_ids).transpose()?,
+            max_concurrency: self.max_concurrency,
+            requests_per_minute: self.requests_per_minute,
+        })
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BatchUpdatedClientKeysData {
+    updated: usize,
+    config_revision: u64,
+}
+
+async fn batch_update_client_keys<S>(
+    auth: UserAuth,
+    State(state): State<S>,
+    AdminJson(payload): AdminJson<BatchUpdateClientKeysRequest>,
+) -> Result<impl IntoResponse, AdminError>
+where
+    S: AdminSessionState + Send + Sync,
+{
+    if auth.user.role != gateway_admin::model::users::UserRole::Admin
+        && (payload.max_concurrency.is_some() || payload.requests_per_minute.is_some())
+    {
+        return Err(AdminError::bad_request(
+            "并发和 RPM 由管理员在用户管理中设置",
+        ));
+    }
+    let command = payload.into_command().map_err(map_wire_error)?;
+    let updated = command.ids.len();
+    let config_revision = state
+        .admin_services()
+        .client_keys()
+        .batch_update(&auth.context().mutation_context(), command)
+        .await
+        .map_err(map_service_error)?;
+    Ok(AdminResponse::new(
+        StatusCode::OK,
+        AdminEnvelope::ok(BatchUpdatedClientKeysData {
+            updated,
+            config_revision: config_revision.get(),
+        }),
+    ))
 }
 
 async fn create_client_key<S>(

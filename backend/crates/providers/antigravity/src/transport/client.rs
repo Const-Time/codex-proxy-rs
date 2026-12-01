@@ -74,7 +74,14 @@ pub(crate) struct Model {
 pub enum GenerateMode {
     Json,
     Stream,
+    Chat { stream: bool },
     WebSearch,
+}
+
+impl GenerateMode {
+    pub(crate) fn is_streaming(self) -> bool {
+        matches!(self, Self::Stream | Self::Chat { stream: true })
+    }
 }
 
 impl From<bool> for GenerateMode {
@@ -213,15 +220,38 @@ impl CloudCodeClient {
             request_type: Option<&'static str>,
             #[serde(rename = "enabledCreditTypes", skip_serializing_if = "Option::is_none")]
             enabled_credit_types: Option<[&'static str; 1]>,
-            request: BTreeMap<String, &'a RawValue>,
+            request: &'a RawValue,
         }
-        let mut request = Self::request_body(body)?;
-        if mode == GenerateMode::WebSearch {
-            request
-                .entry("systemInstruction".to_owned())
-                .or_insert(*SEARCH_INSTRUCTION);
+        let invalid_body = |_| unsent(Kind::InvalidRequest);
+        let body: &RawValue = serde_json::from_slice(body).map_err(invalid_body)?;
+        let mut has_instruction = false;
+        let mut request = super::json::edit_object(
+            body,
+            |name, value| {
+                has_instruction |= matches!(name, "systemInstruction" | "system_instruction");
+                match (mode, name) {
+                    (GenerateMode::Json | GenerateMode::Stream, "contents") => {
+                        super::signatures::prepare_contents(value, Some(model))
+                    }
+                    _ => Ok(super::json::Edit::Keep),
+                }
+            },
+            None,
+        )
+        .map_err(invalid_body)?;
+        if mode == GenerateMode::WebSearch && !has_instruction {
+            request = super::json::edit_object(
+                &request,
+                |_, _| Ok(super::json::Edit::Keep),
+                Some(("systemInstruction", *SEARCH_INSTRUCTION)),
+            )
+            .map_err(invalid_body)?;
         }
-        let (send, media) = if mode == GenerateMode::Stream {
+        if matches!(mode, GenerateMode::Json | GenerateMode::Stream) && model.starts_with("claude-")
+        {
+            request = super::tool_ids::repair(request).map_err(invalid_body)?;
+        }
+        let (send, media) = if mode.is_streaming() {
             (
                 self.post("streamGenerateContent", token)
                     .query(&[("alt", "sse")]),
@@ -242,7 +272,7 @@ impl CloudCodeClient {
                 enabled_credit_types: self
                     .use_quota_credits
                     .then_some([super::account::GOOGLE_ONE_AI]),
-                request,
+                request: &request,
             }),
             token,
             media,

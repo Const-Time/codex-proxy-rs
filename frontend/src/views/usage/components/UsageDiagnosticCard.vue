@@ -113,7 +113,7 @@ function diagnosticNameDisplay(name: string) {
   const raw = name.trim() || '未知'
   const full
     = resultDimension.value === 'transport' ? ({ websocket: 'WS', http_sse: 'SSE' }[raw] ?? raw) : raw
-  if (resultDimension.value !== 'model' && resultDimension.value !== 'account' && resultDimension.value !== 'keyModel') {
+  if (resultDimension.value !== 'model' && resultDimension.value !== 'keyModel') {
     return { primary: full, secondary: '', full }
   }
 
@@ -170,7 +170,6 @@ function diagnosticNameDisplay(name: string) {
               class="flex min-w-0 items-center gap-1.25 text-cp-text-secondary"
             >
               <CornerDownRight
-                v-if="resultDimension !== 'account'"
                 class="size-3.25 shrink-0 text-cp-blue-text"
                 stroke-width="2.4"
               />

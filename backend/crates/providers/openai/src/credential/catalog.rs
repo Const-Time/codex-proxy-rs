@@ -385,6 +385,25 @@ impl CodexCredentialCatalogService {
             .map(|models| models.map(<[String]>::to_vec))
     }
 
+    pub(crate) fn account_advertises_tier(
+        &self,
+        account: &ProviderAccount,
+        model: &str,
+        tier: &str,
+    ) -> bool {
+        self.observed_model_support_matching(account, model, |candidate| {
+            candidate.document().protocol() != ANTHROPIC_PROTOCOL
+                && candidate
+                    .capabilities()
+                    .service_tiers()
+                    .iter()
+                    .any(|entry| entry.id() == tier)
+        })
+        .ok()
+        .flatten()
+            == Some(true)
+    }
+
     pub fn observed_model_support(
         &self,
         account: &ProviderAccount,

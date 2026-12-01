@@ -154,6 +154,7 @@ impl AccountGroupService for DefaultAccountGroupService {
             self.store
                 .create_account_group(
                     NewAccountGroup {
+                        policy: command.policy,
                         budget: command.budget,
                         model_multipliers: command.model_multipliers,
                         id,

@@ -151,7 +151,7 @@ const attemptRows = computed<AttemptRow[]>(() =>
     model: attempt.model,
     transport: attempt.transport,
     statusCode: attempt.statusCode,
-    accountLabel: attempt.accountEmail || attempt.accountName || attempt.accountId || '—',
+    accountLabel: attempt.accountName?.trim() || attempt.accountEmail?.trim() || attempt.accountId || '—',
     accountId: attempt.accountId,
     latencyMs: attempt.latencyMs,
   })),

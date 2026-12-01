@@ -9,6 +9,37 @@ const ENDPOINTS: [&str; 3] = [
 ];
 
 #[tokio::test]
+async fn group_permissions_run_before_image_request_middleware() {
+    let fixture = Fixture::with_restricted_group(Mode::ShortCircuitRaw).await;
+    for endpoint in ["/v1/images/generations", "/v1/images/edits"] {
+        let response = fixture.raw_request(endpoint).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response: serde_json::Value = serde_json::from_slice(&bytes(response).await).unwrap();
+        assert_eq!(response["error"]["code"], "image_generation_disabled");
+    }
+    {
+        let entries = fixture.effects.entry_rejections.lock().unwrap();
+        let [generation, edit] = entries.as_slice() else {
+            panic!("expected two entry rejections")
+        };
+        for (entry, endpoint) in [
+            (generation, "/v1/images/generations"),
+            (edit, "/v1/images/edits"),
+        ] {
+            assert_eq!(entry.metadata.endpoint, endpoint);
+            assert_eq!(
+                entry.error.client_error_code(),
+                Some("image_generation_disabled")
+            );
+            assert!(entry.requested_model.is_none());
+        }
+    }
+    assert!(fixture.plugin.seen.lock().unwrap().is_empty());
+    assert_eq!(fixture.effects.calls.load(Ordering::SeqCst), 0);
+    fixture.manager.shutdown().await;
+}
+
+#[tokio::test]
 async fn model_routing_preserves_fixed_provider_endpoints() {
     for endpoint in ENDPOINTS {
         let f = Fixture::with_router().await;

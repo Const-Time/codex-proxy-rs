@@ -470,6 +470,7 @@ async fn official_and_rebuilt_workbench_execute_native_models_and_scoped_affinit
                 .update(
                     &actor(),
                     UpdateAccountGroup {
+                        policy: Default::default(),
                         id: AccountGroupId::new(group.id.clone()).unwrap(),
                         name: group.name.clone(),
                         description: None,

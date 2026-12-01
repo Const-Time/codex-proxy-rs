@@ -5935,19 +5935,116 @@ async fn completed_response_persists_session_affinity_before_stream_consumer_sto
 
 #[tokio::test]
 async fn responses_should_observe_and_bill_the_outbound_service_tier_on_both_transports() {
+    use gateway_core::account::FastMode;
+
     for use_websocket in [false, true] {
-        for (requested, reported, expected_cost) in [
-            (Some("priority"), Some("default"), Some(6_875_000)),
-            (Some("priority"), Some("auto"), Some(6_875_000)),
-            (Some("priority"), None, Some(6_875_000)),
-            (Some("default"), Some("priority"), Some(3_437_500)),
-            (None, Some("priority"), Some(3_437_500)),
-            (None, None, Some(3_437_500)),
-            (Some("auto"), Some("default"), None),
-            (Some("future"), Some("priority"), None),
+        use FastMode::{Default, Disabled, Enabled, Ultrafast};
+        for (policy, advertised, requested, reported, effective, expected_cost) in [
+            (
+                Default,
+                None,
+                Some("priority"),
+                Some("default"),
+                Some("priority"),
+                Some(6_875_000),
+            ),
+            (
+                Default,
+                None,
+                Some("priority"),
+                Some("auto"),
+                Some("priority"),
+                Some(6_875_000),
+            ),
+            (
+                Default,
+                None,
+                Some("priority"),
+                None,
+                Some("priority"),
+                Some(6_875_000),
+            ),
+            (
+                Default,
+                None,
+                Some("default"),
+                Some("priority"),
+                Some("default"),
+                Some(3_437_500),
+            ),
+            (Default, None, None, Some("priority"), None, Some(3_437_500)),
+            (Default, None, None, None, None, Some(3_437_500)),
+            (
+                Default,
+                None,
+                Some("auto"),
+                Some("default"),
+                Some("auto"),
+                None,
+            ),
+            (
+                Default,
+                None,
+                Some("future"),
+                Some("priority"),
+                Some("future"),
+                None,
+            ),
+            (
+                Enabled,
+                Some("priority"),
+                Some("default"),
+                Some("default"),
+                Some("priority"),
+                Some(6_875_000),
+            ),
+            (
+                Ultrafast,
+                Some("priority"),
+                Some("default"),
+                Some("priority"),
+                Some("default"),
+                Some(3_437_500),
+            ),
+            (
+                Disabled,
+                None,
+                Some("ultrafast"),
+                Some("priority"),
+                Some("default"),
+                Some(3_437_500),
+            ),
         ] {
             let store = Arc::new(MemoryAccountStore::default());
-            create_account(&store, "acct_provider_contract").await;
+            const ACCOUNT: &str = "acct_provider_contract";
+            create_account(&store, ACCOUNT).await;
+            if let Some(tier) = advertised {
+                let account = store.account(ACCOUNT).unwrap();
+                let mut document = vec![0];
+                serde_json::to_writer(
+                    &mut document,
+                    &json!({"models":[{
+                        "slug":"gpt-5.4", "display_name":"gpt-5.4",
+                        "service_tiers":[{"id":tier,"name":tier,"description":""}],
+                    }]}),
+                )
+                .unwrap();
+                assert!(
+                    store
+                        .save_account_catalog(
+                            &gateway_core::account::AccountCatalogObservation {
+                                account_id: account.id().clone(),
+                                revision: account.revision(),
+                                plan: account.plan_type().map(str::to_owned),
+                                etag: None,
+                                observed_at: SystemTime::now(),
+                            },
+                            &document,
+                        )
+                        .await
+                        .unwrap()
+                );
+            }
             let mut created =
                 json!({"type":"response.created","response":{"id":"resp_tier","model":"gpt-5.4"}});
             let mut completed = json!({
@@ -6008,13 +6105,31 @@ async fn responses_should_observe_and_bill_the_outbound_service_tier_on_both_tra
                     "use_websocket".to_owned(),
                     json!(use_websocket),
                 )]));
-            let mut stream = provider_with_base_url(&store, base_url)
+            let provider = provider_with_base_url(&store, base_url);
+            if advertised.is_some() {
+                provider.query_model_capabilities().await.unwrap();
+            }
+            let ctx = AttemptContext::new(
+                RequestAttemptContext::new(
+                    ModelRequestId::new("req_service_tier").unwrap(),
+                    ClientApiKeyId::new("key_openai_contract").unwrap(),
+                )
+                .with_fast_mode(policy),
+                NonZeroU32::MIN,
+                gateway_core::lifecycle::Deadline::default(),
+                account_policy(),
+                AccountAttemptContext::new(BTreeSet::new(), None, None)
+                    .with_account_scope(contract_account_scope()),
+                None,
+                CancellationToken::new(),
+            );
+            let mut stream = provider
                 .execute(
                     planned_request(
                         "openai",
                         Operation::Generate(GenerateRequest::from_protocol_payload(payload)),
                     ),
-                    context("req_service_tier", CancellationToken::new()),
+                    ctx,
                 )
                 .await
                 .expect("provider stream");
@@ -6047,13 +6162,13 @@ async fn responses_should_observe_and_bill_the_outbound_service_tier_on_both_tra
             };
             assert_eq!(
                 outbound.get("service_tier").and_then(Value::as_str),
-                requested
+                effective
             );
             assert!(!observations.is_empty());
             for observation in &observations {
                 assert_eq!(
                     observation.service_tier(),
-                    requested,
+                    effective,
                     "WebSocket={use_websocket}"
                 );
             }
@@ -6068,7 +6183,7 @@ async fn responses_should_observe_and_bill_the_outbound_service_tier_on_both_tra
             .expect("metadata JSON");
             assert_eq!(
                 metadata.get("requestedServiceTier").and_then(Value::as_str),
-                requested
+                effective
             );
             assert_eq!(
                 metadata.get("upstreamServiceTier").and_then(Value::as_str),

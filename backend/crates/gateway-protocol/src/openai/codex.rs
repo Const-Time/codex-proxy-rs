@@ -90,9 +90,7 @@ pub fn codex_responses_request_semantics_with_turn_metadata(
     let reasoning_effort = reasoning_effort_override
         .clone()
         .or_else(|| reasoning_effort(body.get("reasoning")));
-    let parsed_turn_metadata = turn_metadata
-        .or_else(|| request_turn_metadata(body))
-        .and_then(|value| serde_json::from_str::<Value>(value).ok());
+    let parsed_turn_metadata = parsed_turn_metadata(body, turn_metadata);
     let request_kind = parsed_turn_metadata
         .as_ref()
         .and_then(|metadata| non_empty_string(metadata.get("request_kind")))
@@ -127,6 +125,27 @@ fn reasoning_effort(reasoning: Option<&Value>) -> Option<String> {
     non_empty_string(Some(effort))
         .map(ToOwned::to_owned)
         .or_else(|| effort.as_u64().map(|value| value.to_string()))
+}
+
+/// Recognize the child generation request for a collaborative spawn.
+#[must_use]
+pub fn collaboration_subagent_requested(
+    body: &Map<String, Value>,
+    context: &Map<String, Value>,
+) -> bool {
+    let is_spawn = |kind: &str| matches!(kind.trim(), "thread_spawn" | "collab_spawn");
+    non_empty_string(context.get("subagent")).is_some_and(is_spawn)
+        || client_metadata_string(body, "x-openai-subagent").is_some_and(is_spawn)
+        || parsed_turn_metadata(body, context.get("turn_metadata").and_then(Value::as_str))
+            .as_ref()
+            .and_then(|metadata| non_empty_string(metadata.get("subagent_kind")))
+            .is_some_and(is_spawn)
+}
+
+fn parsed_turn_metadata(body: &Map<String, Value>, turn_metadata: Option<&str>) -> Option<Value> {
+    turn_metadata
+        .or_else(|| request_turn_metadata(body))
+        .and_then(|value| serde_json::from_str(value).ok())
 }
 
 fn request_turn_metadata(body: &Map<String, Value>) -> Option<&str> {

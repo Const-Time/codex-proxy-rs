@@ -432,6 +432,7 @@ impl fmt::Debug for ClientVisibleUpstreamResponse {
 /// 必须与本错误一起完成重试判断的协议事件。Core 会在任何持久化或日志记录前取走
 /// 这些事件，不能把它们当作诊断上下文使用。
 pub struct ProviderError {
+    denied_group_feature: Option<DeniedGroupFeature>,
     kind: ProviderErrorKind,
     send_state: UpstreamSendState,
     upstream_status: Option<u16>,
@@ -477,6 +478,7 @@ impl ProviderError {
         Self {
             kind,
             send_state,
+            denied_group_feature: None,
             upstream_status: None,
             upstream_values: None,
             retry_after: None,
@@ -497,6 +499,16 @@ impl ProviderError {
             client_visible_upstream_response: None,
             atomic_client_events: None,
         }
+    }
+
+    pub(crate) fn group_feature_denied(feature: DeniedGroupFeature) -> Self {
+        let mut error = Self::new(
+            ProviderErrorKind::ExecutionPolicyRejected,
+            UpstreamSendState::NotSent,
+        )
+        .with_retry_prohibited();
+        error.denied_group_feature = Some(feature);
+        error
     }
 
     /// 附加合法上游状态码。
@@ -924,6 +936,7 @@ impl Clone for ProviderError {
         Self {
             kind: self.kind,
             send_state: self.send_state,
+            denied_group_feature: self.denied_group_feature,
             upstream_status: self.upstream_status,
             upstream_values: self.upstream_values.clone(),
             retry_after: self.retry_after,
@@ -1109,6 +1122,28 @@ struct GatewayClientErrorDetails {
     upstream_failure: Option<(UpstreamSendState, Option<u16>)>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum DeniedGroupFeature {
+    ImageGeneration,
+    CollaborativeSubagents,
+}
+
+impl From<DeniedGroupFeature> for GatewayError {
+    fn from(feature: DeniedGroupFeature) -> Self {
+        let (code, message) = match feature {
+            DeniedGroupFeature::ImageGeneration => (
+                "image_generation_disabled",
+                "Image generation is not allowed by the API key's account groups.",
+            ),
+            DeniedGroupFeature::CollaborativeSubagents => (
+                "subagents_disabled",
+                "Collaborative subagents are not allowed by the API key's account groups.",
+            ),
+        };
+        Self::new(GatewayErrorKind::PolicyDenied, message).with_client_code(code)
+    }
+}
+
 impl GatewayError {
     /// Execution adapters may preserve known provider effects without exposing secrets.
     #[must_use]
@@ -1166,6 +1201,9 @@ impl GatewayError {
     /// 将 Provider 错误归一为客户端无关错误。
     #[must_use]
     pub fn from_provider(error: &ProviderError) -> Self {
+        if let Some(feature) = error.denied_group_feature {
+            return feature.into();
+        }
         let gateway = match error.kind() {
             ProviderErrorKind::ExecutionPolicyRejected => Self::new(
                 GatewayErrorKind::PolicyDenied,

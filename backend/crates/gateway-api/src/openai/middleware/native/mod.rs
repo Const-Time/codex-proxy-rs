@@ -199,6 +199,13 @@ fn rewrite(
     Ok((operation, metadata, Some(model)))
 }
 impl ExecutionService for PluginModelExecution {
+    fn record_entry_rejection(
+        &self,
+        rejection: gateway_core::engine::EntryRejection,
+    ) -> BoxFuture<'_, ()> {
+        self.execution.record_entry_rejection(rejection)
+    }
+
     fn authenticate(&self, secret: &str) -> Result<AuthenticatedClient, ClientAuthenticationError> {
         self.bind_model_catalog(self.execution.authenticate(secret)?)
     }

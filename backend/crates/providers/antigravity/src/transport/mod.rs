@@ -2,7 +2,10 @@ pub(crate) mod account;
 mod client;
 mod count;
 mod failure;
+mod json;
 mod response;
+mod signatures;
+mod tool_ids;
 
 pub use client::{Catalog, CloudCodeClient, GenerateMode};
 pub(crate) use client::{Model, unwrap_frame};

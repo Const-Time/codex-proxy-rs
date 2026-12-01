@@ -231,6 +231,9 @@ fn admin_account_order(sort: Option<AdminAccountSort>) -> String {
         return "a.id asc".to_owned();
     };
     let expression = match sort.field {
+        AdminAccountSortField::Name => {
+            "lower(coalesce(nullif(btrim(a.name), ''), nullif(btrim(a.email), ''), nullif(btrim(a.upstream_account_id), ''), nullif(btrim(a.upstream_user_id), ''), a.id))"
+        }
         AdminAccountSortField::Email => "a.email",
         AdminAccountSortField::Status => {
             "case filtered.admin_status when 'normal' then 0 when 'rate_limited' then 1 when 'quota_exhausted' then 2 when 'error' then 3 else 4 end"

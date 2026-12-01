@@ -763,6 +763,7 @@ async fn native_archive_restores_plugin_data_secrets_and_pending_upgrade_without
         .create(
             &context,
             CreateAccountGroup {
+                policy: Default::default(),
                 budget: Default::default(),
                 model_multipliers: BTreeMap::new(),
                 name: "Backup native group".into(),

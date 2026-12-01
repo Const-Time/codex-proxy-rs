@@ -524,10 +524,15 @@ impl CodexCredentialSelector {
                 let reason = if account.provider() != &self.provider_kind {
                     Some("provider_mismatch")
                 } else if request.oauth_only
-                    && account.authentication_kind() != CODEX_AUTHENTICATION_KIND_OAUTH {
+                    && account.authentication_kind() != CODEX_AUTHENTICATION_KIND_OAUTH
+                {
                     Some("oauth_required")
-                } else if matches!(request.protocol, CredentialProtocol::Messages | CredentialProtocol::MessagesCount)
-                    && account.authentication_kind() != super::CODEX_AUTHENTICATION_KIND_API_KEY {
+                } else if matches!(
+                    request.protocol,
+                    CredentialProtocol::Messages | CredentialProtocol::MessagesCount
+                ) && account.authentication_kind()
+                    != super::CODEX_AUTHENTICATION_KIND_API_KEY
+                {
                     Some("api_key_required")
                 } else if diagnostic {
                     None
@@ -537,18 +542,34 @@ impl CodexCredentialSelector {
                     match model_catalog_eligibility {
                         ModelCatalogEligibility::Endpoint { model, .. } => {
                             let allowed = request.attempt.account_scope().is_some_and(|scope| {
-                                model.map_or_else(|| scope.directory().account(account.id()).is_some_and(|a| a.model_access().mode() == gateway_core::account::AccountModelAccessMode::All), |model| scope.allows_model(account.id(), model))
+                                model.map_or_else(
+                                    || scope.allows_unidentified_model(account.id()),
+                                    |model| scope.allows_model(account.id(), model),
+                                )
                             });
                             (!allowed).then_some("model_policy")
                         }
                         ModelCatalogEligibility::Required(model) => {
-                            if !request.attempt.account_scope().is_some_and(|scope| scope.allows_model(account.id(), model)) {
+                            if !request
+                                .attempt
+                                .account_scope()
+                                .is_some_and(|scope| scope.allows_model(account.id(), model))
+                            {
                                 Some("model_policy")
                             } else {
-                                match self.catalog.observed_model_support_for_protocol(account, model, request.protocol) {
+                                match self.catalog.observed_model_support_for_protocol(
+                                    account,
+                                    model,
+                                    request.protocol,
+                                ) {
                                     Ok(Some(true)) => None,
                                     Ok(Some(false)) => Some("model_not_supported"),
-                                    Ok(None) if account.authentication_kind() == super::CODEX_AUTHENTICATION_KIND_API_KEY => Some("catalog_unobserved"),
+                                    Ok(None)
+                                        if account.authentication_kind()
+                                            == super::CODEX_AUTHENTICATION_KIND_API_KEY =>
+                                    {
+                                        Some("catalog_unobserved")
+                                    }
                                     Ok(None) => None,
                                     Err(_) => Some("catalog_unavailable"),
                                 }
@@ -558,7 +579,8 @@ impl CodexCredentialSelector {
                 };
                 if let Some(reason) = reason {
                     *exclusions.entry(reason).or_default() += 1;
-                    if image_request && within_scope
+                    if image_request
+                        && within_scope
                         && matches!(reason, "model_policy" | "oauth_required")
                     {
                         image_ineligible.insert(account.id().clone());

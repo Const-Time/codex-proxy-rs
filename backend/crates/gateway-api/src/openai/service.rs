@@ -258,6 +258,67 @@ impl OpenAiService {
             .await
     }
 
+    pub(in crate::openai) async fn record_response_rejection(
+        &self,
+        prepared: &PreparedRootExecution,
+        request: &DecodedResponsesRequest,
+        transport: ClientTransport,
+        endpoint: &'static str,
+        error: &GatewayError,
+    ) {
+        self.record_entry_rejection(
+            prepared,
+            PublicModelId::from_client_wire(request.metadata().requested_model()).ok(),
+            response_execution_metadata(request, transport, endpoint),
+            error,
+        )
+        .await;
+    }
+
+    pub(in crate::openai) async fn record_provider_endpoint_rejection(
+        &self,
+        prepared: &PreparedRootExecution,
+        client_ip: Option<IpAddr>,
+        user_agent: Option<String>,
+        endpoint: &'static str,
+        error: &GatewayError,
+    ) {
+        self.record_entry_rejection(
+            prepared,
+            None,
+            provider_endpoint_metadata(client_ip, user_agent, endpoint),
+            error,
+        )
+        .await;
+    }
+
+    async fn record_entry_rejection(
+        &self,
+        prepared: &PreparedRootExecution,
+        requested_model: Option<PublicModelId>,
+        metadata: ExecutionRequestMetadata,
+        error: &GatewayError,
+    ) {
+        let policy = prepared.client().policy();
+        self.execution
+            .record_entry_rejection(gateway_core::engine::EntryRejection {
+                request_id: prepared.request_id().clone(),
+                client_key_id: policy.key_id().clone(),
+                metadata,
+                requested_model,
+                routing_group_refs: policy
+                    .account_scope()
+                    .routing_snapshot()
+                    .groups_snapshot()
+                    .iter()
+                    .map(|group| group.id().as_str().to_owned())
+                    .collect(),
+                error: error.clone(),
+                latency: prepared.started_at().elapsed().unwrap_or_default(),
+            })
+            .await;
+    }
+
     pub(crate) async fn start_prepared_provider_endpoint(
         &self,
         prepared: PreparedRootExecution,
@@ -279,15 +340,7 @@ impl OpenAiService {
                     prepared,
                     provider,
                     operation,
-                    ExecutionRequestMetadata {
-                        protocol: "openai".into(),
-                        endpoint: endpoint.into(),
-                        transport: ClientTransport::HttpJson,
-                        stream: false,
-                        client_ip,
-                        user_agent,
-                        previous_response_id: None,
-                    },
+                    provider_endpoint_metadata(client_ip, user_agent, endpoint),
                 )
                 .await
         })
@@ -315,15 +368,7 @@ impl OpenAiService {
                     client,
                     provider,
                     operation,
-                    metadata: ExecutionRequestMetadata {
-                        protocol: "openai".to_owned(),
-                        endpoint: endpoint.to_owned(),
-                        transport: ClientTransport::HttpJson,
-                        stream: false,
-                        client_ip,
-                        user_agent,
-                        previous_response_id: None,
-                    },
+                    metadata: provider_endpoint_metadata(client_ip, user_agent, endpoint),
                 })
                 .await
         })
@@ -359,32 +404,57 @@ fn response_execution_request(
     transport: ClientTransport,
     endpoint: &'static str,
 ) -> Result<PreparedExecutionRequest, GatewayError> {
-    let protocol = request.protocol().to_owned();
-    let (operation, metadata) = request.into_parts();
-    let public_model = PublicModelId::from_client_wire(metadata.requested_model().to_owned())
+    let public_model = PublicModelId::from_client_wire(request.metadata().requested_model())
         .map_err(|_| {
             GatewayError::new(
                 GatewayErrorKind::ModelNotFound,
                 "requested model was not found",
             )
         })?;
+    let metadata = response_execution_metadata(&request, transport, endpoint);
+    let (operation, _) = request.into_parts();
+    Ok(PreparedExecutionRequest {
+        public_model,
+        operation,
+        metadata,
+    })
+}
+
+fn response_execution_metadata(
+    request: &DecodedResponsesRequest,
+    transport: ClientTransport,
+    endpoint: &'static str,
+) -> ExecutionRequestMetadata {
+    let metadata = request.metadata();
     let previous_response_id = match metadata.continuation() {
         ContinuationIntent::None => None,
         ContinuationIntent::PreviousResponseId(value) => {
             Some(PreviousResponseId::new(value.clone()))
         }
     };
-    Ok(PreparedExecutionRequest {
-        public_model,
-        operation,
-        metadata: ExecutionRequestMetadata {
-            protocol,
-            endpoint: endpoint.into(),
-            transport,
-            stream: metadata.stream(),
-            client_ip: metadata.client_ip(),
-            user_agent: metadata.user_agent().map(str::to_owned),
-            previous_response_id,
-        },
-    })
+    ExecutionRequestMetadata {
+        protocol: request.protocol().to_owned(),
+        endpoint: endpoint.into(),
+        transport,
+        stream: metadata.stream(),
+        client_ip: metadata.client_ip(),
+        user_agent: metadata.user_agent().map(str::to_owned),
+        previous_response_id,
+    }
+}
+
+fn provider_endpoint_metadata(
+    client_ip: Option<IpAddr>,
+    user_agent: Option<String>,
+    endpoint: &str,
+) -> ExecutionRequestMetadata {
+    ExecutionRequestMetadata {
+        protocol: "openai".into(),
+        endpoint: endpoint.into(),
+        transport: ClientTransport::HttpJson,
+        stream: false,
+        client_ip,
+        user_agent,
+        previous_response_id: None,
+    }
 }

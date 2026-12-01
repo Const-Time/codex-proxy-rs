@@ -55,8 +55,8 @@ function showDetail(record: OpsError) {
 }
 
 function accountText(record: OpsError) {
-  return record.accountEmail
-    || record.accountName
+  return record.accountName?.trim()
+    || record.accountEmail?.trim()
     || record.metadata.accountLabel
     || record.accountId
     || (entryRejected(record) ? '未调用上游' : '未记录')

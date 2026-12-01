@@ -97,7 +97,7 @@ test('Antigravity plan display maps tier labels without inventing free for missi
 test('account identity handles verified Google email and email-less OAuth fallback cleanly', () => {
   assert.deepEqual(
     resolveAccountIdentityDisplay({ id: 'acct_1', email: 'dev@gmail.com', name: 'Antigravity OAuth', userId: '108234' }),
-    { displayTitle: 'dev', secondaryText: 'dev@gmail.com', identityTitle: 'dev\ndev@gmail.com' },
+    { displayTitle: 'Antigravity OAuth', secondaryText: 'dev@gmail.com', identityTitle: 'Antigravity OAuth\ndev@gmail.com' },
   )
   assert.deepEqual(
     resolveAccountIdentityDisplay({ id: 'acct_2', email: null, name: 'Work AGY', userId: '108234', accountId: null }),

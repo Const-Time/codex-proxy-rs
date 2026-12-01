@@ -31,6 +31,7 @@ pub struct AccountImportSettings {
 /// 账号列表排序字段。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccountSortField {
+    Name,
     Email,
     Status,
     PlanType,

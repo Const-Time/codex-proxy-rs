@@ -375,3 +375,85 @@ async fn list_route_should_accept_the_full_nonzero_u16_page_size() {
 
     assert_eq!(response.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn batch_update_uses_personal_auth_and_validates_partial_patches() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode, header},
+    };
+    use gateway_admin::model::MutationActor;
+    use tower::ServiceExt as _;
+
+    let fixture = AdminTestFixture::new().await;
+    fixture.auth.insert_session("valid-session");
+    fixture
+        .auth
+        .insert_user_session("ordinary-session", "ordinary");
+    let router = client_keys::router::<AdminTestState>().with_state(fixture.state());
+    for (cookie, body, expected) in [
+        (
+            "",
+            json!({"ids":["key_a"],"enabled":true}),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "ordinary-session",
+            json!({"ids":["key_a"],"maxConcurrency":0}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "valid-session",
+            json!({"ids":["key_a"]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "valid-session",
+            json!({"ids":[],"enabled":false}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "valid-session",
+            json!({"ids":["key_a","key_a"],"enabled":false}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "valid-session",
+            json!({"ids":["key_a"],"groupIds":[]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "ordinary-session",
+            json!({"ids":["key_a","key_b"],"enabled":false}),
+            StatusCode::OK,
+        ),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::post("/api/admin/client-keys/batch-update")
+                    .header(header::COOKIE, format!("cpr_admin_session={cookie}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-request-id", "req_key_batch")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+        if expected == StatusCode::OK {
+            let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+            let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(result["data"], json!({"updated":2,"configRevision":2}));
+        }
+    }
+    let commands = fixture.client_keys.batch_updates.lock().unwrap();
+    assert_eq!(commands.len(), 1);
+    let (context, command) = &commands[0];
+    assert!(
+        matches!(&context.actor, MutationActor::AdminSession { admin_user_id } if admin_user_id == "ordinary")
+    );
+    assert_eq!(command.enabled, Some(false));
+    assert_eq!(command.group_ids, None);
+    assert_eq!(command.max_concurrency, None);
+}

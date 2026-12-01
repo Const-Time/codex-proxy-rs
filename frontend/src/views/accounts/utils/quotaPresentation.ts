@@ -101,23 +101,15 @@ export function resolveAccountIdentityDisplay(
   }
 
   const email = account.email?.trim()
-  if (email) {
-    const displayTitle = titleMode === 'email' ? email : email.split('@')[0] || email
-    const secondaryText = titleMode === 'email' ? null : email
-    const identityTitle = secondaryText && secondaryText !== displayTitle
-      ? `${displayTitle}\n${secondaryText}`
-      : displayTitle
-    return { displayTitle, secondaryText, identityTitle }
-  }
-
   const accountId = typeof account.accountId === 'string' ? account.accountId.trim() : ''
   const name = typeof account.name === 'string' ? account.name.trim() : ''
   const userId = typeof account.userId === 'string' ? account.userId.trim() : ''
-  const fallback = accountId || name || userId || String(account.id)
+  const fallback = (titleMode === 'email' && email) || name || email || accountId || userId || String(account.id)
+  const details = email || userId
   const secondaryText = titleMode === 'email'
     ? null
-    : userId && userId !== fallback
-      ? userId
+    : details && details !== fallback
+      ? details
       : null
   const identityTitle = secondaryText ? `${fallback}\n${secondaryText}` : fallback
   return {

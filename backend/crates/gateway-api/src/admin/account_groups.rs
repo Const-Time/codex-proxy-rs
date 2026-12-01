@@ -14,11 +14,15 @@ use gateway_admin::model::{
     PageSize,
     account_groups::{
         AccountGroupAccountSummary, AccountGroupCapacity, AccountGroupColor, AccountGroupListQuery,
-        AccountGroupMutation, AccountGroupPage, AccountGroupRecord, AccountGroupUsage,
-        CreateAccountGroup, DeleteAccountGroup, SetAccountGroupEnabled, UpdateAccountGroup,
+        AccountGroupMutation, AccountGroupPage, AccountGroupPolicy, AccountGroupPolicyPatch,
+        AccountGroupRecord, AccountGroupUsage, CreateAccountGroup, DeleteAccountGroup,
+        SetAccountGroupEnabled, UpdateAccountGroup,
     },
 };
-use gateway_core::routing::AccountGroupId;
+use gateway_core::{
+    account::{AccountModelAccess, FastMode},
+    routing::AccountGroupId,
+};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -71,6 +75,12 @@ impl ListAccountGroupsQuery {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CreateAccountGroupRequest {
     #[serde(default)]
+    model_access: AccountModelAccess,
+    #[serde(default)]
+    fast_mode: FastMode,
+    allow_image_generation: Option<bool>,
+    allow_subagents: Option<bool>,
+    #[serde(default)]
     model_multipliers: BTreeMap<String, gateway_admin::model::account_groups::GroupModelMultiplier>,
     daily_limit_usd: Option<String>,
     weekly_limit_usd: Option<String>,
@@ -82,6 +92,10 @@ struct CreateAccountGroupRequest {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct UpdateAccountGroupRequest {
+    model_access: Option<AccountModelAccess>,
+    fast_mode: Option<FastMode>,
+    allow_image_generation: Option<bool>,
+    allow_subagents: Option<bool>,
     #[serde(default)]
     model_multipliers: BTreeMap<String, gateway_admin::model::account_groups::GroupModelMultiplier>,
     daily_limit_usd: String,
@@ -101,6 +115,10 @@ struct AccountGroupIdRequest {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AccountGroupView {
+    model_access: AccountModelAccess,
+    fast_mode: FastMode,
+    allow_image_generation: bool,
+    allow_subagents: bool,
     model_multipliers: BTreeMap<String, gateway_admin::model::account_groups::GroupModelMultiplier>,
     daily_limit_usd: String,
     weekly_limit_usd: String,
@@ -145,6 +163,10 @@ struct AccountGroupUsageView {
 impl From<AccountGroupRecord> for AccountGroupView {
     fn from(record: AccountGroupRecord) -> Self {
         Self {
+            model_access: record.policy.model_access,
+            fast_mode: record.policy.fast_mode,
+            allow_image_generation: record.policy.allow_image_generation,
+            allow_subagents: record.policy.allow_subagents,
             model_multipliers: record.model_multipliers,
             daily_limit_usd: record.budget.daily_usd.canonical(),
             weekly_limit_usd: record.budget.weekly_usd.canonical(),
@@ -321,6 +343,12 @@ where
             .create(
                 &auth.context().mutation_context(),
                 CreateAccountGroup {
+                    policy: AccountGroupPolicy {
+                        model_access: request.model_access,
+                        fast_mode: request.fast_mode,
+                        allow_image_generation: request.allow_image_generation.unwrap_or(true),
+                        allow_subagents: request.allow_subagents.unwrap_or(true),
+                    },
                     model_multipliers: request.model_multipliers,
                     budget: parse_group_budget(
                         request.daily_limit_usd.as_deref().unwrap_or("0"),
@@ -352,6 +380,12 @@ where
             .update(
                 &auth.context().mutation_context(),
                 UpdateAccountGroup {
+                    policy: AccountGroupPolicyPatch {
+                        model_access: request.model_access,
+                        fast_mode: request.fast_mode,
+                        allow_image_generation: request.allow_image_generation,
+                        allow_subagents: request.allow_subagents,
+                    },
                     model_multipliers: request.model_multipliers,
                     budget: parse_group_budget(
                         &request.daily_limit_usd,

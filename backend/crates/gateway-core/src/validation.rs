@@ -54,6 +54,10 @@ pub enum OperationError {
     },
 }
 
+pub const GROUP_MODEL_DENIED_CODE: &str = "group_model_denied";
+pub const GROUP_MODEL_DENIED_MESSAGE: &str =
+    "Model is not allowed by the API key's account groups.";
+
 /// 路由快照或 Route Plan 不满足不变量。
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum RoutingError {
@@ -65,6 +69,8 @@ pub enum RoutingError {
     InvalidIdentifier,
     #[error("the grouped model requires a supported thinking level")]
     InvalidReasoningVariant,
+    #[error("{GROUP_MODEL_DENIED_MESSAGE}")]
+    GroupModelDenied,
     /// 配置 revision 必须为正数。
     #[error("config revision must be greater than zero")]
     InvalidRevision,

@@ -697,20 +697,26 @@ async fn terminal_admin_list_filters_and_sorts_before_pagination_with_retained_u
     let now = Utc::now();
 
     let mut alpha = account("acct_alpha", "user-alpha");
+    alpha.name = " zeta ".to_owned();
     alpha.email = Some("alpha@example.invalid".to_owned());
     let mut beta = account("acct_beta", "user-beta");
+    beta.name = "ALPHA".to_owned();
     beta.provider_kind = "xai".to_owned();
     beta.email = Some("beta@example.invalid".to_owned());
     beta.credential_state = CredentialState::Banned;
     let mut charlie = account("acct_charlie", "user-charlie");
+    charlie.name = "Beta".to_owned();
     charlie.email = Some("charlie@example.invalid".to_owned());
     let mut invalid = account("acct_invalid", "user-invalid");
+    invalid.name = "from invalid".to_owned();
     invalid.email = Some("invalid@example.invalid".to_owned());
     invalid.credential_state = CredentialState::Invalid;
     let mut disabled = account("acct_disabled", "user-disabled");
+    disabled.name = "disabled".to_owned();
     disabled.email = Some("disabled@example.invalid".to_owned());
     disabled.enabled = false;
     let mut quota_exhausted = account("acct_quota_exhausted", "user-quota-exhausted");
+    quota_exhausted.name = "quota exhausted".to_owned();
     quota_exhausted.email = Some("quota-exhausted@example.invalid".to_owned());
     for account in [alpha, beta, charlie, invalid, disabled, quota_exhausted] {
         repository
@@ -788,6 +794,33 @@ async fn terminal_admin_list_filters_and_sorts_before_pagination_with_retained_u
     .expect("seed charlie usage");
 
     let store = admin_account_store(&database.pool);
+    let name_page = store
+        .list_accounts(
+            AccountListQuery {
+                page: 1,
+                page_size: PageSize::new(2).expect("page size"),
+                provider_kind: None,
+                group_filter: None,
+                search: None,
+                status: None,
+                sort: Some(AccountSort {
+                    field: AccountSortField::Name,
+                    direction: SortDirection::Asc,
+                }),
+            },
+            Default::default(),
+        )
+        .await
+        .expect("sort accounts by display name");
+    assert_eq!(
+        name_page
+            .items
+            .iter()
+            .map(|item| item.account.id.as_str())
+            .collect::<Vec<_>>(),
+        ["acct_beta", "acct_charlie"]
+    );
+
     let usage_page = store
         .list_accounts(
             AccountListQuery {

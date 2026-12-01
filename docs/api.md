@@ -306,7 +306,7 @@ Guardian 子代理只有在同一个 Client Key、同一个已选账号内找到
 - `provider`: `all`、`openai`、`xai`；
 - `groupId`: 分组 ID、`ungrouped`，或省略以不过滤；
 - `status`: `normal`、`quota_exhausted`、`rate_limited`、`disabled`、`error`；
-- `sortBy`: `email`、`status`、`planType`、`usage`、`lastUsedAt`、`expiresAt`；
+- `sortBy`: `name`、`email`、`status`、`planType`、`usage`、`lastUsedAt`、`expiresAt`。`name` 按显示名称排序，缺失时使用邮箱、上游账号标识或本地 ID；
 - `sortDirection`: `asc`、`desc`。
 
 账号视图和 Dashboard 账号概览中的 `planType` 保留原始套餐值；`planTypeDisplay` 由后端先按 Provider 解析名称，
@@ -719,6 +719,12 @@ OAuth start 使用：
 | `POST` | `/api/admin/account-groups/disable` | `{ id }` | 禁用；已绑定 Key 保持受限，不回退到全部账号 |
 | `POST` | `/api/admin/account-groups/delete` | `{ id }` | 在同一事务中删除分组及绑定的 API 密钥，并记录各项删除的审计。保留历史额度、计费账本和账号本身，移除账号关联及用户授权。在途请求仍按原归属结算 |
 
+分组创建、更新和列表记录支持 `modelAccess`、`fastMode`、`allowImageGeneration` 和 `allowSubagents`。创建时的默认配置允许所有模型、沿用客户端档位、允许生图及协作子代理。更新时省略字段保留当前设置。
+
+- `modelAccess` 与账号共用 `{ mode, models }`，支持 `all`、`allowlist`、`denylist`。需要同时满足账号规则和至少一个绑定且启用的分组规则。专用搜索的请求模型及实际搜索目标须被同一合格分组允许。
+- `fastMode` 支持 `default`、`disabled`、`enabled`、`ultrafast`。多组配置按 `disabled`、`enabled`、`ultrafast`、`default` 的顺序决定档位。强制档位以目标模型能力为准。直连上游按实际发送档位计费，托管上游适配器沿用客户端请求档位计费。
+- `allowImageGeneration` 与 `allowSubagents` 为布尔值。任一绑定组关闭时，相应生图或协作子代理请求会被拒绝。权限随请求冻结，对 HTTP 和 WebSocket 请求均生效。
+
 列表数据为 `{ items, page, configRevision }`，其中 item 返回 `memberCount`、按 Provider 聚合的
 `providerCounts` 和 `clientKeyCount`。查询分组成员使用账号列表的 `groupId` 筛选，
 不提供独立的分组成员路由；账号的 Provider 不代表整个分组的 Provider。
@@ -733,9 +739,12 @@ OAuth start 使用：
 | `POST` | `/api/admin/client-keys/create` | 创建字段 | 创建带账号范围的 Client Key |
 | `GET` | `/api/admin/client-keys/reveal` | `id` | 显式读取完整明文 Key |
 | `POST` | `/api/admin/client-keys/update` | 更新字段 | 原子更新名称、分组范围和限额 |
+| `POST` | `/api/admin/client-keys/batch-update` | `{ ids, enabled?, groupIds?, maxConcurrency?, requestsPerMinute? }` | 原子更新本人持有的 1 至 1000 个不同 Key，返回 `{ updated, configRevision }` |
 | `POST` | `/api/admin/client-keys/enable` | `{ id }` | 启用 |
 | `POST` | `/api/admin/client-keys/disable` | `{ id }` | 禁用 |
 | `POST` | `/api/admin/client-keys/delete` | `{ id }` | 删除 |
+
+批量修改至少需要提交一项设置。省略字段保留各密钥原值。提交 `groupIds` 时需要恰好一个账号分组，并通过现有授权校验。管理员可以批量设置本人 Key 的并发和 RPM，`0` 表示不限。任一密钥或设置校验失败时，整批回滚。
 
 创建字段为 `name`、可选 `label`、`groupIds`、`maxConcurrency`、`requestsPerMinute`，更新再增加 `id`。`groupIds` 必须且只能包含一个本人获授权的启用分组；空数组和多分组均拒绝。创建和 reveal 返回本人 Key 明文，其他操作不返回明文。金额字段不再接受写入 Key。
 
@@ -1069,7 +1078,7 @@ CLIProxyAPI 的 Codex 额度子集默认接受网关客户端 API 密钥（`Auth
   本地队列满返回 `too_many_pending_steers`。这些 `response.steer.failed` 归还原始输入，不中止当前生成。
   缺少目标、输入形状错误或多余顶层字段返回同类事件的 `invalid_input`，未知消息类型仍拒绝。
 - OpenAI 网关依据握手响应的 `x-codex-websocket-max-message-bytes` 检查最终 `response.create` 的字节数，超限时按请求类型选择传输。
-  上传期间收到的 1009 也适用，前提是本次请求已开始发送且尚未收到响应文本。允许降级的请求转 HTTP/SSE，
+  每个正文分片成功写入并刷新后重新开始发送计时。上传期间收到的 1009 也适用，前提是本次请求已开始发送且尚未收到响应文本。允许降级的请求转 HTTP/SSE，
   依赖原连接的增量续接要求客户端重放完整历史，显式预热保留 WS 错误。若已收到响应文本（包括元数据），
   或只遇到断管、TCP 重置，保留传输错误及其诊断。
 - OpenAI 的空 `response.created` / `response.in_progress` 和响应元数据即时交付；只有这些可替换前导事件时，仍允许 Provider 已证明安全且在原预算内的恢复。正文、推理、工具调用或未知业务事件一旦交付，不再自动重放；插件改写事件也按不可重放处理。
@@ -1177,6 +1186,10 @@ Chat 错误公开 `message`、`type`、`code` 和 `param`，可附带 `headers.x
 Antigravity 的 GenAI 模型目录位于 `GET /v1beta/models`。列表使用 `pageSize` 和 `pageToken` 分页，从响应中的 `nextPageToken` 继续读取。生成入口为 `POST /v1beta/models/{model}:generateContent` 和 `POST /v1beta/models/{model}:streamGenerateContent?alt=sse`。这些入口接受网关 API Key，可用 Bearer 或 `x-goog-api-key` 请求头，并按密钥可见的账号和模型筛选。
 
 模型的 `supportedGenerationMethods` 包含 `countTokens` 时，可以请求 `POST /v1beta/models/{model}:countTokens`。输入可直接提供 `contents`，也可使用 `generateContentRequest` 包装完整生成参数。后者存在时优先使用。返回上游的 `totalTokens`，计数本身不产生网关生成用量或费用。
+
+原生 `generateContent` 请求只声明 `googleSearch` 且未设置 `thinkingConfig` 时，可通过 `gemini-3.1-flash-lite-preview` 或分组别名使用账号目录声明的专用搜索模型。分组别名要求该账号在同一个授权组内至少允许一个分组变体和搜索目标。已有的原生模型和显式映射按声明路由。
+
+Claude 原生生成会为相邻历史中能唯一配对的工具调用与结果补齐缺失 ID。同名并行调用和存在 ID 冲突的历史交给上游校验。Claude 和 Gemini 切换家族时，网关处理可识别的异家族思考签名，保留普通文本、工具历史及未知签名。输入计数保持原始历史。
 
 GenAI 的分组模型别名通过 `generationConfig.thinkingConfig.thinkingLevel` 选择上游声明的变体。例如可在目录中的分组模型上指定 `HIGH`。只允许使用密钥所在账号范围内的变体，直接请求完整模型名时使用该模型。Chat 请求填写对象型 `web_search_options` 时，Antigravity 使用账号目录声明的专用搜索模型。请求模型和搜索模型均受账号模型权限约束。
 

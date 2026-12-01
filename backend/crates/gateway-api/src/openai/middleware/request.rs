@@ -46,6 +46,15 @@ pub(in crate::openai) async fn respond(
     } else {
         ClientTransport::HttpJson
     };
+    if let Err(error) = prepared
+        .client()
+        .check_group_permissions(input.decoded.operation())
+    {
+        service
+            .record_response_rejection(&prepared, &input.decoded, transport, input.endpoint, &error)
+            .await;
+        return gateway_error_response(&error);
+    }
     let context = super::root::context(
         &prepared,
         input.decoded.operation(),

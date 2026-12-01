@@ -166,15 +166,18 @@ impl Provider for GrokBuildProvider {
     async fn query_model_capabilities(
         &self,
     ) -> Result<Vec<ProviderModelCapabilities>, ProviderError> {
-        let Ok(models) = self.catalog.query_models().await else {
-            return Ok(vec![default_grok_model_capabilities()?]);
+        let models = match self.catalog.query_sourced_models().await {
+            Ok(models) => models,
+            Err(crate::credential::GrokCredentialCatalogError::NoEligibleCredential) => {
+                return Ok(vec![]);
+            }
+            Err(_) => return Ok(vec![default_grok_model_capabilities()?]),
         };
-        if models.is_empty() {
-            return Ok(vec![default_grok_model_capabilities()?]);
-        }
         Ok(models
             .into_iter()
-            .map(compile_grok_model_capabilities)
+            .map(|(model, accounts)| {
+                compile_grok_model_capabilities(model).with_catalog_accounts(accounts)
+            })
             .collect())
     }
 

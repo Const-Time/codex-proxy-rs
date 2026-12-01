@@ -5,6 +5,8 @@ type ApiKeyRow = Awaited<ReturnType<typeof getApiKeys>>['items'][number] & {
   createdAtDisplay: string
 }
 
+export const MAX_BATCH_KEY_COUNT = 1000
+
 export const apiKeyColumns = defineTableColumns<ApiKeyRow>([
   { key: 'selection', kind: 'selection' },
   { key: 'identity', label: '名称', kind: 'identity', size: 'xl', sortable: 'name' },

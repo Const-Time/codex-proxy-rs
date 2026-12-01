@@ -1,4 +1,4 @@
-import type { AccountGroup, ApiKey, MultiplierScope } from '@/api'
+import type { AccountGroup, AccountGroupPolicy, ApiKey, MultiplierScope } from '@/api'
 import { watchDebounced } from '@vueuse/core'
 import { computed, onMounted, ref, shallowRef, watch } from 'vue'
 import {
@@ -19,9 +19,10 @@ import { errorMessage } from '@/utils/async'
 import { normalizeRgbaHexColor } from '@/utils/color'
 import { formatDateTime } from '@/utils/date'
 import { validScope } from '@/utils/multiplierScope'
+import { accountModelAccessError } from '@/views/accounts/utils/modelAccess'
 import { DEFAULT_ACCOUNT_GROUP_COLOR } from '../constants'
 
-export interface AccountGroupFormValue {
+export interface AccountGroupFormValue extends AccountGroupPolicy {
   modelMultipliers: { model: string, multiplier: string, scope: MultiplierScope }[]
   dailyLimitUsd: string
   weeklyLimitUsd: string
@@ -114,6 +115,10 @@ export function useAccountGroups() {
   function openEdit(group: AccountGroup) {
     editingGroup.value = group
     form.value = {
+      modelAccess: { mode: group.modelAccess?.mode ?? 'all', models: [...(group.modelAccess?.models ?? [])] },
+      fastMode: group.fastMode ?? 'default',
+      allowImageGeneration: group.allowImageGeneration ?? true,
+      allowSubagents: group.allowSubagents ?? true,
       modelMultipliers: Object.entries(group.modelMultipliers).map(([model, multiplier]) => ({ model, multiplier: typeof multiplier === 'string' ? multiplier : multiplier.multiplier, scope: typeof multiplier === 'string' ? 'all' : JSON.parse(JSON.stringify(multiplier.scope)) })),
       dailyLimitUsd: group.dailyLimitUsd,
       weeklyLimitUsd: group.weeklyLimitUsd,
@@ -130,6 +135,12 @@ export function useAccountGroups() {
     const name = form.value.name.trim()
     if (!name) {
       toast.warning('请输入分组名称')
+      return
+    }
+    const { modelAccess, fastMode, allowImageGeneration, allowSubagents } = form.value
+    const modelError = accountModelAccessError(modelAccess)
+    if (modelError) {
+      toast.warning(modelError)
       return
     }
     const dailyLimitUsd = form.value.dailyLimitUsd.trim() || '0'
@@ -152,26 +163,28 @@ export function useAccountGroups() {
     }
 
     await savingAction.run(async () => {
-      const updating = Boolean(editingGroup.value)
-      const description = form.value.description.trim() || null
-      if (editingGroup.value) {
-        await updateAccountGroup({ id: editingGroup.value.id, name, description, color, dailyLimitUsd, weeklyLimitUsd, modelMultipliers })
+      const current = editingGroup.value
+      const payload = {
+        name,
+        description: form.value.description.trim() || null,
+        color,
+        dailyLimitUsd,
+        weeklyLimitUsd,
+        modelMultipliers,
+        modelAccess,
+        fastMode,
+        allowImageGeneration,
+        allowSubagents,
       }
-      else {
-        await createAccountGroup({
-          modelMultipliers,
-          dailyLimitUsd,
-          weeklyLimitUsd,
-          name,
-          description,
-          color,
-        })
-      }
+      if (current)
+        await updateAccountGroup({ id: current.id, ...payload })
+      else
+        await createAccountGroup(payload)
       showFormModal.value = false
       editingGroup.value = null
       form.value = emptyForm()
       await Promise.all([query.execute(), loadReferenceKeys()])
-      toast.success(updating ? '分组已更新' : '分组已创建')
+      toast.success(current ? '分组已更新' : '分组已创建')
     }, {
       errorText: editingGroup.value ? '分组更新失败' : '分组创建失败',
     })
@@ -340,5 +353,16 @@ export function useAccountGroups() {
 }
 
 function emptyForm(): AccountGroupFormValue {
-  return { modelMultipliers: [], dailyLimitUsd: '0', weeklyLimitUsd: '0', name: '', description: '', color: DEFAULT_ACCOUNT_GROUP_COLOR }
+  return {
+    modelAccess: { mode: 'all', models: [] },
+    fastMode: 'default',
+    allowImageGeneration: true,
+    allowSubagents: true,
+    modelMultipliers: [],
+    dailyLimitUsd: '0',
+    weeklyLimitUsd: '0',
+    name: '',
+    description: '',
+    color: DEFAULT_ACCOUNT_GROUP_COLOR,
+  }
 }

@@ -134,7 +134,13 @@ impl AntigravityProvider {
         operation: &Operation,
         model: &UpstreamModelId,
         ctx: &AttemptContext,
+        search: bool,
     ) -> Result<PreparedRequest, ProviderError> {
+        let requests_search =
+            operation.requires_web_search() || (search && operation.is_native_web_search());
+        if requests_search != search {
+            return Err(unsent(Kind::InvalidRequest));
+        }
         let generate = match operation {
             Operation::CountTokens(count) if count.payload().protocol() == GENAI_PROTOCOL => {
                 return Ok(PreparedRequest {
@@ -150,11 +156,6 @@ impl AntigravityProvider {
             _ => return Err(unsent(Kind::Unsupported)),
         };
         let payload = generate.protocol_payload();
-        let search = payload.protocol() == CHAT_PROTOCOL
-            && payload
-                .body()
-                .get("web_search_options")
-                .is_some_and(Value::is_object);
         let streaming = payload
             .context()
             .get("stream")
@@ -193,6 +194,8 @@ impl AntigravityProvider {
         let body = serde_json::to_vec(body.as_ref()).map_err(|_| unsent(Kind::InvalidRequest))?;
         let mode = if search {
             GenerateMode::WebSearch
+        } else if projection.is_some() {
+            GenerateMode::Chat { stream: streaming }
         } else {
             GenerateMode::from(streaming)
         };
@@ -646,7 +649,12 @@ impl Provider for AntigravityProvider {
             }
         };
         let mut prepared = self
-            .prepare_request(request.operation(), &model, &ctx)
+            .prepare_request(
+                request.operation(),
+                &model,
+                &ctx,
+                request.candidate().uses_dedicated_web_search(),
+            )
             .map_err(respect_pin)?;
         let profile = match &self.profile {
             Some(service) => Some(
@@ -742,7 +750,7 @@ impl Provider for AntigravityProvider {
                 RequestKind::Generate(mode) => Box::pin(decode_cloud_code_response(
                     response,
                     CloudCodeResponseContext {
-                        stream: mode == GenerateMode::Stream,
+                        stream: mode.is_streaming(),
                         model: model.clone(),
                         deadline,
                         cancel,

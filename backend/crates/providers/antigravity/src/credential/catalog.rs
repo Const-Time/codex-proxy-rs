@@ -375,7 +375,7 @@ impl Catalog {
                 gateway_protocol::chat_completions::CHAT_PROTOCOL,
             ])
             .with_upstream_feature_validation()
-            .with_dedicated_web_search(search_models.clone())
+            .with_native_web_search_helper("gemini-3.1-flash-lite-preview", search_models.clone())
         };
         let mut models: BTreeMap<_, _> = members
             .into_iter()

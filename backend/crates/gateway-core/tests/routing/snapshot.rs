@@ -61,6 +61,7 @@ enum TestCatalogProvider {
     Unavailable,
     Empty,
     Sourced(Vec<gateway_core::account::ProviderAccountId>),
+    Entries(Vec<ProviderModelCapabilities>),
 }
 
 #[async_trait]
@@ -82,6 +83,7 @@ impl Provider for TestCatalogProvider {
                 UpstreamSendState::NotSent,
             )),
             Self::Empty => Ok(Vec::new()),
+            Self::Entries(entries) => Ok(entries.clone()),
             Self::Sourced(accounts) => Ok(vec![
                 ProviderModelCapabilities::new(
                     UpstreamModelId::new("upstream-model").unwrap(),
@@ -460,4 +462,176 @@ fn compiler_bounds_retries_when_revision_keeps_changing() {
         RuntimeSnapshotCompileError::RevisionChanged
     );
     assert_eq!(store.loads.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn standalone_genai_group_search_requires_one_group_to_allow_variant_and_target() {
+    use gateway_core::{
+        account::{AccountModelAccess, AccountModelAccessMode, FastMode, ProviderAccountId},
+        operation::{GenerateRequest, Operation, ProtocolPayload},
+        routing::{AccountGroupId, ReasoningModelVariant, RoutingContext},
+        validation::RoutingError,
+    };
+    use std::collections::BTreeSet;
+
+    let model = |name: &str| UpstreamModelId::new(name).unwrap();
+    let physical = model("physical");
+    let search = model("search");
+    let account = ProviderAccountId::new("acct_search").unwrap();
+    let generation_account = ProviderAccountId::new("acct_generation_only").unwrap();
+    let owners = BTreeSet::from([account.clone()]);
+    let capabilities = ModelCapabilities::new(BTreeSet::from([OperationKind::Generate]), None)
+        .with_generation_protocol(gateway_protocol::genai::GENAI_PROTOCOL)
+        .with_upstream_feature_validation()
+        .with_native_web_search_helper(
+            "helper",
+            BTreeMap::from([(account.clone(), search.clone())]),
+        );
+    let providers = Arc::new(
+        ProviderRegistry::new([Arc::new(TestCatalogProvider::Entries(vec![
+            ProviderModelCapabilities::new(
+                model("group"),
+                capabilities
+                    .clone()
+                    .with_reasoning_variants(BTreeMap::from([(
+                        "low".into(),
+                        ReasoningModelVariant {
+                            model: physical.clone(),
+                            accounts: owners.clone(),
+                        },
+                    )])),
+            )
+            .with_catalog_accounts(owners.clone()),
+            ProviderModelCapabilities::new(search.clone(), capabilities.clone())
+                .with_catalog_accounts(BTreeSet::from([generation_account.clone()])),
+            ProviderModelCapabilities::new(physical.clone(), capabilities)
+                .with_catalog_accounts(owners),
+        ])) as Arc<dyn Provider>])
+        .unwrap(),
+    );
+    let first = AccountGroupId::new(format!("grp_{:032x}", 1)).unwrap();
+    let second = AccountGroupId::new(format!("grp_{:032x}", 2)).unwrap();
+    let disabled = AccountGroupId::new(format!("grp_{:032x}", 3)).unwrap();
+    let allow = |models: &[&str]| {
+        AccountModelAccess::new(
+            AccountModelAccessMode::Allowlist,
+            models.iter().map(|m| (*m).to_owned()).collect(),
+        )
+        .unwrap()
+    };
+    let native = |body: serde_json::Value| {
+        Operation::Generate(GenerateRequest::from_protocol_payload(
+            ProtocolPayload::json_object(
+                gateway_protocol::genai::GENAI_PROTOCOL,
+                body.as_object().unwrap().clone(),
+            )
+            .unwrap()
+            .with_context(serde_json::Map::from_iter([(
+                "stream".into(),
+                serde_json::json!(false),
+            )])),
+        ))
+    };
+    let operation = native(serde_json::json!({"tools":[{"googleSearch":{}}]}));
+    let direct = native(
+        serde_json::json!({"tools":[{"googleSearch":{}}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"low"}}}),
+    );
+    let kind = ProviderKind::new("alpha").unwrap();
+    assert!(operation.is_native_web_search());
+    assert!(!direct.is_native_web_search());
+
+    for combined in [false, true] {
+        let facts = SnapshotFacts::new(
+            revision(1),
+            revision(1),
+            SettingsValues::new(3, 0, "smart", BTreeMap::new(), None, None),
+            vec![SnapshotClientPolicyFacts::new(
+                ClientApiKeyId::new("key_search").unwrap(),
+                PlaintextClientApiKey::new("sk_search").unwrap(),
+                vec![first.clone(), second.clone(), disabled.clone()],
+                RateLimits::unlimited(),
+            )],
+            vec![
+                SnapshotAccountGroupFacts::new(first.clone(), "Variant".into(), true)
+                    .with_model_access(allow(if combined {
+                        &["physical", "search"]
+                    } else {
+                        &["physical"]
+                    }))
+                    .with_fast_mode(FastMode::Ultrafast),
+                SnapshotAccountGroupFacts::new(second.clone(), "Target".into(), true)
+                    .with_model_access(allow(&["search"]))
+                    .with_fast_mode(FastMode::Enabled),
+                SnapshotAccountGroupFacts::new(disabled.clone(), "Disabled group".into(), false)
+                    .with_model_access(allow(&["physical", "search"]))
+                    .with_fast_mode(FastMode::Disabled)
+                    .with_image_generation(false)
+                    .with_subagents(false),
+            ],
+            vec![
+                SnapshotProviderAccountFacts::new(account.clone(), "alpha"),
+                SnapshotProviderAccountFacts::new(generation_account.clone(), "alpha"),
+            ],
+            [&first, &second, &disabled]
+                .into_iter()
+                .map(|group| SnapshotAccountGroupMemberFacts::new(group.clone(), account.clone()))
+                .collect(),
+        );
+        let store = Arc::new(TestSnapshotStore::new(Ok(facts)));
+        let snapshot =
+            block_on(RuntimeSnapshotCompiler::new(store, providers.clone()).compile()).unwrap();
+        let scope = snapshot.client_policies().next().unwrap().account_scope();
+        assert_eq!(scope.fast_mode(), FastMode::Disabled);
+        assert!(!scope.allows_image_generation());
+        assert!(!scope.allows_subagents());
+        let scope = Arc::new(scope.execution_target(Some(&kind), Some(&account), &BTreeSet::new()));
+        assert!(scope.allows_model(&account, "physical"));
+        assert!(scope.allows_model(&account, "search"));
+        assert_eq!(
+            scope.allows_models(&account, &["physical", "search"]),
+            combined
+        );
+        let plan = |model: &str, operation: &Operation| {
+            snapshot.plan(
+                &PublicModelId::new(model).unwrap(),
+                operation,
+                scope.clone(),
+                &RoutingContext::default(),
+            )
+        };
+
+        let helper = plan("helper", &operation).unwrap();
+        assert!(helper.candidates()[0].uses_dedicated_web_search());
+        assert_eq!(helper.candidates()[0].upstream_model(), Some(&search));
+        assert_eq!(
+            helper.candidates()[0].account_scope().account_ids(&kind),
+            std::slice::from_ref(&account)
+        );
+        let physical_plan = plan("physical", &operation).unwrap();
+        assert!(!physical_plan.candidates()[0].uses_dedicated_web_search());
+        assert_eq!(
+            physical_plan.candidates()[0].upstream_model(),
+            Some(&physical)
+        );
+        let explicit = plan("group", &direct).unwrap();
+        assert_eq!(explicit.candidates()[0].upstream_model(), Some(&physical));
+        if combined {
+            let grouped = plan("group", &operation).unwrap();
+            assert!(grouped.candidates()[0].uses_dedicated_web_search());
+            assert_eq!(grouped.candidates()[0].upstream_model(), Some(&search));
+        } else {
+            assert_eq!(
+                plan("group", &operation).unwrap_err(),
+                RoutingError::GroupModelDenied
+            );
+        }
+        assert_eq!(
+            snapshot
+                .public_models_for_scope(&scope)
+                .iter()
+                .map(PublicModelId::as_str)
+                .collect::<Vec<_>>(),
+            ["group", "physical"]
+        );
+    }
 }

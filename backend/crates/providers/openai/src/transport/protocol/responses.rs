@@ -553,6 +553,40 @@ fn failure_error(value: &Value) -> Option<&Value> {
         .or_else(|| value.get("error"))
 }
 
+pub(crate) fn fast_policy_tier(
+    mode: gateway_core::account::FastMode,
+    requested: Option<&Value>,
+    group_policy_configured: bool,
+    advertises: impl Fn(&str) -> bool,
+) -> Option<&'static str> {
+    use gateway_core::account::FastMode;
+
+    let tier = requested.and_then(Value::as_str);
+    let target = match mode {
+        FastMode::Disabled
+            if tier.is_some_and(|tier| {
+                ["priority", "fast", "ultrafast"]
+                    .iter()
+                    .any(|name| tier.trim().eq_ignore_ascii_case(name))
+            }) =>
+        {
+            "default"
+        }
+        // The server-wide Enabled default keeps explicit client tier selections.
+        FastMode::Enabled
+            if (group_policy_configured
+                || requested.is_none_or(Value::is_null)
+                || tier.is_some_and(|tier| tier.trim().eq_ignore_ascii_case("default")))
+                && advertises("priority") =>
+        {
+            "priority"
+        }
+        FastMode::Ultrafast if advertises("ultrafast") => "ultrafast",
+        _ => return None,
+    };
+    (tier != Some(target)).then_some(target)
+}
+
 impl CodexResponsesRequest {
     /// 从客户端原始 Responses JSON object 构造上游请求。
     ///
@@ -677,33 +711,21 @@ impl CodexResponsesRequest {
         self.body.get("service_tier").and_then(Value::as_str)
     }
 
-    /// 只改写顶层档位；开启需要目录证据，其他显式档位保留客户端选择
     pub(crate) fn apply_fast_policy(
         &mut self,
         mode: gateway_core::account::FastMode,
-        supports_priority: bool,
-    ) -> bool {
-        let tier = self.service_tier().map(str::trim);
-        let target = match mode {
-            gateway_core::account::FastMode::Disabled
-                if tier.is_some_and(|tier| {
-                    tier.eq_ignore_ascii_case("priority") || tier.eq_ignore_ascii_case("fast")
-                }) =>
-            {
-                "default"
-            }
-            gateway_core::account::FastMode::Enabled
-                if supports_priority
-                    && (matches!(self.body.get("service_tier"), None | Some(Value::Null))
-                        || tier.is_some_and(|tier| tier.eq_ignore_ascii_case("default"))) =>
-            {
-                "priority"
-            }
-            _ => return false,
-        };
-        self.body
-            .insert("service_tier".to_owned(), Value::String(target.to_owned()));
-        true
+        group_policy_configured: bool,
+        advertises: impl Fn(&str) -> bool,
+    ) {
+        if let Some(target) = fast_policy_tier(
+            mode,
+            self.body.get("service_tier"),
+            group_policy_configured,
+            advertises,
+        ) {
+            self.body
+                .insert("service_tier".to_owned(), Value::String(target.to_owned()));
+        }
     }
 
     /// 前一个 response ID。

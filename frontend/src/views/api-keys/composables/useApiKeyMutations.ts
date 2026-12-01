@@ -1,7 +1,8 @@
 import type { Ref } from 'vue'
-import type { getApiKeys } from '@/api'
+import type { ApiKeyBatchUpdateParam, getApiKeys } from '@/api'
 import { ref, shallowRef, watch } from 'vue'
 import {
+  batchUpdateApiKeys,
   createApiKey,
   deleteApiKey,
   disableApiKey,
@@ -17,6 +18,7 @@ import { useCopyText } from '@/composables/useCopyText'
 import { useIdSet } from '@/composables/useIdSet'
 import { useAuthStore } from '@/stores/modules/auth'
 import { errorMessage } from '@/utils/async'
+import { MAX_BATCH_KEY_COUNT } from '../constants'
 
 type ApiKeyRow = Awaited<ReturnType<typeof getApiKeys>>['items'][number]
 
@@ -28,6 +30,13 @@ export interface ApiKeyFormValue {
   requestsPerMinute: string
 }
 
+export interface ApiKeyBatchEditForm {
+  enabled: 'preserve' | 'enable' | 'disable'
+  groupId: string
+  maxConcurrency: string
+  requestsPerMinute: string
+}
+
 export function useApiKeyMutations(options: {
   selectedIds: Ref<Set<string>>
   reload: () => Promise<unknown>
@@ -35,6 +44,7 @@ export function useApiKeyMutations(options: {
   const copyText = useCopyText()
   const authStore = useAuthStore()
   const showFormModal = shallowRef(false)
+  const showBatchEditModal = shallowRef(false)
   const showDeleteModal = shallowRef(false)
   const showSingleDeleteModal = shallowRef(false)
   const showKeyModal = shallowRef(false)
@@ -43,16 +53,19 @@ export function useApiKeyMutations(options: {
   const editingKey = shallowRef<ApiKeyRow | null>(null)
   const pendingDeleteKey = shallowRef<ApiKeyRow | null>(null)
   const savingKeyAction = useAsyncAction()
+  const batchEditingAction = useAsyncAction()
   const deletingKeyAction = useAsyncAction()
   const batchDeletingAction = useAsyncAction()
   const updatingStatusKeys = useIdSet<string>()
   const revealingKeys = useIdSet<string>()
   const savingKey = savingKeyAction.loading
+  const batchEditing = batchEditingAction.loading
   const deletingKey = deletingKeyAction.loading
   const batchDeleting = batchDeletingAction.loading
   const updatingStatusKeyIds = updatingStatusKeys.ids
   const revealingKeyIds = revealingKeys.ids
   const form = ref<ApiKeyFormValue>(emptyForm())
+  const batchEditForm = ref<ApiKeyBatchEditForm>(emptyBatchEditForm())
 
   function openCreate() {
     editingKey.value = null
@@ -137,6 +150,60 @@ export function useApiKeyMutations(options: {
       }
     }
     return true
+  }
+
+  function openBatchEdit() {
+    const count = options.selectedIds.value.size
+    if (batchEditing.value || count === 0)
+      return
+    if (count > MAX_BATCH_KEY_COUNT) {
+      toast.warning(`每次最多编辑 ${MAX_BATCH_KEY_COUNT} 个 API Key`)
+      return
+    }
+    batchEditForm.value = emptyBatchEditForm()
+    showBatchEditModal.value = true
+  }
+
+  async function handleBatchEdit() {
+    if (batchEditing.value || !showBatchEditModal.value)
+      return
+    const ids = [...options.selectedIds.value]
+    if (ids.length === 0 || ids.length > MAX_BATCH_KEY_COUNT)
+      return
+
+    const fields = batchEditForm.value
+    const patch: Omit<ApiKeyBatchUpdateParam, 'ids'> = {}
+    if (fields.enabled !== 'preserve')
+      patch.enabled = fields.enabled === 'enable'
+    if (fields.groupId)
+      patch.groupIds = [fields.groupId]
+
+    if (authStore.isAdmin) {
+      for (const [field, label] of [['maxConcurrency', '最大并发'], ['requestsPerMinute', '每分钟请求数']] as const) {
+        const input = fields[field].trim()
+        if (!input)
+          continue
+        const value = Number(input)
+        if (!/^\d+$/.test(input) || !Number.isSafeInteger(value)) {
+          toast.warning(`${label}必须是非负整数，且不能超过 ${Number.MAX_SAFE_INTEGER}`)
+          return
+        }
+        patch[field] = value
+      }
+    }
+    if (Object.keys(patch).length === 0)
+      return
+
+    await batchEditingAction.run(async () => {
+      const { updated } = await batchUpdateApiKeys({ ids, ...patch })
+      const remaining = new Set(options.selectedIds.value)
+      for (const id of ids)
+        remaining.delete(id)
+      options.selectedIds.value = remaining
+      showBatchEditModal.value = false
+      await options.reload()
+      toast.success(`已更新 ${updated} 个 API Key`)
+    }, { errorText: '批量编辑失败' })
   }
 
   function requestDeleteKey(key: ApiKeyRow) {
@@ -237,6 +304,7 @@ export function useApiKeyMutations(options: {
 
   return {
     showFormModal,
+    showBatchEditModal,
     showDeleteModal,
     showSingleDeleteModal,
     showKeyModal,
@@ -245,14 +313,18 @@ export function useApiKeyMutations(options: {
     editingKey,
     pendingDeleteKey,
     savingKey,
+    batchEditing,
     deletingKey,
     batchDeleting,
     updatingStatusKeyIds,
     revealingKeyIds,
     form,
+    batchEditForm,
     openCreate,
     openEdit,
     requestSave,
+    openBatchEdit,
+    handleBatchEdit,
     requestDeleteKey,
     handleDelete,
     handleBatchDelete,
@@ -275,4 +347,8 @@ function emptyForm(): ApiKeyFormValue {
 
 function limitInputValue(limit: string | number) {
   return Number(limit) === 0 ? '' : String(limit)
+}
+
+function emptyBatchEditForm(): ApiKeyBatchEditForm {
+  return { enabled: 'preserve', groupId: '', maxConcurrency: '', requestsPerMinute: '' }
 }

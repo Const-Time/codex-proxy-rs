@@ -262,6 +262,7 @@ async fn user_counts_follow_grants_without_counting_keys_or_deleted_users() {
         groups
             .create_account_group(
                 NewAccountGroup {
+                    policy: Default::default(),
                     model_multipliers: Default::default(),
                     id: group_id(id),
                     name: id.into(),
@@ -370,6 +371,7 @@ async fn group_deletion_preserves_budget_history_without_blocking_removal() {
         groups
             .create_account_group(
                 NewAccountGroup {
+                    policy: Default::default(),
                     model_multipliers: Default::default(),
                     id: group_id(id),
                     name: id.to_owned(),
@@ -426,6 +428,7 @@ async fn group_deletion_removes_bound_keys_and_memberships_but_preserves_history
     groups
         .create_account_group(
             NewAccountGroup {
+                policy: Default::default(),
                 model_multipliers: Default::default(),
                 id: group_id(EMPTY_GROUP),
                 name: "Deleted group".into(),
@@ -596,6 +599,7 @@ async fn groups_aggregate_cross_provider_members_and_key_bindings_without_multip
     groups
         .create_account_group(
             NewAccountGroup {
+                policy: Default::default(),
                 model_multipliers: Default::default(),
                 budget: Default::default(),
 
@@ -611,6 +615,7 @@ async fn groups_aggregate_cross_provider_members_and_key_bindings_without_multip
     groups
         .create_account_group(
             NewAccountGroup {
+                policy: Default::default(),
                 model_multipliers: Default::default(),
                 budget: Default::default(),
 
@@ -765,6 +770,7 @@ async fn group_costs_should_include_statusless_websocket_but_reject_statusless_h
     groups
         .create_account_group(
             NewAccountGroup {
+                policy: Default::default(),
                 model_multipliers: Default::default(),
                 budget: Default::default(),
 
@@ -968,6 +974,7 @@ async fn plugin_groups_are_atomic_owned_idempotent_and_tombstoned_after_admin_de
         actor: context("plugin-resource-test"),
     };
     let command = |id: &str, name: &str| NewAccountGroup {
+        policy: Default::default(),
         id: group_id(id),
         name: name.into(),
         description: None,
@@ -1182,5 +1189,77 @@ async fn plugin_groups_are_atomic_owned_idempotent_and_tombstoned_after_admin_de
     assert_eq!(budgets, 0);
     let actor:Option<String>=sqlx::query_scalar("select actor_admin_user_id from admin_audit_events where action='plugin.group.ensure' limit 1").fetch_one(&db.pool).await.unwrap();
     assert_eq!(actor.as_deref(), Some("test-owner"));
+    db.close().await;
+}
+
+#[tokio::test]
+async fn group_policy_persists_and_partial_updates_preserve_omitted_fields() {
+    use gateway_admin::model::account_groups::{
+        AccountGroupPolicy, AccountGroupPolicyPatch, UpdateAccountGroup,
+    };
+    use gateway_core::account::{AccountModelAccess, AccountModelAccessMode, FastMode};
+    use gateway_store::postgres::{PgRuntimeSnapshotRepository, RuntimeSnapshotRepository};
+
+    let Some(db) = TestDatabase::create("group_policy").await else {
+        return;
+    };
+    let groups = PgAccountGroupRepository::new(db.pool.clone());
+    let id = group_id(MIXED_GROUP);
+    let policy = AccountGroupPolicy {
+        model_access: AccountModelAccess::new(
+            AccountModelAccessMode::Denylist,
+            vec!["blocked-model".into()],
+        )
+        .unwrap(),
+        fast_mode: FastMode::Ultrafast,
+        allow_image_generation: false,
+        allow_subagents: false,
+    };
+    let created = groups
+        .create_account_group(
+            NewAccountGroup {
+                id: id.clone(),
+                name: "Policy fixture".into(),
+                description: None,
+                color: group_color("#2563EBFF"),
+                policy: policy.clone(),
+                budget: Default::default(),
+                model_multipliers: Default::default(),
+            },
+            &context("create-group-policy"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.record.unwrap().policy, policy);
+
+    let updated = groups
+        .update_account_group(
+            UpdateAccountGroup {
+                id,
+                name: "Updated policy fixture".into(),
+                description: None,
+                color: group_color("#2563EBFF"),
+                policy: AccountGroupPolicyPatch {
+                    allow_image_generation: Some(true),
+                    ..Default::default()
+                },
+                budget: Default::default(),
+                model_multipliers: Default::default(),
+            },
+            &context("update-group-policy"),
+        )
+        .await
+        .unwrap();
+    let expected = AccountGroupPolicy {
+        allow_image_generation: true,
+        ..policy
+    };
+    assert_eq!(updated.record.unwrap().policy, expected);
+
+    let snapshot = PgRuntimeSnapshotRepository::new(db.pool.clone())
+        .load_runtime_snapshot()
+        .await
+        .unwrap();
+    assert_eq!(snapshot.account_groups[0].policy, expected);
     db.close().await;
 }

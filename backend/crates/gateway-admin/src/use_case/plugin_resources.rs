@@ -112,6 +112,7 @@ impl PluginResourceService for DefaultPluginResourceService {
         let color = AccountGroupColor::parse(&command.color)
             .ok_or_else(|| AdminError::invalid("分组颜色无效"))?;
         let group = NewAccountGroup {
+            policy: Default::default(),
             id: AccountGroupId::new(format!("grp_{}", uuid::Uuid::now_v7().simple()))
                 .map_err(|_| AdminError::internal("分组 ID 无效"))?,
             name: command.name,

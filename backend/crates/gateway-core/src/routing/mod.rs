@@ -139,6 +139,7 @@ pub struct ModelCapabilities {
     native_generation_protocols: BTreeSet<&'static str>,
     translated_generation_protocols: BTreeSet<&'static str>,
     reasoning_variants: BTreeMap<String, ReasoningModelVariant>,
+    native_web_search_helper: Option<&'static str>,
     dedicated_web_search: Option<BTreeMap<crate::account::ProviderAccountId, UpstreamModelId>>,
 }
 
@@ -409,6 +410,7 @@ impl ModelCapabilities {
             native_generation_protocols: BTreeSet::new(),
             translated_generation_protocols: BTreeSet::new(),
             reasoning_variants: BTreeMap::new(),
+            native_web_search_helper: None,
             dedicated_web_search: None,
         }
     }
@@ -456,6 +458,17 @@ impl ModelCapabilities {
     ) -> Self {
         self.reasoning_variants = variants;
         self
+    }
+
+    /// Resolve standalone native search through per-account target declarations.
+    #[must_use]
+    pub fn with_native_web_search_helper(
+        mut self,
+        model: &'static str,
+        targets: BTreeMap<crate::account::ProviderAccountId, UpstreamModelId>,
+    ) -> Self {
+        self.native_web_search_helper = Some(model);
+        self.with_dedicated_web_search(targets)
     }
 
     #[must_use]
@@ -591,6 +604,7 @@ pub struct RoutingContext {
 /// 已绑定 Provider 的请求候选；模型端点携带真实上游模型，原生端点不虚构模型。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderCandidate {
+    dedicated_web_search: bool,
     presentation: Option<Arc<ModelPresentation>>,
     provider: ProviderKind,
     upstream_model: Option<UpstreamModelId>,
@@ -600,6 +614,12 @@ pub struct ProviderCandidate {
 }
 
 impl ProviderCandidate {
+    /// The route resolved the operation to a dedicated account search target.
+    #[must_use]
+    pub const fn uses_dedicated_web_search(&self) -> bool {
+        self.dedicated_web_search
+    }
+
     pub(crate) fn frozen_reasoning_effort(&self) -> Option<&str> {
         self.frozen_reasoning_effort.as_deref()
     }

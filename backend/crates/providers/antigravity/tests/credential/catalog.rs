@@ -60,10 +60,13 @@ fn catalog_compiles_declared_variants_and_binds_search_per_account() {
         .with_generation_protocol(GENAI_PROTOCOL)
         .with_translated_generation_protocols([CHAT_PROTOCOL])
         .with_upstream_feature_validation()
-        .with_dedicated_web_search(BTreeMap::from([
-            (first.clone(), model("search-one")),
-            (second.clone(), model("search-two")),
-        ]))
+        .with_native_web_search_helper(
+            "gemini-3.1-flash-lite-preview",
+            BTreeMap::from([
+                (first.clone(), model("search-one")),
+                (second.clone(), model("search-two")),
+            ]),
+        )
     };
     let entry = |id| {
         models

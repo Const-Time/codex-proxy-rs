@@ -46,6 +46,22 @@ pub(in crate::openai) async fn respond(
             return forward::send_gateway_error(connection, &error, &input.correlation_id).await;
         }
     };
+    if let Err(error) = prepared
+        .client()
+        .check_group_permissions(input.decoded.operation())
+    {
+        service
+            .record_response_rejection(
+                &prepared,
+                &input.decoded,
+                ClientTransport::WebSocket,
+                "/v1/responses",
+                &error,
+            )
+            .await;
+        let request_id = prepared.request_id().as_str().into();
+        return forward::send_gateway_error(connection, &error, &request_id).await;
+    }
     let prepared = prepared.with_connection_cancellation(connection.cancellation());
     let context = super::root::context(
         &prepared,

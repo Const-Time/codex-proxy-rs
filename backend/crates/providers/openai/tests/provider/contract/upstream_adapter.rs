@@ -1,4 +1,5 @@
 use super::*;
+use gateway_core::account::FastMode;
 use gateway_core::engine::provider::EventStream;
 use gateway_core::engine::upstream_adapter::{
     UpstreamAdapter, UpstreamAdapterInvocation, UpstreamAdapterPlan,
@@ -69,13 +70,14 @@ fn custom_operation() -> Operation {
     ))
 }
 
-fn adapter_context(plan: Arc<Plan>) -> AttemptContext {
+fn adapter_context(plan: Arc<Plan>, fast_mode: FastMode) -> AttemptContext {
     AttemptContext::new(
         RequestAttemptContext::new(
             ModelRequestId::new("req_adapter").unwrap(),
             ClientApiKeyId::new("key_adapter").unwrap(),
         )
-        .with_upstream_adapters(Some(plan)),
+        .with_upstream_adapters(Some(plan))
+        .with_fast_mode(fast_mode),
         NonZeroU32::new(1).unwrap(),
         gateway_core::lifecycle::Deadline::default(),
         account_policy(),
@@ -99,7 +101,7 @@ async fn upstream_adapter_uses_selected_account_frozen_model_and_local_tier_bill
     let operation = custom_operation();
     let request = planned_request("openai", operation.clone());
     let mut output = provider
-        .execute(request, adapter_context(plan))
+        .execute(request, adapter_context(plan, FastMode::Default))
         .await
         .unwrap();
     assert_eq!(adapter.calls.load(Ordering::SeqCst), 0);
@@ -186,7 +188,12 @@ async fn upstream_adapter_bills_openai_protocol_using_the_requested_tier() {
         output_tokens: 10,
         ..TokenUsage::default()
     });
-    for requested in [Some("priority"), Some("ultrafast"), None] {
+    for (policy, requested, effective) in [
+        (FastMode::Default, Some("priority"), Some("priority")),
+        (FastMode::Default, Some("ultrafast"), Some("ultrafast")),
+        (FastMode::Default, None, None),
+        (FastMode::Disabled, Some("ultrafast"), Some("default")),
+    ] {
         let adapter = Arc::new(Adapter::default());
         let plan = Arc::new(Plan {
             adapter: adapter.clone(),
@@ -204,11 +211,24 @@ async fn upstream_adapter_bills_openai_protocol_using_the_requested_tier() {
             ProtocolPayload::json_object("openai", body).unwrap(),
         ));
         let mut output = provider
-            .execute(planned_request("openai", operation), adapter_context(plan))
+            .execute(
+                planned_request("openai", operation),
+                adapter_context(plan, policy),
+            )
             .await
             .unwrap();
         assert!(output.next().await.unwrap().is_err());
         let invocation = adapter.invocation.lock().unwrap().take().unwrap();
+        let Operation::Generate(sent) = invocation.operation else {
+            panic!("expected generation operation");
+        };
+        assert_eq!(
+            sent.protocol_payload()
+                .body()
+                .get("service_tier")
+                .and_then(Value::as_str),
+            effective,
+        );
         let expected = openai_billing_breakdown("gpt-5.4", billing_usage, requested)
             .unwrap()
             .calculated_cost();
@@ -238,7 +258,7 @@ async fn upstream_adapter_revocation_before_poll_never_invokes_plugin() {
     let mut output = provider
         .execute(
             planned_request("openai", custom_operation()),
-            adapter_context(plan),
+            adapter_context(plan, FastMode::Default),
         )
         .await
         .unwrap();
@@ -262,7 +282,7 @@ async fn upstream_adapter_rejection_and_account_scope_do_not_fall_back_to_native
     let error = provider
         .execute(
             planned_request("openai", custom_operation()),
-            adapter_context(plan),
+            adapter_context(plan, FastMode::Default),
         )
         .await
         .err()
@@ -277,7 +297,7 @@ async fn upstream_adapter_rejection_and_account_scope_do_not_fall_back_to_native
     let error = provider
         .execute(
             planned_request("openai", custom_operation()),
-            adapter_context(plan),
+            adapter_context(plan, FastMode::Default),
         )
         .await
         .err()

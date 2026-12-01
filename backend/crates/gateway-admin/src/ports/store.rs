@@ -22,8 +22,8 @@ use crate::model::{
     },
     auth::{AdminAuditEvent, AdminSession},
     client_keys::{
-        ClientKeyListQuery, ClientKeyPage, ClientKeyRecord, ClientKeySecret, DeleteClientKey,
-        NewClientKey, SetClientKeyEnabled, UpdateClientKey,
+        BatchUpdateClientKeys, ClientKeyListQuery, ClientKeyPage, ClientKeyRecord, ClientKeySecret,
+        DeleteClientKey, NewClientKey, SetClientKeyEnabled, UpdateClientKey,
     },
     observability::{
         DashboardObservation, DashboardRuntimeSlots, DiagnosticDimension, DiagnosticObservation,
@@ -498,6 +498,18 @@ pub trait ClientKeyStore: Send + Sync {
         command: UpdateClientKey,
         context: &MutationContext,
     ) -> AdminStoreResult<(Revision, ClientKeyRecord)>;
+
+    async fn batch_update_client_keys(
+        &self,
+        _command: BatchUpdateClientKeys,
+        _context: &MutationContext,
+    ) -> AdminStoreResult<Revision> {
+        Err(AdminStoreError::new(
+            AdminStoreErrorKind::Unavailable,
+            "client API key",
+            "batch update is unavailable",
+        ))
+    }
 
     async fn set_client_key_enabled(
         &self,

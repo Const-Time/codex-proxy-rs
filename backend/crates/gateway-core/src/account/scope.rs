@@ -1,6 +1,6 @@
 //! 请求认证时冻结的账号范围与目录，不依赖路由选择器。
 
-use super::ProviderAccountId;
+use super::{AccountModelAccess, AccountModelAccessMode, FastMode, ProviderAccountId};
 use crate::identity::ProviderKind;
 use crate::validation::{IdentifierError, RoutingError};
 use std::{
@@ -88,6 +88,7 @@ pub struct RuntimeAccountDirectory {
     accounts: BTreeMap<ProviderAccountId, RuntimeAccount>,
     providers_with_accounts: BTreeSet<ProviderKind>,
     providers_by_group: BTreeMap<AccountGroupId, BTreeSet<ProviderKind>>,
+    group_model_access: Arc<BTreeMap<AccountGroupId, AccountModelAccess>>,
 }
 
 impl RuntimeAccountDirectory {
@@ -108,7 +109,17 @@ impl RuntimeAccountDirectory {
             accounts,
             providers_with_accounts,
             providers_by_group,
+            group_model_access: Arc::default(),
         }
+    }
+
+    #[must_use]
+    pub(crate) fn with_group_model_access(
+        mut self,
+        policies: BTreeMap<AccountGroupId, AccountModelAccess>,
+    ) -> Self {
+        self.group_model_access = Arc::new(policies);
+        self
     }
 
     #[must_use]
@@ -249,6 +260,9 @@ impl ClientRoutingScope {
 pub struct FrozenAccountScope {
     directory: Arc<RuntimeAccountDirectory>,
     client_scope: ClientRoutingScope,
+    fast_mode: FastMode,
+    allow_image_generation: bool,
+    allow_subagents: bool,
 }
 
 impl FrozenAccountScope {
@@ -260,32 +274,111 @@ impl FrozenAccountScope {
         Self {
             directory,
             client_scope,
+            fast_mode: FastMode::Default,
+            allow_image_generation: true,
+            allow_subagents: true,
         }
     }
 
     #[must_use]
+    pub(crate) const fn with_group_features(
+        mut self,
+        fast_mode: FastMode,
+        allow_image_generation: bool,
+        allow_subagents: bool,
+    ) -> Self {
+        self.fast_mode = fast_mode;
+        self.allow_image_generation = allow_image_generation;
+        self.allow_subagents = allow_subagents;
+        self
+    }
+
+    #[must_use]
+    pub const fn fast_mode(&self) -> FastMode {
+        self.fast_mode
+    }
+
+    #[must_use]
+    pub const fn allows_image_generation(&self) -> bool {
+        self.allow_image_generation
+    }
+
+    #[must_use]
+    pub const fn allows_subagents(&self) -> bool {
+        self.allow_subagents
+    }
+
+    #[must_use]
     pub fn allows(&self, account_id: &ProviderAccountId) -> bool {
+        self.allows_with_model_access(account_id, |_| true)
+    }
+
+    fn allows_with_model_access(
+        &self,
+        account_id: &ProviderAccountId,
+        permits: impl Fn(&AccountModelAccess) -> bool,
+    ) -> bool {
         let Some(account) = self.directory.account(account_id) else {
             return false;
         };
+        if !permits(account.model_access()) {
+            return false;
+        }
         match &self.client_scope {
             ClientRoutingScope::AllAccounts => true,
             ClientRoutingScope::Restricted {
                 enabled_group_ids, ..
             } => account
                 .group_ids()
-                .iter()
-                .any(|group_id| enabled_group_ids.contains(group_id)),
+                .intersection(enabled_group_ids)
+                .any(|group_id| {
+                    self.directory
+                        .group_model_access
+                        .get(group_id)
+                        .is_none_or(&permits)
+                }),
         }
     }
 
     #[must_use]
     pub fn allows_model(&self, account_id: &ProviderAccountId, upstream_model: &str) -> bool {
-        self.allows(account_id)
-            && self
-                .directory
-                .account(account_id)
-                .is_some_and(|account| account.model_access.allows(upstream_model))
+        self.allows_models(account_id, &[upstream_model])
+    }
+
+    /// Every model in a single route must be permitted by the same eligible group.
+    #[must_use]
+    pub fn allows_models(&self, account_id: &ProviderAccountId, models: &[&str]) -> bool {
+        self.allows_with_model_access(account_id, |access| {
+            models.iter().all(|model| access.allows(model))
+        })
+    }
+
+    /// Model-less upstream requests require an unrestricted account and group.
+    #[must_use]
+    pub fn allows_unidentified_model(&self, account_id: &ProviderAccountId) -> bool {
+        self.allows_with_model_access(account_id, |access| {
+            access.mode() == AccountModelAccessMode::All
+        })
+    }
+
+    pub(crate) fn is_group_bound(&self) -> bool {
+        matches!(&self.client_scope, ClientRoutingScope::Restricted { .. })
+    }
+
+    pub(crate) fn groups_deny_models(&self, models: &[&str]) -> bool {
+        let ClientRoutingScope::Restricted {
+            enabled_group_ids, ..
+        } = &self.client_scope
+        else {
+            return false;
+        };
+        !enabled_group_ids.is_empty()
+            && enabled_group_ids.iter().all(|id| {
+                self.directory
+                    .group_model_access
+                    .get(id)
+                    .is_some_and(|access| models.iter().any(|model| !access.allows(model)))
+            })
     }
 
     #[must_use]
@@ -349,9 +442,11 @@ impl FrozenAccountScope {
             })
             .map(|(id, facts)| (id.clone(), facts.clone()))
             .collect();
-        Self::new(
-            Arc::new(RuntimeAccountDirectory::new(selected)),
-            self.client_scope.clone(),
-        )
+        let mut directory = RuntimeAccountDirectory::new(selected);
+        directory.group_model_access = Arc::clone(&self.directory.group_model_access);
+        Self {
+            directory: Arc::new(directory),
+            ..self.clone()
+        }
     }
 }

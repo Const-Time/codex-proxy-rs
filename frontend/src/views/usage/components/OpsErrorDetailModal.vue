@@ -30,8 +30,8 @@ const open = defineModel<boolean>({ default: false })
 const panelClass = 'min-w-0 rounded-cp-card bg-cp-fill-quaternary px-4 py-3.5'
 const panelTitleClass = 'm-0 text-cp-sm leading-none font-heavy text-cp-text-secondary'
 
-const accountLabel = computed(() => props.record?.accountEmail
-  || props.record?.accountName
+const accountLabel = computed(() => props.record?.accountName?.trim()
+  || props.record?.accountEmail?.trim()
   || props.record?.metadata.accountLabel
   || props.record?.accountId)
 const userLabel = computed(() => !personal?.value && props.record ? usageUserDisplay(props.record).label : null)

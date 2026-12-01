@@ -297,6 +297,7 @@ impl AccountRuntimeStore for FakeRuntimeStore {
 fn group_record() -> AccountGroupRecord {
     let now = Utc::now();
     AccountGroupRecord {
+        policy: Default::default(),
         model_multipliers: Default::default(),
         budget: Default::default(),
         id: group_id(),

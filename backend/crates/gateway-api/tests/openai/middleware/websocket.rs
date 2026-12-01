@@ -74,6 +74,49 @@ async fn released(f: &Fixture) {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn group_permissions_run_before_websocket_request_middleware() {
+    for (mode, field, value, code) in [
+        (
+            Mode::Rewrite,
+            "input",
+            json!([{"type":"additional_tools","tools":[{"type":"image_generation"}]}]),
+            "image_generation_disabled",
+        ),
+        (
+            Mode::ShortCircuit,
+            "client_metadata",
+            json!({"x-openai-subagent":"collab_spawn"}),
+            "subagents_disabled",
+        ),
+    ] {
+        let fixture = Fixture::with_restricted_group(mode).await;
+        let (_server, mut socket) = connect(&fixture).await;
+        let mut message = create();
+        message[field] = value;
+        send(&mut socket, message).await;
+        let denial = event(&mut socket).await;
+        assert_eq!(denial["type"], "error", "{denial}");
+        assert_eq!(denial["error"]["code"], code, "{denial}");
+        {
+            let entries = fixture.effects.entry_rejections.lock().unwrap();
+            let [entry] = entries.as_slice() else {
+                panic!("expected one entry rejection")
+            };
+            assert_eq!(entry.error.client_error_code(), Some(code));
+            assert_eq!(
+                entry.metadata.transport,
+                gateway_core::engine::execution::ClientTransport::WebSocket
+            );
+            assert_eq!(entry.requested_model.as_ref().unwrap().as_str(), "model-a");
+        }
+        assert!(fixture.plugin.seen.lock().unwrap().is_empty());
+        assert_eq!(fixture.effects.calls.load(Ordering::SeqCst), 0);
+        fixture.manager.shutdown().await;
+    }
+}
+
 #[tokio::test]
 async fn catalog_alias_websocket_uses_the_target_and_original_charge() {
     let f = Fixture::new(Mode::Catalog, false).await;

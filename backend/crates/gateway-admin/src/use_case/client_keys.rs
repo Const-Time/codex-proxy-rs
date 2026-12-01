@@ -13,8 +13,8 @@ use crate::{
     model::{
         AdminError, MutationContext,
         client_keys::{
-            ClientKeyCursorValue, ClientKeyListQuery, ClientKeyMutation, ClientKeyPage,
-            ClientKeySecret, ClientKeySortField, CreateClientKey, CreatedClientKey,
+            BatchUpdateClientKeys, ClientKeyCursorValue, ClientKeyListQuery, ClientKeyMutation,
+            ClientKeyPage, ClientKeySecret, ClientKeySortField, CreateClientKey, CreatedClientKey,
             DeleteClientKey, NewClientKey, SetClientKeyEnabled, UpdateClientKey,
         },
     },
@@ -43,6 +43,13 @@ pub trait ClientKeyService: Send + Sync {
         context: &MutationContext,
         command: UpdateClientKey,
     ) -> Result<ClientKeyMutation, AdminError>;
+    async fn batch_update(
+        &self,
+        _context: &MutationContext,
+        _command: BatchUpdateClientKeys,
+    ) -> Result<crate::model::Revision, AdminError> {
+        Err(AdminError::internal("Batch API Key update is unavailable"))
+    }
     async fn set_enabled(
         &self,
         context: &MutationContext,
@@ -69,6 +76,23 @@ impl DefaultClientKeyService {
 
 #[async_trait]
 impl ClientKeyService for DefaultClientKeyService {
+    async fn batch_update(
+        &self,
+        context: &MutationContext,
+        command: BatchUpdateClientKeys,
+    ) -> Result<crate::model::Revision, AdminError> {
+        if !command.is_valid() {
+            return Err(AdminError::invalid("批量修改 API Key 请求不合法"));
+        }
+        let revision = self
+            .store
+            .batch_update_client_keys(command, context)
+            .await
+            .map_err(|error| map_store_error(error, "client API key"))?;
+        publish_committed(self.snapshot.as_ref(), revision).await?;
+        Ok(revision)
+    }
+
     async fn list(
         &self,
         owner: &str,

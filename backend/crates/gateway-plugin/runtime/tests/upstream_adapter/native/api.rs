@@ -344,6 +344,7 @@ async fn run(provider: &str, root: Option<&Path>) {
                 .update(
                     &actor(),
                     UpdateAccountGroup {
+                        policy: Default::default(),
                         id: AccountGroupId::new(group.id.clone()).unwrap(),
                         name: group.name.clone(),
                         description: None,

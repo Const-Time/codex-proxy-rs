@@ -11,6 +11,7 @@ import LastUsedAtCell from '@/components/LastUsedAtCell.vue'
 import { usePageSelection } from '@/composables/usePageSelection'
 import { useUserGroupCatalog } from '@/composables/useUserGroupCatalog'
 import ApiKeyActions from './components/ApiKeyActions.vue'
+import ApiKeyBatchEditModal from './components/ApiKeyBatchEditModal.vue'
 import ApiKeyBudgetCell from './components/ApiKeyBudgetCell.vue'
 import ApiKeyCreateModal from './components/ApiKeyCreateModal.vue'
 import ApiKeyFilters from './components/ApiKeyFilters.vue'
@@ -44,6 +45,7 @@ const {
 
 const {
   showFormModal,
+  showBatchEditModal,
   showDeleteModal,
   showSingleDeleteModal,
   showKeyModal,
@@ -52,14 +54,18 @@ const {
   editingKey,
   pendingDeleteKey,
   savingKey,
+  batchEditing,
   deletingKey,
   batchDeleting,
   updatingStatusKeyIds,
   revealingKeyIds,
   form,
+  batchEditForm,
   openCreate,
   openEdit,
   requestSave,
+  openBatchEdit,
+  handleBatchEdit,
   requestDeleteKey,
   handleDelete,
   handleBatchDelete,
@@ -88,8 +94,8 @@ const {
 })
 
 watch(
-  showFormModal,
-  open => open && void loadGroups(),
+  [showFormModal, showBatchEditModal],
+  ([formOpen, batchOpen]) => (formOpen || batchOpen) && void loadGroups(),
 )
 </script>
 
@@ -119,9 +125,11 @@ watch(
           >
             <template #toolbar-actions>
               <ApiKeyFilters
+                :batch-editing="batchEditing"
                 :batch-deleting="batchDeleting"
                 :selected-count="selectedIds.size"
                 @create="openCreate"
+                @edit-selected="openBatchEdit"
                 @delete-selected="showDeleteModal = true"
               />
             </template>
@@ -208,6 +216,16 @@ watch(
       :api-key="selectedUseKey"
       :api-base-url="openAiBaseUrl"
       @copy="copyToClipboard"
+    />
+
+    <ApiKeyBatchEditModal
+      v-model="showBatchEditModal"
+      v-model:form="batchEditForm"
+      :groups="groups"
+      :group-loading="loadingGroups"
+      :selected-count="selectedIds.size"
+      :saving="batchEditing"
+      @save="handleBatchEdit"
     />
 
     <BaseConfirmModal

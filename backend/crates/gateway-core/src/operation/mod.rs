@@ -414,19 +414,8 @@ impl GenerateRequest {
     /// 返回客户端是否请求了图片生成工具。
     #[must_use]
     pub fn image_generation_requested(&self) -> bool {
-        let protocol = self.protocol_payload().protocol();
-        if protocol != "openai" {
-            return gateway_protocol::request::request_facts(protocol, self.body())
-                .image_generation;
-        }
-        self.body()
-            .get("tools")
-            .and_then(Value::as_array)
-            .is_some_and(|tools| {
-                tools.iter().any(|tool| {
-                    tool.get("type").and_then(Value::as_str) == Some("image_generation")
-                })
-            })
+        gateway_protocol::request::request_facts(self.protocol_payload().protocol(), self.body())
+            .image_generation
     }
 
     /// 返回指定 Provider 的连接内会话状态。
@@ -679,7 +668,16 @@ impl Operation {
         observation.reasoning_effort
     }
 
-    pub(crate) fn requires_web_search(&self) -> bool {
+    pub fn is_native_web_search(&self) -> bool {
+        matches!(self, Self::Generate(request) if {
+            let payload = request.protocol_payload();
+            payload.protocol() == gateway_protocol::genai::GENAI_PROTOCOL
+                && gateway_protocol::genai::is_standalone_web_search(payload.body(), payload.context())
+        })
+    }
+
+    #[must_use]
+    pub fn requires_web_search(&self) -> bool {
         matches!(self, Self::Generate(request) if {
             let payload = request.protocol_payload();
             payload.protocol() == gateway_protocol::chat_completions::CHAT_PROTOCOL

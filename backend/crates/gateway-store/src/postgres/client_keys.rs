@@ -17,7 +17,7 @@ use gateway_admin::{
         MutationContext,
         account_groups::AccountGroupRef as AdminAccountGroupRef,
         client_keys::{
-            ClientKeyCursor as AdminClientKeyCursor,
+            BatchUpdateClientKeys, ClientKeyCursor as AdminClientKeyCursor,
             ClientKeyCursorValue as AdminClientKeyCursorValue,
             ClientKeyListQuery as AdminClientKeyListQuery, ClientKeyPage as AdminClientKeyPage,
             ClientKeyRecord as AdminClientKeyRecord, ClientKeySecret as AdminClientKeySecret,
@@ -40,7 +40,7 @@ use sqlx::{PgPool, Postgres, QueryBuilder, Transaction};
 use tokio::sync::Notify;
 
 use crate::{
-    StoreError, StoreResult, admin_revision, admin_store_error, mutation_audit,
+    Revision, StoreError, StoreResult, admin_revision, admin_store_error, mutation_audit,
     postgres_unavailable, require_nonempty,
 };
 
@@ -1024,6 +1024,17 @@ impl ClientKeyStore for PgAdminClientKeyStore {
         Ok((admin_revision(revision)?, self.required_record(&id).await?))
     }
 
+    async fn batch_update_client_keys(
+        &self,
+        command: BatchUpdateClientKeys,
+        context: &MutationContext,
+    ) -> AdminStoreResult<gateway_admin::model::Revision> {
+        batch_update_owned_keys(&self.keys.pool, command, context)
+            .await
+            .map_err(|error| admin_store_error(ENTITY, error))
+            .and_then(admin_revision)
+    }
+
     async fn set_client_key_enabled(
         &self,
         command: SetClientKeyEnabled,
@@ -1220,6 +1231,16 @@ pub(super) async fn authorize_key_mutation(
     key_id: Option<&str>,
     groups: Option<&[String]>,
 ) -> StoreResult<String> {
+    let (owner, _) = authorize_personal_key_write(tx, audit, key_id, groups).await?;
+    Ok(owner.to_owned())
+}
+
+async fn authorize_personal_key_write<'a>(
+    tx: &mut Transaction<'_, Postgres>,
+    audit: &'a super::AdminAuditEvent,
+    key_id: Option<&str>,
+    groups: Option<&[String]>,
+) -> StoreResult<(&'a str, bool)> {
     let owner = audit
         .actor_admin_user_id
         .as_deref()
@@ -1233,6 +1254,10 @@ pub(super) async fn authorize_key_mutation(
     .await
     .map_err(|_| postgres_unavailable("authorize key owner"))?
     .ok_or_else(|| invalid("user is disabled or missing"))?;
+    let is_admin = user
+        .try_get::<String, _>("role")
+        .map_err(|_| invalid("invalid user role"))?
+        == "admin";
     if let Some(id) = key_id {
         let found = sqlx::query_scalar::<_, String>(
             "select id from client_api_keys where id = $1 and owner_user_id = $2 for update",
@@ -1255,13 +1280,101 @@ pub(super) async fn authorize_key_mutation(
         }
         let allowed = sqlx::query_scalar::<_, bool>("select exists(select 1 from account_groups g where g.id = $1 and g.enabled
             and ($3 or exists(select 1 from user_account_groups ug where ug.user_id = $2 and ug.account_group_id = g.id)))")
-            .bind(&groups[0]).bind(owner).bind(user.get::<String,_>("role") == "admin" && !user.get::<bool,_>("group_grants_configured"))
+            .bind(&groups[0]).bind(owner).bind(is_admin && !user.try_get::<bool,_>("group_grants_configured").map_err(|_| invalid("invalid user grants"))?)
             .fetch_one(&mut **tx).await.map_err(|_| postgres_unavailable("authorize key group"))?;
         if !allowed {
             return Err(invalid("account group is not available to this user"));
         }
     }
-    Ok(owner.to_owned())
+    Ok((owner, is_admin))
+}
+
+async fn batch_update_owned_keys(
+    pool: &PgPool,
+    command: BatchUpdateClientKeys,
+    context: &MutationContext,
+) -> StoreResult<Revision> {
+    if !command.is_valid() {
+        return Err(invalid("invalid batch Key update"));
+    }
+    let ids: Vec<_> = command.ids.iter().map(ClientApiKeyId::as_str).collect();
+    let group_ids = command.group_ids.as_ref().map(|groups| {
+        groups
+            .iter()
+            .map(|group| group.as_str().to_owned())
+            .collect::<Vec<_>>()
+    });
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|_| postgres_unavailable("begin batch Key update"))?;
+    let revision = super::bump_config_revision_in_transaction(&mut tx).await?;
+    let authorization = mutation_audit(context, "update", "client_api_key", ids[0], Vec::new());
+    let (owner, is_admin) =
+        authorize_personal_key_write(&mut tx, &authorization, None, group_ids.as_deref()).await?;
+    if !is_admin && (command.max_concurrency.is_some() || command.requests_per_minute.is_some()) {
+        return Err(invalid("only administrators can configure Key limits"));
+    }
+    let max_concurrency = command.max_concurrency.map(to_i64).transpose()?;
+    let requests_per_minute = command.requests_per_minute.map(to_i64).transpose()?;
+    let fields: Vec<_> = [
+        (command.enabled.is_some(), "enabled"),
+        (group_ids.is_some(), "group_ids"),
+        (max_concurrency.is_some(), "max_concurrency"),
+        (requests_per_minute.is_some(), "requests_per_minute"),
+    ]
+    .into_iter()
+    .filter(|(changed, _)| *changed)
+    .map(|(_, field)| field.to_owned())
+    .collect();
+    let updated = sqlx::query(
+        "update client_api_keys
+         set enabled = coalesce($3, enabled),
+             max_concurrency = coalesce($4, max_concurrency),
+             requests_per_minute = coalesce($5, requests_per_minute),
+             updated_at = now()
+         where owner_user_id = $1 and id = any($2::text[])",
+    )
+    .bind(owner)
+    .bind(&ids)
+    .bind(command.enabled)
+    .bind(max_concurrency)
+    .bind(requests_per_minute)
+    .execute(&mut *tx)
+    .await
+    .map_err(|_| postgres_unavailable("update owned Keys"))?;
+    if usize::try_from(updated.rows_affected()).ok() != Some(ids.len()) {
+        return Err(StoreError::NotFound {
+            entity: ENTITY,
+            id: "batch Key selection".to_owned(),
+        });
+    }
+    for id in ids {
+        let mut fields = fields.clone();
+        if let Some(groups) = &group_ids {
+            let previously_restricted = sqlx::query_scalar::<_, bool>(
+                "select exists(select 1 from client_api_key_groups where client_api_key_id = $1)",
+            )
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|_| postgres_unavailable("read prior batch Key group binding"))?;
+            replace_client_api_key_groups_in_transaction(&mut tx, id, groups).await?;
+            if !previously_restricted {
+                fields.push("routing_scope:all->groups".to_owned());
+            }
+        }
+        super::append_admin_audit_event_in_transaction(
+            &mut tx,
+            mutation_audit(context, "update", "client_api_key", id, fields),
+            revision,
+        )
+        .await?;
+    }
+    tx.commit()
+        .await
+        .map_err(|_| postgres_unavailable("commit batch Key update"))?;
+    Ok(revision)
 }
 
 pub(crate) async fn update_client_api_key_in_transaction(

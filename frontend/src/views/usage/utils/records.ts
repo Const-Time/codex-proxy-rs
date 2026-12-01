@@ -193,7 +193,7 @@ export function usageTransportTypeClass(transport?: string | null) {
 }
 
 export function usageAccountText(record: UsageCommonRecord) {
-  return record.accountEmail || record.accountName || record.accountId || '—'
+  return record.accountName?.trim() || record.accountEmail?.trim() || record.accountId || '—'
 }
 
 export function usageAuthenticationKind(record: UsageCommonRecord) {

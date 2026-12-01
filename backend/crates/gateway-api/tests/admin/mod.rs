@@ -31,8 +31,8 @@ use gateway_admin::{
             CodexDesktopWindowsDownloads,
         },
         client_keys::{
-            ClientKeyListQuery, ClientKeyPage, ClientKeyRecord, ClientKeySecret, DeleteClientKey,
-            NewClientKey, SetClientKeyEnabled, UpdateClientKey,
+            BatchUpdateClientKeys, ClientKeyListQuery, ClientKeyPage, ClientKeyRecord,
+            ClientKeySecret, DeleteClientKey, NewClientKey, SetClientKeyEnabled, UpdateClientKey,
         },
         observability::{
             DashboardObservation, DecimalAmount, DiagnosticDimension, DiagnosticObservation,
@@ -646,6 +646,7 @@ impl SettingsStore for MemorySettingsStore {
 
 #[derive(Default)]
 pub(super) struct MemoryClientKeyStore {
+    batch_updates: Mutex<Vec<(MutationContext, BatchUpdateClientKeys)>>,
     owners: Mutex<BTreeMap<String, String>>,
     reveals: Mutex<Vec<(String, String)>>,
 }
@@ -671,6 +672,7 @@ impl MemoryAccountGroupStore {
             (
                 primary_id.clone(),
                 AccountGroupRecord {
+                    policy: Default::default(),
                     model_multipliers: Default::default(),
                     budget: Default::default(),
                     id: primary_id,
@@ -695,6 +697,7 @@ impl MemoryAccountGroupStore {
             (
                 secondary_id.clone(),
                 AccountGroupRecord {
+                    policy: Default::default(),
                     model_multipliers: Default::default(),
                     budget: Default::default(),
                     id: secondary_id,
@@ -830,6 +833,7 @@ impl AccountGroupStore for MemoryAccountGroupStore {
         let mut state = self.state.lock().expect("account groups");
         let now = Utc::now();
         let record = AccountGroupRecord {
+            policy: command.policy,
             model_multipliers: Default::default(),
             budget: command.budget,
             id: command.id.clone(),
@@ -861,6 +865,18 @@ impl AccountGroupStore for MemoryAccountGroupStore {
             .groups
             .get_mut(&command.id)
             .ok_or_else(|| not_found("account group"))?;
+        if let Some(model_access) = command.policy.model_access {
+            record.policy.model_access = model_access;
+        }
+        if let Some(fast_mode) = command.policy.fast_mode {
+            record.policy.fast_mode = fast_mode;
+        }
+        if let Some(allowed) = command.policy.allow_image_generation {
+            record.policy.allow_image_generation = allowed;
+        }
+        if let Some(allowed) = command.policy.allow_subagents {
+            record.policy.allow_subagents = allowed;
+        }
         record.budget = command.budget;
         record.name = command.name;
         record.description = command.description;
@@ -916,6 +932,18 @@ fn mutation(
 
 #[async_trait]
 impl ClientKeyStore for MemoryClientKeyStore {
+    async fn batch_update_client_keys(
+        &self,
+        command: BatchUpdateClientKeys,
+        context: &MutationContext,
+    ) -> AdminStoreResult<Revision> {
+        self.batch_updates
+            .lock()
+            .unwrap()
+            .push((context.clone(), command));
+        Ok(Revision::new(2).unwrap())
+    }
+
     async fn list_client_keys(
         &self,
         _owner: &str,

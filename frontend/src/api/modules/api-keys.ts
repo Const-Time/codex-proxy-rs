@@ -68,6 +68,19 @@ interface ApiKeyUpdateParam extends ApiKeyWriteParam {
   id: string
 }
 
+export interface ApiKeyBatchUpdateParam {
+  ids: string[]
+  enabled?: boolean
+  groupIds?: string[]
+  maxConcurrency?: number
+  requestsPerMinute?: number
+}
+
+interface ApiKeyBatchUpdateResponse {
+  updated: number
+  configRevision: number
+}
+
 interface ApiKeyIdParam {
   id: string
 }
@@ -91,6 +104,14 @@ export function createApiKey(data: ApiKeyWriteParam) {
 export function updateApiKey(data: ApiKeyUpdateParam) {
   return request<ApiKeyMutationResponse>({
     url: '/api/admin/client-keys/update',
+    method: 'POST',
+    data,
+  })
+}
+
+export function batchUpdateApiKeys(data: ApiKeyBatchUpdateParam) {
+  return request<ApiKeyBatchUpdateResponse>({
+    url: '/api/admin/client-keys/batch-update',
     method: 'POST',
     data,
   })

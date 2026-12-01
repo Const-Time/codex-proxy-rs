@@ -657,13 +657,29 @@ async fn provider_with_catalog_transport(
 ) -> GrokBuildProvider {
     let store = MemoryProviderAccountStore::shared();
     let account_store: Arc<dyn ProviderAccountStore> = store.clone();
-    let repository = GrokCredentialRepository::new(account_store);
     seed_input(
         &store,
         &create_input("catalog-provider", "subject-provider"),
     )
     .await
     .expect("catalog account");
+    provider_from_catalog_store(
+        selector,
+        transport,
+        recovery,
+        account_store,
+        catalog_transport,
+    )
+}
+
+fn provider_from_catalog_store(
+    selector: Arc<dyn GrokSessionSelector>,
+    transport: Arc<StubInferenceTransport>,
+    recovery: Arc<StubRecovery>,
+    account_store: Arc<dyn ProviderAccountStore>,
+    catalog_transport: Arc<dyn GrokModelCatalogTransport>,
+) -> GrokBuildProvider {
+    let repository = GrokCredentialRepository::new(account_store);
     let cache: Arc<dyn GrokCredentialCatalogCache> = MemoryGrokCatalogCache::shared();
     let catalog = Arc::new(crate::support::grok_catalog_service(
         repository,
@@ -3339,6 +3355,10 @@ async fn provider_compiles_realtime_catalog_capabilities() {
         .expect("capabilities");
     assert_eq!(capabilities.len(), 1);
     assert_eq!(capabilities[0].upstream_model().as_str(), MODEL);
+    assert_eq!(
+        capabilities[0].catalog_accounts(),
+        Some(&BTreeSet::from([account_id("catalog-provider")]))
+    );
     assert!(
         capabilities[0]
             .capabilities()
@@ -3358,6 +3378,129 @@ async fn provider_compiles_realtime_catalog_capabilities() {
     assert_eq!(presentation.context_window_tokens(), Some(1_000_000));
     assert_eq!(presentation.max_context_window_tokens(), Some(1_000_000));
     assert!(presentation.agent_tools());
+}
+
+#[tokio::test]
+async fn model_directory_and_routing_use_the_account_owners_of_each_plan() {
+    use gateway_core::{
+        account::{AccountModelAccess, AccountModelAccessMode},
+        engine::provider::ProviderRegistry,
+        policy::{PlaintextClientApiKey, RateLimits},
+        routing::{AccountGroupId, snapshot::*},
+        settings::SettingsValues,
+    };
+
+    struct PlanCatalogs;
+    impl GrokModelCatalogTransport for PlanCatalogs {
+        fn execute(&self, request: GrokModelCatalogRequest) -> GrokModelCatalogTransportFuture<'_> {
+            let subject = request
+                .headers()
+                .iter()
+                .find(|header| header.name() == "x-userid")
+                .map(|header| header.value().expose());
+            let body = match subject {
+                Some("subject-pro") => CATALOG_FIXTURE,
+                Some("subject-standard") => CATALOG_WITHOUT_FEATURE_METADATA,
+                _ => panic!("unexpected catalog subject"),
+            };
+            Box::pin(async move { Ok(GrokModelCatalogTransportResponse::new(body, None)) })
+        }
+    }
+    struct ScopeFacts(SnapshotFacts);
+    impl SnapshotStorePort for ScopeFacts {
+        fn load_snapshot_facts(
+            &self,
+        ) -> futures::future::BoxFuture<'_, Result<SnapshotFacts, SnapshotStoreError>> {
+            Box::pin(async { Ok(self.0.clone()) })
+        }
+        fn current_config_revision(
+            &self,
+        ) -> futures::future::BoxFuture<'_, Result<ConfigRevision, SnapshotStoreError>> {
+            Box::pin(async { Ok(self.0.config_revision()) })
+        }
+    }
+
+    let store = MemoryProviderAccountStore::shared();
+    let mut pro = create_input("plan-pro", "subject-pro");
+    pro.account.plan_type = Some("pro".into());
+    seed_input(&store, &pro).await.unwrap();
+    seed_input(&store, &create_input("plan-standard", "subject-standard"))
+        .await
+        .unwrap();
+    let provider = provider_from_catalog_store(
+        StubSelector::success(),
+        StubInferenceTransport::success(),
+        StubRecovery::new(GrokCredentialRecoveryOutcome::Unavailable),
+        store,
+        Arc::new(PlanCatalogs),
+    );
+    let providers =
+        Arc::new(ProviderRegistry::new([Arc::new(provider) as Arc<dyn Provider>]).unwrap());
+    let revision = ConfigRevision::new(1).unwrap();
+    let standard = account_id("plan-standard");
+    let group = AccountGroupId::new("grp_00000000000000000000000000000001").unwrap();
+    let standard_model = "grok-catalog-entry";
+    for access in [
+        AccountModelAccess::all(),
+        AccountModelAccess::new(
+            AccountModelAccessMode::Allowlist,
+            vec![MODEL.into(), standard_model.into()],
+        )
+        .unwrap(),
+    ] {
+        let facts = SnapshotFacts::new(
+            revision,
+            revision,
+            SettingsValues::new(3, 0, "smart", BTreeMap::new(), None, None),
+            vec![SnapshotClientPolicyFacts::new(
+                ClientApiKeyId::new("key_xai_scoped").unwrap(),
+                PlaintextClientApiKey::new("sk_xai_scoped").unwrap(),
+                vec![group.clone()],
+                RateLimits::unlimited(),
+            )],
+            vec![
+                SnapshotAccountGroupFacts::new(group.clone(), "Standard accounts".into(), true)
+                    .with_model_access(access),
+            ],
+            vec![
+                SnapshotProviderAccountFacts::new(account_id("plan-pro"), "xai"),
+                SnapshotProviderAccountFacts::new(standard.clone(), "xai"),
+            ],
+            vec![SnapshotAccountGroupMemberFacts::new(
+                group.clone(),
+                standard.clone(),
+            )],
+        );
+        let snapshot = RuntimeSnapshotCompiler::new(Arc::new(ScopeFacts(facts)), providers.clone())
+            .compile()
+            .await
+            .unwrap();
+        let scope = snapshot.client_policies().next().unwrap().account_scope();
+        let pro_model = PublicModelId::new(MODEL).unwrap();
+        let standard_model = PublicModelId::new(standard_model).unwrap();
+        assert_eq!(
+            snapshot.public_models_for_scope(scope),
+            std::slice::from_ref(&standard_model)
+        );
+        assert!(snapshot.contains_public_model_for_scope(&standard_model, scope));
+        assert!(!snapshot.contains_public_model_for_scope(&pro_model, scope));
+        let operation = provider_request("xai");
+        let plan = |model| {
+            snapshot.plan(
+                model,
+                operation.operation(),
+                scope.clone(),
+                &RoutingContext::default(),
+            )
+        };
+        assert!(plan(&pro_model).is_err());
+        assert_eq!(
+            plan(&standard_model).unwrap().candidates()[0]
+                .account_scope()
+                .account_ids(&ProviderKind::new("xai").unwrap()),
+            std::slice::from_ref(&standard)
+        );
+    }
 }
 
 #[tokio::test]

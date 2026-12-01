@@ -10,6 +10,7 @@ use std::{
 use gateway_core::engine::budget::{ClientBudgetCharge, ClientBudgetError, ClientBudgetPort};
 use gateway_core::error::GatewayError;
 mod affinity;
+mod group_permissions;
 mod probe;
 
 #[derive(Default)]
@@ -785,16 +786,16 @@ fn routing_policy_preserves_requested_model_and_revalidates_original_capability_
 }
 
 #[test]
-fn dedicated_search_honors_the_original_model_after_model_router_rewrite() {
+fn search_honors_the_original_model_after_model_router_rewrite() {
     use gateway_core::account::{AccountModelAccess, AccountModelAccessMode};
     use gateway_core::engine::{execution::PreparedExecutionRequest, model_routing::*};
     use gateway_core::lifecycle::CancellationToken;
-    use gateway_core::routing::AccountGroupId;
     use gateway_core::routing::snapshot::{
         RuntimeSnapshotCompiler, SnapshotAccountGroupFacts, SnapshotAccountGroupMemberFacts,
         SnapshotClientPolicyFacts, SnapshotFacts, SnapshotProviderAccountFacts, SnapshotStoreError,
         SnapshotStorePort,
     };
+    use gateway_core::routing::{AccountGroupId, ReasoningModelVariant};
     use gateway_core::settings::SettingsValues;
     use gateway_protocol::chat_completions::CHAT_PROTOCOL;
 
@@ -858,17 +859,56 @@ fn dedicated_search_honors_the_original_model_after_model_router_rewrite() {
     }
 
     block_on(async {
-        for (other_provider, owns_original, allows_original) in [
-            ("openai", false, true),
-            ("xai", false, true),
-            ("openai", true, false),
-            ("openai", true, true),
+        for (native, other_provider, owns_original, allows_original, split_groups) in [
+            (false, "openai", false, true, false),
+            (false, "xai", false, true, false),
+            (false, "openai", true, false, false),
+            (false, "openai", true, true, false),
+            (false, "openai", true, true, true),
+            (true, "openai", false, true, false),
+            (true, "openai", true, false, false),
+            (true, "openai", true, true, false),
+            (true, "openai", true, true, true),
         ] {
             let allowed = owns_original && allows_original;
             let account = ProviderAccountId::new("acct_start").unwrap();
             let other = ProviderAccountId::new("acct_other").unwrap();
             let group = AccountGroupId::new("grp_00000000000000000000000000000001").unwrap();
             let target = UpstreamModelId::new("dedicated-search").unwrap();
+            let source_model = if native { "source-variant" } else { "source" };
+            let protocol = if native {
+                gateway_protocol::genai::GENAI_PROTOCOL
+            } else {
+                CHAT_PROTOCOL
+            };
+            let mut group_facts = vec![SnapshotAccountGroupFacts::new(
+                group.clone(),
+                "Search scope".into(),
+                true,
+            )];
+            let mut memberships = vec![SnapshotAccountGroupMemberFacts::new(
+                group.clone(),
+                account.clone(),
+            )];
+            let mut group_ids = vec![group];
+            if split_groups {
+                let only = |models: Vec<String>| {
+                    AccountModelAccess::new(AccountModelAccessMode::Allowlist, models).unwrap()
+                };
+                group_facts[0] = group_facts[0]
+                    .clone()
+                    .with_model_access(only(vec![source_model.into()]));
+                let extra = AccountGroupId::new("grp_00000000000000000000000000000002").unwrap();
+                group_facts.push(
+                    SnapshotAccountGroupFacts::new(extra.clone(), "Rewritten scope".into(), true)
+                        .with_model_access(only(vec!["rewritten".into(), target.to_string()])),
+                );
+                memberships.push(SnapshotAccountGroupMemberFacts::new(
+                    extra.clone(),
+                    account.clone(),
+                ));
+                group_ids.push(extra);
+            }
             let access = if allows_original {
                 AccountModelAccess::all()
             } else {
@@ -880,18 +920,36 @@ fn dedicated_search_honors_the_original_model_after_model_router_rewrite() {
             };
             let capabilities =
                 ModelCapabilities::new(BTreeSet::from([OperationKind::Generate]), None)
-                    .with_generation_protocol(CHAT_PROTOCOL)
+                    .with_generation_protocol(protocol)
                     .with_upstream_feature_validation()
                     .with_dedicated_web_search(BTreeMap::from([(account.clone(), target.clone())]));
-            let source = ProviderModelCapabilities::new(
-                UpstreamModelId::new("source").unwrap(),
-                capabilities.clone(),
-            )
-            .with_catalog_accounts(BTreeSet::from([if owns_original {
+            let owners = BTreeSet::from([if owns_original {
                 account.clone()
             } else {
                 other.clone()
-            }]));
+            }]);
+            let physical = UpstreamModelId::new(source_model).unwrap();
+            let mut source_models = vec![
+                ProviderModelCapabilities::new(physical.clone(), capabilities.clone())
+                    .with_catalog_accounts(owners.clone()),
+            ];
+            if native {
+                source_models.push(
+                    ProviderModelCapabilities::new(
+                        UpstreamModelId::new("source").unwrap(),
+                        capabilities
+                            .clone()
+                            .with_reasoning_variants(BTreeMap::from([(
+                                "low".into(),
+                                ReasoningModelVariant {
+                                    model: physical,
+                                    accounts: owners.clone(),
+                                },
+                            )])),
+                    )
+                    .with_catalog_accounts(owners),
+                );
+            }
             let mut openai_models = vec![
                 ProviderModelCapabilities::new(
                     UpstreamModelId::new("rewritten").unwrap(),
@@ -901,9 +959,9 @@ fn dedicated_search_honors_the_original_model_after_model_router_rewrite() {
             ];
             let mut providers: Vec<Arc<dyn Provider>> = Vec::new();
             if other_provider == "openai" {
-                openai_models.push(source);
+                openai_models.extend(source_models);
             } else {
-                providers.push(Arc::new(SearchCatalog(other_provider, vec![source])));
+                providers.push(Arc::new(SearchCatalog(other_provider, source_models)));
             }
             providers.push(Arc::new(SearchCatalog("openai", openai_models)));
             let providers = Arc::new(ProviderRegistry::new(providers).unwrap());
@@ -921,20 +979,16 @@ fn dedicated_search_honors_the_original_model_after_model_router_rewrite() {
                 vec![SnapshotClientPolicyFacts::new(
                     ClientApiKeyId::new("key_start_test").unwrap(),
                     PlaintextClientApiKey::new("sk_start_test").unwrap(),
-                    vec![group.clone()],
+                    group_ids,
                     RateLimits::unlimited(),
                 )],
-                vec![SnapshotAccountGroupFacts::new(
-                    group.clone(),
-                    "Search scope".into(),
-                    true,
-                )],
+                group_facts,
                 vec![
                     SnapshotProviderAccountFacts::new(account.clone(), "openai")
                         .with_model_access(access),
                     SnapshotProviderAccountFacts::new(other, other_provider),
                 ],
-                vec![SnapshotAccountGroupMemberFacts::new(group, account)],
+                memberships,
             );
             let snapshot =
                 RuntimeSnapshotCompiler::new(Arc::new(SearchSnapshot(facts)), providers.clone())
@@ -960,11 +1014,18 @@ fn dedicated_search_honors_the_original_model_after_model_router_rewrite() {
                 Arc::new(RecordingClientApiKeyUsage::default()),
             );
             let request = request(&service, ClientTransport::HttpJson);
-            let body = json!({"model":"original","messages":[{"role":"user","content":"hello"}],
-                "web_search_options":{}});
+            let body = if native {
+                json!({"contents":[{"parts":[{"text":"hello"}]}],"tools":[{"googleSearch":{}}]})
+            } else {
+                json!({"model":"original","messages":[{"role":"user","content":"hello"}],"web_search_options":{}})
+            };
             let operation = Operation::Generate(GenerateRequest::from_protocol_payload(
-                ProtocolPayload::json_object(CHAT_PROTOCOL, body.as_object().unwrap().clone())
-                    .unwrap(),
+                ProtocolPayload::json_object(protocol, body.as_object().unwrap().clone())
+                    .unwrap()
+                    .with_context(serde_json::Map::from_iter([(
+                        "stream".into(),
+                        json!(false),
+                    )])),
             ));
             let prepared = service
                 .prepare_execution(request.client)
@@ -980,18 +1041,25 @@ fn dedicated_search_honors_the_original_model_after_model_router_rewrite() {
                     },
                 )
                 .await;
-            if allowed {
+            if allowed && !split_groups {
                 let mut started = result.unwrap();
                 consume_charged_prefix(started.session.as_mut()).await;
                 started.session.detach_finalize().await;
                 assert_eq!(
-                    store.attempts.lock().unwrap()[0].upstream_model_id.as_ref(),
-                    Some(&target)
+                    store.attempts.lock().unwrap()[0]
+                        .upstream_model_id
+                        .as_ref()
+                        .unwrap()
+                        .as_str(),
+                    if native { "rewritten" } else { target.as_str() }
                 );
             } else {
-                assert!(
-                    matches!(result, Err(error) if error.kind() == GatewayErrorKind::NoAvailableProvider)
-                );
+                let kind = if split_groups {
+                    GatewayErrorKind::PolicyDenied
+                } else {
+                    GatewayErrorKind::NoAvailableProvider
+                };
+                assert!(matches!(result, Err(error) if error.kind() == kind));
                 assert!(admissions.limits.lock().unwrap().is_empty());
             }
         }

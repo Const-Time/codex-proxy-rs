@@ -633,3 +633,137 @@ async fn plugin_keys_preserve_owner_shared_budgets_idempotency_and_deleted_tombs
     assert!(!serde_json::to_string(&audit).unwrap().contains(&stored.1));
     db.close().await;
 }
+
+#[tokio::test]
+async fn batch_key_edit_is_owner_scoped_and_commits_one_audited_revision() {
+    use gateway_admin::{
+        model::{MutationActor, MutationContext, client_keys::BatchUpdateClientKeys},
+        ports::store::AdminStoreErrorKind,
+    };
+    use gateway_core::routing::AccountGroupId;
+
+    let Some(db) = TestDatabase::create("batch_key").await else {
+        return;
+    };
+    let keys = PgAdminClientKeyStore::new(db.pool.clone());
+    let context = |owner: &str| MutationContext {
+        actor: MutationActor::AdminSession {
+            admin_user_id: owner.into(),
+        },
+        request_id: "batch-key-test".into(),
+    };
+    let group = "grp_00000000000000000000000000000001";
+    sqlx::query(
+        "insert into account_groups(id,name,color,created_at,updated_at)
+                 values($1,'Batch group','#64748BFF',now(),now())",
+    )
+    .bind(group)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into users(id,username,password_hash,role,created_at,updated_at)
+                 values('other-owner','other','unused','user',now(),now())",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    for (id, owner, byte) in [
+        ("key_batch_a", "test-owner", "a"),
+        ("key_batch_b", "test-owner", "b"),
+        ("key_batch_c", "other-owner", "c"),
+    ] {
+        sqlx::query("insert into client_api_keys(id,owner_user_id,name,key,enabled,max_concurrency,requests_per_minute,created_at,updated_at)
+                     values($1,$2,$1,$3,true,4,60,now(),now())")
+            .bind(id).bind(owner).bind(format!("sk_{}", byte.repeat(43)))
+            .execute(&db.pool).await.unwrap();
+    }
+    let group = AccountGroupId::new(group).unwrap();
+    let patch = |ids: &[&str]| BatchUpdateClientKeys {
+        ids: ids
+            .iter()
+            .map(|id| ClientApiKeyId::new(*id).unwrap())
+            .collect(),
+        enabled: Some(false),
+        group_ids: Some(vec![group.clone()]),
+        max_concurrency: Some(0),
+        requests_per_minute: None,
+    };
+    let state = || async {
+        sqlx::query_as::<_, (String, bool, i64, i64)>(
+            "select id,enabled,max_concurrency,requests_per_minute from client_api_keys order by id",
+        ).fetch_all(&db.pool).await.unwrap()
+    };
+    let read_revision = || async {
+        sqlx::query_scalar::<_, i64>("select config_revision from runtime_settings")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap()
+    };
+    let before = state().await;
+    let initial_revision = read_revision().await;
+    for invalid_ids in ["key_batch_c", "key_batch_missing"] {
+        assert_eq!(
+            keys.batch_update_client_keys(
+                patch(&["key_batch_a", invalid_ids]),
+                &context("test-owner")
+            )
+            .await
+            .unwrap_err()
+            .kind(),
+            AdminStoreErrorKind::NotFound,
+        );
+    }
+    let mut denied = patch(&["key_batch_c"]);
+    denied.max_concurrency = None;
+    assert_eq!(
+        keys.batch_update_client_keys(denied.clone(), &context("other-owner"))
+            .await
+            .unwrap_err()
+            .kind(),
+        AdminStoreErrorKind::Invalid
+    );
+    denied.group_ids = None;
+    denied.max_concurrency = Some(0);
+    assert_eq!(
+        keys.batch_update_client_keys(denied, &context("other-owner"))
+            .await
+            .unwrap_err()
+            .kind(),
+        AdminStoreErrorKind::Invalid
+    );
+    assert_eq!(state().await, before);
+    assert_eq!(read_revision().await, initial_revision);
+    let audits = || async {
+        sqlx::query_as::<_, (String, i64)>(
+            "select entity_ref,config_revision from admin_audit_events where admin_request_id='batch-key-test' order by entity_ref",
+        ).fetch_all(&db.pool).await.unwrap()
+    };
+    assert!(audits().await.is_empty());
+
+    let revision = keys
+        .batch_update_client_keys(
+            patch(&["key_batch_b", "key_batch_a"]),
+            &context("test-owner"),
+        )
+        .await
+        .unwrap();
+    let revision = i64::try_from(revision.get()).unwrap();
+    assert_eq!(revision, initial_revision + 1);
+    let rows = state().await;
+    assert_eq!(rows[0], ("key_batch_a".into(), false, 0, 60));
+    assert_eq!(rows[1], ("key_batch_b".into(), false, 0, 60));
+    assert_eq!(rows[2], before[2]);
+    assert_eq!(
+        audits().await,
+        [
+            ("key_batch_a".into(), revision),
+            ("key_batch_b".into(), revision)
+        ]
+    );
+    let bindings: Vec<String> = sqlx::query_scalar(
+        "select client_api_key_id from client_api_key_groups where account_group_id=$1 order by client_api_key_id",
+    ).bind(group.as_str()).fetch_all(&db.pool).await.unwrap();
+    assert_eq!(bindings, ["key_batch_a", "key_batch_b"]);
+    db.close().await;
+}

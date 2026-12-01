@@ -10,14 +10,17 @@ use gateway_admin::{
         account_groups::{
             AccountGroupAccountSummary, AccountGroupCapacity, AccountGroupColor,
             AccountGroupListQuery, AccountGroupMemberFact, AccountGroupMutation, AccountGroupPage,
-            AccountGroupRecord, AccountGroupUsage, DeleteAccountGroup, NewAccountGroup,
-            SetAccountGroupEnabled, UpdateAccountGroup,
+            AccountGroupPolicy, AccountGroupRecord, AccountGroupUsage, DeleteAccountGroup,
+            NewAccountGroup, SetAccountGroupEnabled, UpdateAccountGroup,
         },
         observability::DecimalAmount,
     },
     ports::store::{AccountGroupStore, AdminStoreError, AdminStoreResult},
 };
-use gateway_core::{account::AccountStatusFacts, routing::AccountGroupId};
+use gateway_core::{
+    account::{AccountModelAccess, AccountStatusFacts, FastMode},
+    routing::AccountGroupId,
+};
 use sqlx::{PgPool, Postgres, QueryBuilder, Row as _, Transaction};
 
 use crate::{
@@ -509,6 +512,10 @@ impl AccountGroupStore for PgAccountGroupRepository {
                 "color".to_owned(),
                 "daily_limit_usd".to_owned(),
                 "weekly_limit_usd".to_owned(),
+                "model_access_json".to_owned(),
+                "fast_mode".to_owned(),
+                "allow_image_generation".to_owned(),
+                "allow_subagents".to_owned(),
             ],
         );
         let revision = self
@@ -541,25 +548,39 @@ impl AccountGroupStore for PgAccountGroupRepository {
             ));
         }
         let id = command.id.clone();
-        let audit = mutation_audit(
-            context,
-            "update",
-            "account_group",
-            id.as_str(),
-            vec![
-                "name".to_owned(),
-                "description".to_owned(),
-                "model_multipliers".to_owned(),
-                "daily_limit_usd".to_owned(),
-                "weekly_limit_usd".to_owned(),
-            ],
+        let mut fields = vec![
+            "name".to_owned(),
+            "description".to_owned(),
+            "color".to_owned(),
+            "model_multipliers".to_owned(),
+            "daily_limit_usd".to_owned(),
+            "weekly_limit_usd".to_owned(),
+        ];
+        fields.extend(
+            [
+                (command.policy.model_access.is_some(), "model_access_json"),
+                (command.policy.fast_mode.is_some(), "fast_mode"),
+                (
+                    command.policy.allow_image_generation.is_some(),
+                    "allow_image_generation",
+                ),
+                (command.policy.allow_subagents.is_some(), "allow_subagents"),
+            ]
+            .into_iter()
+            .filter(|(changed, _)| *changed)
+            .map(|(_, field)| field.to_owned()),
         );
+        let audit = mutation_audit(context, "update", "account_group", id.as_str(), fields);
         let revision = self
             .mutate(audit, |transaction, _| {
                 Box::pin(async move {
                     let result = sqlx::query(
                         "update account_groups
-                 set name = $2, description = $3, color = $4, updated_at = now(), daily_limit_usd = $5::text::numeric, weekly_limit_usd = $6::text::numeric, model_multipliers = $7
+                 set name = $2, description = $3, color = $4, updated_at = now(), daily_limit_usd = $5::text::numeric, weekly_limit_usd = $6::text::numeric, model_multipliers = $7,
+                     model_access_json = coalesce($8, model_access_json),
+                     fast_mode = coalesce($9, fast_mode),
+                     allow_image_generation = coalesce($10, allow_image_generation),
+                     allow_subagents = coalesce($11, allow_subagents)
                  where id = $1",
                     )
                     .bind(command.id.as_str())
@@ -569,6 +590,10 @@ impl AccountGroupStore for PgAccountGroupRepository {
                     .bind(command.budget.daily_usd.canonical())
                     .bind(command.budget.weekly_usd.canonical())
                     .bind(sqlx::types::Json(&command.model_multipliers))
+                    .bind(command.policy.model_access.as_ref().map(sqlx::types::Json))
+                    .bind(command.policy.fast_mode.map(FastMode::as_str))
+                    .bind(command.policy.allow_image_generation)
+                    .bind(command.policy.allow_subagents)
                     .execute(&mut **transaction)
                     .await
                     .map_err(|error| map_group_write_error(error, command.id.as_str()))?;
@@ -684,7 +709,8 @@ impl AccountGroupStore for PgAccountGroupRepository {
 
 fn group_select() -> QueryBuilder<Postgres> {
     QueryBuilder::new(
-        "select g.id, g.name, g.model_multipliers, g.daily_limit_usd::text, g.weekly_limit_usd::text, g.description, g.color, g.enabled, g.created_at, g.updated_at,
+        "select g.id, g.name, g.model_access_json, g.fast_mode, g.allow_image_generation, g.allow_subagents,
+                g.model_multipliers, g.daily_limit_usd::text, g.weekly_limit_usd::text, g.description, g.color, g.enabled, g.created_at, g.updated_at,
                 coalesce(members.member_count, 0)::bigint as member_count,
                 coalesce(keys.client_key_count, 0)::bigint as client_key_count,
                 authorized_users.user_count,
@@ -763,6 +789,26 @@ async fn load_record(pool: &PgPool, id: &str) -> StoreResult<Option<AccountGroup
         .transpose()
 }
 
+pub(super) fn group_policy_from_row(
+    row: &sqlx::postgres::PgRow,
+) -> StoreResult<AccountGroupPolicy> {
+    let invalid_policy = || invalid("invalid stored account group policy");
+    Ok(AccountGroupPolicy {
+        model_access: row
+            .try_get::<sqlx::types::Json<AccountModelAccess>, _>("model_access_json")
+            .map_err(|_| invalid_policy())?
+            .0,
+        fast_mode: FastMode::parse(row.try_get("fast_mode").map_err(|_| invalid_policy())?)
+            .ok_or_else(invalid_policy)?,
+        allow_image_generation: row
+            .try_get("allow_image_generation")
+            .map_err(|_| invalid_policy())?,
+        allow_subagents: row
+            .try_get("allow_subagents")
+            .map_err(|_| invalid_policy())?,
+    })
+}
+
 fn group_record(row: &sqlx::postgres::PgRow) -> StoreResult<AccountGroupRecord> {
     let provider_counts: serde_json::Value = row
         .try_get("provider_counts")
@@ -770,6 +816,7 @@ fn group_record(row: &sqlx::postgres::PgRow) -> StoreResult<AccountGroupRecord> 
     let provider_counts = serde_json::from_value::<BTreeMap<String, u64>>(provider_counts)
         .map_err(|_| invalid("invalid provider counts"))?;
     Ok(AccountGroupRecord {
+        policy: group_policy_from_row(row)?,
         model_multipliers: row
             .try_get::<sqlx::types::Json<
                 BTreeMap<String, gateway_admin::model::account_groups::GroupModelMultiplier>,
@@ -1010,8 +1057,10 @@ async fn insert_group(
 ) -> StoreResult<()> {
     sqlx::query(
         "insert into account_groups
-         (id, name, description, color, enabled, created_at, updated_at, daily_limit_usd, weekly_limit_usd, model_multipliers)
-         values ($1, $2, $3, $4, true, now(), now(), $5::text::numeric, $6::text::numeric, $7)",
+         (id, name, description, color, enabled, created_at, updated_at, daily_limit_usd, weekly_limit_usd, model_multipliers,
+          model_access_json, fast_mode, allow_image_generation, allow_subagents)
+         values ($1, $2, $3, $4, true, now(), now(), $5::text::numeric, $6::text::numeric, $7,
+                 $8, $9, $10, $11)",
     )
     .bind(command.id.as_str())
     .bind(&command.name)
@@ -1020,6 +1069,10 @@ async fn insert_group(
     .bind(command.budget.daily_usd.canonical())
     .bind(command.budget.weekly_usd.canonical())
     .bind(sqlx::types::Json(&command.model_multipliers))
+    .bind(sqlx::types::Json(&command.policy.model_access))
+    .bind(command.policy.fast_mode.as_str())
+    .bind(command.policy.allow_image_generation)
+    .bind(command.policy.allow_subagents)
     .execute(&mut **transaction)
     .await
     .map_err(|error| map_group_write_error(error, command.id.as_str()))?;

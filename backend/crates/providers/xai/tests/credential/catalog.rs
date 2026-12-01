@@ -284,6 +284,37 @@ async fn catalog_query_caches_each_plan_and_returns_strict_union() {
 }
 
 #[tokio::test]
+async fn catalog_generation_tracks_loss_and_recovery_of_the_last_eligible_account() {
+    let (store, repository) = repository_with_accounts(&[("last", "subject-last")]).await;
+    let transport = QueueCatalogTransport::from_bodies(vec![OFFICIAL_FIXTURE.to_vec(); 3]);
+    let service = crate::support::grok_catalog_service(
+        repository,
+        transport.clone(),
+        MemoryGrokCatalogCache::shared(),
+    );
+    let id = account_id("last");
+
+    service.query_models().await.unwrap();
+    assert_eq!(service.catalog_generation().get(), 1);
+    store.set_enabled(&id, false).await.unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            service.query_models().await,
+            Err(GrokCredentialCatalogError::NoEligibleCredential)
+        ));
+        assert_eq!(service.catalog_generation().get(), 2);
+    }
+    assert_eq!(transport.calls(), 1);
+
+    store.set_enabled(&id, true).await.unwrap();
+    for _ in 0..2 {
+        service.query_models().await.unwrap();
+        assert_eq!(service.catalog_generation().get(), 3);
+    }
+    assert_eq!(transport.calls(), 3);
+}
+
+#[tokio::test]
 async fn single_account_catalog_refresh_and_read_use_provider_cache_boundary() {
     let (store, repository) =
         repository_with_accounts(&[("account-models", "subject-models")]).await;

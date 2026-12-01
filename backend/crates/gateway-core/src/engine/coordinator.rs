@@ -1403,6 +1403,12 @@ where
         } else {
             self.operation.clone()
         };
+        if let Err(feature) = super::group_permissions::check(candidate.account_scope(), &operation)
+        {
+            let error = ProviderError::group_feature_denied(feature);
+            self.finish_provider_error(&error).await?;
+            return Err(EngineError::Provider(error));
+        }
         let mut provider_request = ProviderRequest::new(operation, candidate.clone());
         if let Some(middleware) = self.attempt_middleware.clone() {
             if self.middleware_invocation.is_none() {
@@ -1436,10 +1442,25 @@ where
                     MiddlewareBoundary::Step(MiddlewareStep::Command(MiddlewareCommand::Next(
                         request,
                     ))) => {
+                        if let Err(feature) = super::group_permissions::check(
+                            candidate.account_scope(),
+                            &request.operation,
+                        ) {
+                            self.middleware_invocation = None;
+                            self.middleware_preparation = None;
+                            let error = ProviderError::group_feature_denied(feature);
+                            self.finish_provider_error(&error).await?;
+                            return Err(EngineError::Provider(error));
+                        }
                         // Capability and session authority were frozen before this attempt.
                         // Protocol adapters additionally re-decode model/continuation facts.
                         if request.operation.capability_requirements()
                             != self.operation.capability_requirements()
+                            || request.operation.is_native_web_search()
+                                != self.operation.is_native_web_search()
+                            || (candidate.uses_dedicated_web_search()
+                                && request.operation.requires_web_search()
+                                    != self.operation.requires_web_search())
                             || candidate.frozen_reasoning_effort().is_some_and(|expected| {
                                 request.operation.requested_reasoning_effort().as_deref()
                                     != Some(expected)

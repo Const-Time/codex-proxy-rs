@@ -6,6 +6,56 @@ use gateway_admin::model::plugins::PluginMiddlewareMount;
 use gateway_core::metering::Decimal;
 
 #[tokio::test]
+async fn group_permissions_run_before_http_request_middleware() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    for (mode, mut body, code) in [
+        (
+            Mode::Rewrite,
+            json!({"input":[{"type":"additional_tools","tools":[{"type":"image_generation"}]}]}),
+            "image_generation_disabled",
+        ),
+        (
+            Mode::ShortCircuit,
+            json!({"input":"original input", "client_metadata":{"x-openai-subagent":"collab_spawn"}}),
+            "subagents_disabled",
+        ),
+    ] {
+        let fixture = Fixture::with_restricted_group(mode).await;
+        body["model"] = json!("model-a");
+        let response = fixture
+            .app
+            .clone()
+            .oneshot(
+                Request::post("/v1/responses")
+                    .header("authorization", "Bearer sk_middleware")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response: serde_json::Value = serde_json::from_slice(&bytes(response).await).unwrap();
+        assert_eq!(response["error"]["code"], code);
+        {
+            let entries = fixture.effects.entry_rejections.lock().unwrap();
+            let [entry] = entries.as_slice() else {
+                panic!("expected one entry rejection")
+            };
+            assert_eq!(entry.error.client_error_code(), Some(code));
+            assert_eq!(entry.client_key_id.as_str(), "key_api_test");
+            assert_eq!(entry.routing_group_refs.len(), 1);
+            assert_eq!(entry.metadata.endpoint, "/v1/responses");
+            assert_eq!(entry.requested_model.as_ref().unwrap().as_str(), "model-a");
+        }
+        assert!(fixture.plugin.seen.lock().unwrap().is_empty());
+        assert_eq!(fixture.effects.calls.load(Ordering::SeqCst), 0);
+        fixture.manager.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn catalog_alias_is_listed_and_executes_through_json_and_sse_with_one_charge() {
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;

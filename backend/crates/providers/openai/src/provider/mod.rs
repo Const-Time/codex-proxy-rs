@@ -123,6 +123,12 @@ const QUOTA_FAILURE_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
 pub const OFFICIAL_CODEX_BASE_PATH: &str = "/backend-api";
 pub const OFFICIAL_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api";
 
+fn group_fast_policy_configured(context: &AttemptContext) -> bool {
+    context
+        .account_scope()
+        .is_some_and(|scope| scope.fast_mode() != gateway_core::account::FastMode::Default)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodexProviderTransport {
     HttpOnly,
@@ -366,7 +372,7 @@ impl Provider for CodexProvider {
         &self,
         operation: Operation,
         candidate: &ProviderCandidate,
-        fast_mode: gateway_core::account::FastMode,
+        _fast_mode: gateway_core::account::FastMode,
     ) -> Operation {
         if candidate.provider().as_str() != PROVIDER_NAME {
             return operation;
@@ -374,28 +380,10 @@ impl Provider for CodexProvider {
         let Operation::Generate(generate) = operation else {
             return operation;
         };
-        let generate = match translate_chat_request(&generate) {
+        Operation::Generate(match translate_chat_request(&generate) {
             Ok(Some(translated)) => translated,
             Ok(None) | Err(_) => generate,
-        };
-        if generate.protocol_payload().protocol() != PROVIDER_NAME
-            || fast_mode == gateway_core::account::FastMode::Default
-        {
-            return Operation::Generate(generate);
-        }
-        let mut request =
-            CodexResponsesRequest::from_body(generate.protocol_payload().body().clone());
-        let supports_priority = candidate.model_presentation().is_some_and(|model| {
-            model
-                .service_tiers()
-                .iter()
-                .any(|tier| tier.id() == "priority")
-        });
-        if request.apply_fast_policy(fast_mode, supports_priority) {
-            Operation::Generate(generate.with_protocol_body(request.body().clone()))
-        } else {
-            Operation::Generate(generate)
-        }
+        })
     }
 
     async fn execute(
@@ -542,6 +530,15 @@ impl Provider for CodexProvider {
                 account_selection_wait_ms,
             );
         }
+        // Select the effective tier using the account that will send this attempt.
+        upstream_request.apply_fast_policy(
+            context.fast_mode(),
+            group_fast_policy_configured(&context),
+            |tier| {
+                self.catalog
+                    .account_advertises_tier(lease.account(), upstream_model.as_str(), tier)
+            },
+        );
         let lease = Arc::new(lease);
         // 首字计时的起点：账号选择完成之后、上游建立之前。
         if previous_session.as_ref().is_some_and(|state| {

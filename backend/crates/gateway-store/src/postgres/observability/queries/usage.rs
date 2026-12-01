@@ -776,26 +776,18 @@ pub(crate) async fn diagnostic_account_display_names(
     }
     let rows = sqlx::query(
         "select requested.account_id as provider_account_ref,
-                coalesce(
-                  (
-                    select request.provider_account_email_snapshot
-                    from model_requests request
-                    where request.provider_account_ref = requested.account_id
-                      and request.provider_account_email_snapshot is not null
-                    order by request.started_at desc, request.id desc
-                    limit 1
-                  ),
-                  (
-                    select request.provider_account_name_snapshot
-                    from model_requests request
-                    where request.provider_account_ref = requested.account_id
-                      and request.provider_account_name_snapshot is not null
-                    order by request.started_at desc, request.id desc
-                    limit 1
-                  ),
-                  requested.account_id
-                ) as display_name
-         from unnest($1::text[]) as requested(account_id)",
+                coalesce(snapshot.display_name, requested.account_id) as display_name
+         from unnest($1::text[]) as requested(account_id)
+         left join lateral (
+           select coalesce(nullif(btrim(request.provider_account_name_snapshot), ''),
+                           nullif(btrim(request.provider_account_email_snapshot), '')) as display_name
+           from model_requests request
+           where request.provider_account_ref = requested.account_id
+             and (nullif(btrim(request.provider_account_name_snapshot), '') is not null
+                  or nullif(btrim(request.provider_account_email_snapshot), '') is not null)
+           order by request.started_at desc, request.id desc
+           limit 1
+         ) snapshot on true",
     )
     .bind(account_ids)
     .fetch_all(pool)

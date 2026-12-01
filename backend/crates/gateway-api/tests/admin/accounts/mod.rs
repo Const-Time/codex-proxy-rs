@@ -35,6 +35,24 @@ mod query {
     }
 
     #[test]
+    fn account_query_should_accept_display_name_and_legacy_email_sort() {
+        for (wire, expected) in [
+            ("name", AccountSortField::Name),
+            ("email", AccountSortField::Email),
+        ] {
+            let query: ListQuery =
+                serde_json::from_value(json!({"sortBy": wire, "sortDirection": "asc"}))
+                    .expect("deserialize account query");
+            let sort = query
+                .validate()
+                .expect("validate account query")
+                .sort
+                .unwrap();
+            assert_eq!(sort.field, expected);
+        }
+    }
+
+    #[test]
     fn account_query_should_parse_rate_limited_status() {
         let query: ListQuery = serde_json::from_value(json!({
             "status": "rate_limited"

@@ -7,7 +7,9 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 
 use super::{ProviderCatalogGeneration, ProviderCatalogPort};
-use crate::account::{AccountSelectionPolicy, ProviderAccountId};
+use crate::account::{
+    AccountModelAccess, AccountModelAccessMode, AccountSelectionPolicy, FastMode, ProviderAccountId,
+};
 use crate::operation::{Operation, OperationKind};
 use crate::policy::{
     ClientApiKeyId, ClientPolicy, CodexClientMinVersions, PlaintextClientApiKey, RateLimits,
@@ -110,6 +112,10 @@ impl SnapshotClientPolicyFacts {
 /// Store 读取到的账号分组事实。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotAccountGroupFacts {
+    model_access: AccountModelAccess,
+    fast_mode: FastMode,
+    allow_image_generation: bool,
+    allow_subagents: bool,
     id: AccountGroupId,
     name: String,
     enabled: bool,
@@ -118,7 +124,39 @@ pub struct SnapshotAccountGroupFacts {
 impl SnapshotAccountGroupFacts {
     #[must_use]
     pub fn new(id: AccountGroupId, name: String, enabled: bool) -> Self {
-        Self { id, name, enabled }
+        Self {
+            id,
+            name,
+            enabled,
+            model_access: AccountModelAccess::all(),
+            fast_mode: FastMode::Default,
+            allow_image_generation: true,
+            allow_subagents: true,
+        }
+    }
+
+    #[must_use]
+    pub fn with_model_access(mut self, model_access: AccountModelAccess) -> Self {
+        self.model_access = model_access;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_fast_mode(mut self, fast_mode: FastMode) -> Self {
+        self.fast_mode = fast_mode;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_image_generation(mut self, allowed: bool) -> Self {
+        self.allow_image_generation = allowed;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_subagents(mut self, allowed: bool) -> Self {
+        self.allow_subagents = allowed;
+        self
     }
 }
 
@@ -441,7 +479,14 @@ async fn compile_runtime_snapshot(
         *account = RuntimeAccount::new(account.provider_kind().clone(), group_ids)
             .with_model_access(account.model_access().clone());
     }
-    let account_directory = Arc::new(RuntimeAccountDirectory::new(accounts));
+    let group_model_access = groups
+        .values_mut()
+        .filter(|group| group.enabled && group.model_access.mode() != AccountModelAccessMode::All)
+        .map(|group| (group.id.clone(), std::mem::take(&mut group.model_access)))
+        .collect();
+    let account_directory = Arc::new(
+        RuntimeAccountDirectory::new(accounts).with_group_model_access(group_model_access),
+    );
 
     let compiled = facts
         .settings
@@ -458,6 +503,9 @@ async fn compile_runtime_snapshot(
             let mut seen = BTreeSet::new();
             let mut bound_groups = Vec::with_capacity(policy.group_ids.len());
             let mut enabled_group_ids = BTreeSet::new();
+            let mut fast_mode = FastMode::Default;
+            let mut allow_image_generation = true;
+            let mut allow_subagents = true;
             for group_id in policy.group_ids {
                 if !seen.insert(group_id.clone()) {
                     return Err(RuntimeSnapshotCompileError::InvalidData);
@@ -465,6 +513,10 @@ async fn compile_runtime_snapshot(
                 let group = groups
                     .get(&group_id)
                     .ok_or(RuntimeSnapshotCompileError::InvalidData)?;
+                // Disabled groups still contribute feature policy while bound to the key.
+                fast_mode = fast_mode.merge(group.fast_mode);
+                allow_image_generation &= group.allow_image_generation;
+                allow_subagents &= group.allow_subagents;
                 bound_groups.push(RoutingGroupSnapshot::new(
                     group.id.clone(),
                     group.name.clone(),
@@ -480,6 +532,7 @@ async fn compile_runtime_snapshot(
                 ClientRoutingScope::restricted(bound_groups, enabled_group_ids, provider_kinds)
                     .map_err(|_| RuntimeSnapshotCompileError::InvalidData)?,
             )
+            .with_group_features(fast_mode, allow_image_generation, allow_subagents)
         };
         client_policies.push(
             ClientPolicy::new(
@@ -1125,6 +1178,9 @@ impl RuntimeSnapshot {
         let requirements = operation.capability_requirements();
         let mut candidates = Vec::new();
         let mut invalid_variant = false;
+        let mut group_denied = false;
+        let native_search = operation.is_native_web_search();
+        let forced_search = operation.requires_web_search();
 
         if context.required_provider.is_none() && account_scope.provider_kinds().is_empty() {
             return Err(RoutingError::EmptyAccountScope);
@@ -1154,19 +1210,97 @@ impl RuntimeSnapshot {
             }
             let requested_model = public_model.as_str();
             let mapped_model = self.mapped_model(requested_model);
-            let mut upstream_model = if self.values.model_mappings.contains_key(requested_model)
-                || self.model_alias(requested_model).is_some()
-            {
+            let explicitly_mapped = self.values.model_mappings.contains_key(requested_model)
+                || self.model_alias(requested_model).is_some();
+            let mut upstream_model = if explicitly_mapped {
                 UpstreamModelId::new(mapped_model)
             } else {
                 UpstreamModelId::from_client_wire(mapped_model)
             }
             .map_err(|_| RoutingError::InvalidIdentifier)?;
+            let catalog = self.provider_models.get(provider);
+            let capabilities = catalog.and_then(|models| models.get(&upstream_model));
+            let group = capabilities.filter(|caps| !caps.reasoning_variants.is_empty());
+            let original_search_model = if native_search {
+                if original_model.is_some_and(|original| {
+                    self.model_alias(original.as_str())
+                        .is_some_and(|alias| &alias.provider != provider)
+                }) {
+                    continue;
+                }
+                original_model.map(|model| self.mapped_model(model.as_str()))
+            } else {
+                None
+            };
+            let original_search_group = original_search_model
+                .as_deref()
+                .and_then(|model| self.model_capabilities(provider, model))
+                .filter(|caps| !caps.reasoning_variants.is_empty());
+
+            // A known native model keeps its own dispatch path. The helper is a
+            // routing signal only when there is no explicit mapping or native model.
+            let native_targets = if native_search {
+                if let Some(group) = group {
+                    group.dedicated_web_search.as_ref()
+                } else if !explicitly_mapped
+                    && capabilities
+                        .is_none_or(|caps| !supports_operation(caps, provider, operation))
+                {
+                    catalog
+                        .into_iter()
+                        .flat_map(|models| models.values())
+                        .find_map(|caps| {
+                            caps.dedicated_web_search.as_ref().filter(|_| {
+                                caps.native_web_search_helper == Some(upstream_model.as_str())
+                                    && supports_operation(caps, provider, operation)
+                            })
+                        })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(targets) = native_targets {
+                if group.is_some_and(|caps| {
+                    !supports_operation(caps, provider, operation)
+                        || caps.match_requirements(&requirements).is_none()
+                }) {
+                    continue;
+                }
+                Self::collect_search_candidates(
+                    provider,
+                    &account_scope,
+                    targets,
+                    &BTreeSet::new(),
+                    None,
+                    |account, target| {
+                        let routed = self.search_source_models(provider, account, None, group);
+                        let original = self.search_source_models(
+                            provider,
+                            account,
+                            original_search_model.as_deref(),
+                            original_search_group,
+                        );
+                        routed.iter().any(|routed| {
+                            original.iter().any(|original| {
+                                let models = [Some(target.as_str()), *routed, *original]
+                                    .into_iter()
+                                    .flatten()
+                                    .collect::<Vec<_>>();
+                                group_denied |= account_scope.groups_deny_models(&models);
+                                account_scope.allows_models(account, &models)
+                            })
+                        })
+                    },
+                    &mut candidates,
+                );
+                continue;
+            }
+
             let mut candidate_scope = Arc::clone(&account_scope);
             let mut frozen_reasoning_effort = None;
-            if let Some(group) = self.model_capabilities(provider, upstream_model.as_str())
-                && !group.reasoning_variants.is_empty()
-            {
+            if let Some(group) = group {
                 if !supports_operation(group, provider, operation) {
                     continue;
                 }
@@ -1178,13 +1312,17 @@ impl RuntimeSnapshot {
                     invalid_variant = true;
                     continue;
                 };
+                if account_scope.groups_deny_models(&[variant.model.as_str()]) {
+                    group_denied = true;
+                    continue;
+                }
                 candidate_scope = scoped_model_accounts(
                     &account_scope,
                     provider,
                     &variant.model,
                     &variant.accounts,
                 );
-                if !candidate_scope.allows_provider_model(provider, variant.model.as_str()) {
+                if candidate_scope.account_ids(provider).is_empty() {
                     continue;
                 }
                 frozen_reasoning_effort = effort;
@@ -1215,7 +1353,7 @@ impl RuntimeSnapshot {
                 }
                 None => BTreeSet::new(),
             };
-            if operation.requires_web_search()
+            if forced_search
                 && let Some(search_models) = self
                     .model_capabilities(provider, upstream_model.as_str())
                     .and_then(|capabilities| capabilities.dedicated_web_search.as_ref())
@@ -1226,8 +1364,6 @@ impl RuntimeSnapshot {
                 }) {
                     continue;
                 }
-                // A plugin can choose a different model without changing the original model grant.
-                // Apply the configured mappings and group level to that original grant too.
                 let original = original_model.map(|model| self.mapped_model(model.as_str()));
                 let original_variant = if let Some(group) = original
                     .as_deref()
@@ -1247,67 +1383,82 @@ impl RuntimeSnapshot {
                 } else {
                     None
                 };
-                let catalog_owners = self.model_catalog_accounts.get(provider);
-                let owners = catalog_owners.and_then(|models| models.get(upstream_model.as_str()));
-                let original_owners = original
-                    .as_deref()
-                    .and_then(|model| catalog_owners.and_then(|owners| owners.get(model)));
-                let original_has_catalog_owners = original_owners.is_some()
-                    || original.as_deref().is_some_and(|model| {
-                        self.model_catalog_accounts
-                            .values()
-                            .any(|owners| owners.contains_key(model))
-                    });
-                let mut targets = BTreeMap::<_, BTreeSet<_>>::new();
-                for (account, target) in search_models {
-                    if owners.is_some_and(|owners| !owners.contains(account))
-                        || !candidate_scope.allows_model(account, upstream_model.as_str())
-                        || !candidate_scope.allows_model(account, target.as_str())
-                        || original_variant.is_some_and(|variant| {
-                            !variant.accounts.contains(account)
-                                || !candidate_scope.allows_model(account, variant.model.as_str())
-                        })
-                        || (original_variant.is_none()
-                            && original.as_deref().is_some_and(|original| {
-                                (original_has_catalog_owners
-                                    && original_owners
-                                        .is_none_or(|owners| !owners.contains(account)))
-                                    || !candidate_scope.allows_model(account, original)
-                            }))
-                    {
-                        continue;
-                    }
-                    targets
-                        .entry(target.clone())
-                        .or_default()
-                        .insert(account.clone());
-                }
-                for (target, accounts) in targets {
-                    let scope =
-                        scoped_model_accounts(&candidate_scope, provider, &target, &accounts);
-                    if !scope.allows_provider_model(provider, target.as_str()) {
-                        continue;
-                    }
-                    if self
-                        .model_capabilities(provider, target.as_str())
-                        .is_some_and(|capabilities| {
-                            capabilities.match_requirements(&requirements).is_none()
-                        })
-                    {
-                        continue;
-                    }
-                    candidates.push(ProviderCandidate {
-                        presentation: None,
-                        provider: provider.clone(),
-                        upstream_model: Some(target),
-                        emulated_features: emulated_features.clone(),
-                        account_scope: scope,
-                        frozen_reasoning_effort: frozen_reasoning_effort.clone(),
-                    });
-                }
+                let original_source = original_variant
+                    .map(|variant| variant.model.as_str())
+                    .or(original.as_deref());
+                Self::collect_search_candidates(
+                    provider,
+                    &candidate_scope,
+                    search_models,
+                    &emulated_features,
+                    frozen_reasoning_effort,
+                    |account, target| {
+                        if !self.catalog_account_allows(provider, account, upstream_model.as_str())
+                            || original_variant
+                                .is_some_and(|variant| !variant.accounts.contains(account))
+                            || original_source.is_some_and(|model| {
+                                !self.catalog_account_allows(provider, account, model)
+                            })
+                        {
+                            return false;
+                        }
+                        let models = [
+                            Some(upstream_model.as_str()),
+                            Some(target.as_str()),
+                            original_source,
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>();
+                        group_denied |= candidate_scope.groups_deny_models(&models);
+                        candidate_scope.allows_models(account, &models)
+                    },
+                    &mut candidates,
+                );
                 continue;
             }
+            if account_scope.groups_deny_models(&[upstream_model.as_str()]) {
+                group_denied = true;
+                continue;
+            }
+            if !diagnostic_selects_generation_protocol
+                && (account_scope.is_group_bound() || original_search_model.is_some())
+            {
+                let excluded = candidate_scope
+                    .account_ids(provider)
+                    .into_iter()
+                    .filter(|account| {
+                        if !self.catalog_account_allows(provider, account, upstream_model.as_str())
+                        {
+                            return true;
+                        }
+                        if original_search_model.is_none() {
+                            return !candidate_scope.allows_model(account, upstream_model.as_str());
+                        }
+                        !self
+                            .search_source_models(
+                                provider,
+                                account,
+                                original_search_model.as_deref(),
+                                original_search_group,
+                            )
+                            .into_iter()
+                            .any(|original| {
+                                let target = upstream_model.as_str();
+                                let models = [target, original.unwrap_or(target)];
+                                group_denied |= candidate_scope.groups_deny_models(&models);
+                                candidate_scope.allows_models(account, &models)
+                            })
+                    })
+                    .collect();
+                candidate_scope =
+                    Arc::new(candidate_scope.execution_target(Some(provider), None, &excluded));
+                if candidate_scope.account_ids(provider).is_empty() {
+                    continue;
+                }
+            }
             candidates.push(ProviderCandidate {
+                dedicated_web_search: false,
                 presentation: self
                     .provider_model_presentations
                     .get(provider)
@@ -1323,6 +1474,9 @@ impl RuntimeSnapshot {
         }
 
         if candidates.is_empty() {
+            if group_denied {
+                return Err(RoutingError::GroupModelDenied);
+            }
             if invalid_variant {
                 return Err(RoutingError::InvalidReasoningVariant);
             }
@@ -1356,6 +1510,92 @@ impl RuntimeSnapshot {
             account_scope,
             candidates: Arc::from(candidates),
         })
+    }
+
+    fn catalog_account_allows(
+        &self,
+        provider: &ProviderKind,
+        account: &ProviderAccountId,
+        model: &str,
+    ) -> bool {
+        if let Some(owners) = self
+            .model_catalog_accounts
+            .get(provider)
+            .and_then(|models| models.get(model))
+        {
+            owners.contains(account)
+        } else {
+            self.model_capabilities(provider, model).is_some()
+                || !self
+                    .model_catalog_accounts
+                    .iter()
+                    .any(|(kind, models)| kind != provider && models.contains_key(model))
+        }
+    }
+
+    fn search_source_models<'a>(
+        &self,
+        provider: &ProviderKind,
+        account: &ProviderAccountId,
+        model: Option<&'a str>,
+        group: Option<&'a ModelCapabilities>,
+    ) -> Vec<Option<&'a str>> {
+        let catalog_allows = |model| self.catalog_account_allows(provider, account, model);
+        if let Some(group) = group {
+            group
+                .reasoning_variants
+                .values()
+                .filter(|variant| {
+                    variant.accounts.contains(account) && catalog_allows(variant.model.as_str())
+                })
+                .map(|variant| Some(variant.model.as_str()))
+                .collect()
+        } else {
+            model
+                .is_none_or(catalog_allows)
+                .then_some(model)
+                .into_iter()
+                .collect()
+        }
+    }
+
+    fn collect_search_candidates(
+        provider: &ProviderKind,
+        scope: &FrozenAccountScope,
+        targets: &BTreeMap<ProviderAccountId, UpstreamModelId>,
+        emulated_features: &BTreeSet<crate::operation::Feature>,
+        frozen_reasoning_effort: Option<String>,
+        mut allows_route: impl FnMut(&ProviderAccountId, &UpstreamModelId) -> bool,
+        candidates: &mut Vec<ProviderCandidate>,
+    ) {
+        // The dedicated search declaration is scoped to this account. A same-name
+        // generation model in another account's catalog adds no search conditions.
+        let mut by_target = BTreeMap::<_, BTreeSet<_>>::new();
+        for (account, target) in targets {
+            if scope
+                .directory()
+                .account(account)
+                .is_some_and(|info| info.provider_kind() == provider)
+                && scope.allows(account)
+                && allows_route(account, target)
+            {
+                by_target
+                    .entry(target.clone())
+                    .or_default()
+                    .insert(account.clone());
+            }
+        }
+        for (target, accounts) in by_target {
+            candidates.push(ProviderCandidate {
+                dedicated_web_search: true,
+                presentation: None,
+                provider: provider.clone(),
+                account_scope: scoped_model_accounts(scope, provider, &target, &accounts),
+                upstream_model: Some(target),
+                emulated_features: emulated_features.clone(),
+                frozen_reasoning_effort: frozen_reasoning_effort.clone(),
+            });
+        }
     }
 
     /// Plan a probe of a literal upstream model from the pinned account's catalog.
@@ -1397,6 +1637,7 @@ impl RuntimeSnapshot {
             .ok_or_else(no_capable_provider)?;
         let account_scope = self.all_account_scope();
         let candidate = ProviderCandidate {
+            dedicated_web_search: false,
             presentation: entry.presentation().cloned().map(Arc::new),
             provider: provider.clone(),
             upstream_model: Some(model.clone()),
@@ -1442,6 +1683,7 @@ impl RuntimeSnapshot {
             });
         }
         let candidate = ProviderCandidate {
+            dedicated_web_search: false,
             presentation: None,
             provider: provider.clone(),
             upstream_model: None,

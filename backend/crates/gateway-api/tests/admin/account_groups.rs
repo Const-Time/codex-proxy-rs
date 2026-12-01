@@ -101,6 +101,13 @@ async fn create_route_should_create_an_empty_group() {
     assert_eq!(value["data"]["record"]["name"], "Gamma routing");
     assert_eq!(value["data"]["record"]["memberCount"], 0);
     assert_eq!(value["data"]["record"]["color"], "#A855F780");
+    assert_eq!(
+        value["data"]["record"]["modelAccess"],
+        json!({"mode":"all","models":[]})
+    );
+    assert_eq!(value["data"]["record"]["fastMode"], "default");
+    assert_eq!(value["data"]["record"]["allowImageGeneration"], true);
+    assert_eq!(value["data"]["record"]["allowSubagents"], true);
     assert_eq!(value["data"]["configRevision"], 8);
 }
 

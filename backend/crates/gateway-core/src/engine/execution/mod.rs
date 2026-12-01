@@ -110,6 +110,12 @@ pub struct AuthenticatedClient {
 }
 
 impl AuthenticatedClient {
+    /// Enforce frozen group policy before the ingress invokes request middleware.
+    pub fn check_group_permissions(&self, operation: &Operation) -> Result<(), GatewayError> {
+        crate::engine::group_permissions::check(self.policy.account_scope(), operation)
+            .map_err(GatewayError::from)
+    }
+
     /// Add only validated aliases to this client's original authorization facts.
     pub fn with_model_catalog(
         mut self,
@@ -701,6 +707,10 @@ pub trait ExecutionService: Send + Sync {
             ))
         })
     }
+    /// Record a rejection at ingress before admission or middleware invocation.
+    fn record_entry_rejection(&self, _rejection: super::EntryRejection) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
     fn start_prepared_provider_endpoint(
         &self,
         _prepared: PreparedRootExecution,
@@ -884,24 +894,16 @@ impl DefaultExecutionService {
             .collect();
         let result = self.start_authorized_target(request).await;
         if let Err(error) = &result {
-            let observation = self
-                .observations
-                .record_entry_rejection(super::EntryRejection {
-                    request_id,
-                    client_key_id,
-                    metadata,
-                    requested_model,
-                    routing_group_refs,
-                    error: error.clone(),
-                    latency: started.elapsed(),
-                })
-                .fuse();
-            let timeout = Delay::new(COORDINATION_TIMEOUT).fuse();
-            pin_mut!(observation, timeout);
-            select_biased! {
-                result = observation => { if let Err(error) = result { tracing::warn!(%error, "entry rejection observation failed"); } },
-                _ = timeout => { tracing::warn!("entry rejection observation timed out"); },
-            }
+            self.record_entry_rejection(super::EntryRejection {
+                request_id,
+                client_key_id,
+                metadata,
+                requested_model,
+                routing_group_refs,
+                error: error.clone(),
+                latency: started.elapsed(),
+            })
+            .await;
             if let Some(observer) = &observer {
                 observer.finish_rejection(error, started.elapsed());
             }
@@ -950,6 +952,7 @@ impl DefaultExecutionService {
                 "execution target has no authorized available accounts",
             ));
         }
+        crate::engine::group_permissions::check(&account_scope, &request.operation)?;
         let mut routed_model = None;
         if let ExecutionTarget::Model(model) = &request.target
             && let Some(router) = request.prepared.model_router.clone()
@@ -1052,7 +1055,8 @@ impl DefaultExecutionService {
                         "execution settings are unavailable",
                     )
                 })?
-                .fast_mode,
+                .fast_mode
+                .merge(request.prepared.client.policy.account_scope().fast_mode()),
         );
         let continuation = match request.metadata.previous_response_id.as_ref() {
             Some(previous) => {
@@ -1696,6 +1700,18 @@ impl ExecutionStore for TransientExecutionStore {
 }
 
 impl ExecutionService for DefaultExecutionService {
+    fn record_entry_rejection(&self, rejection: super::EntryRejection) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let observation = self.observations.record_entry_rejection(rejection).fuse();
+            let timeout = Delay::new(COORDINATION_TIMEOUT).fuse();
+            pin_mut!(observation, timeout);
+            select_biased! {
+                result = observation => { if let Err(error) = result { tracing::warn!(%error, "entry rejection observation failed"); } },
+                _ = timeout => { tracing::warn!("entry rejection observation timed out"); },
+            }
+        })
+    }
+
     fn request_settings(&self) -> Option<crate::routing::RequestSettings> {
         self.snapshots
             .acquire()
@@ -1857,7 +1873,9 @@ impl ExecutionService for DefaultExecutionService {
                     {
                         continue;
                     }
-                    if scope.allows_provider_model(kind, target.as_str())
+                    if client
+                        .snapshot
+                        .catalog_model_allowed_for_scope(kind, &model, scope)
                         && seen.insert(model.clone())
                     {
                         result.push(source.content.for_public_model(model));
@@ -1867,7 +1885,9 @@ impl ExecutionService for DefaultExecutionService {
                     let target = client.snapshot.mapped_model(model.as_str());
                     if target == model.as_str()
                         || seen.contains(&model)
-                        || !scope.allows_provider_model(kind, target.as_str())
+                        || !client
+                            .snapshot
+                            .catalog_model_allowed_for_scope(kind, &model, scope)
                     {
                         continue;
                     }
@@ -2279,6 +2299,11 @@ fn new_request_id() -> Result<ModelRequestId, GatewayError> {
 
 fn map_routing_error(error: crate::validation::RoutingError) -> GatewayError {
     match error {
+        crate::validation::RoutingError::GroupModelDenied => GatewayError::new(
+            GatewayErrorKind::PolicyDenied,
+            crate::validation::GROUP_MODEL_DENIED_MESSAGE,
+        )
+        .with_client_code(crate::validation::GROUP_MODEL_DENIED_CODE),
         crate::validation::RoutingError::InvalidReasoningVariant => GatewayError::new(
             GatewayErrorKind::InvalidRequest,
             "the grouped model requires a supported thinking level",

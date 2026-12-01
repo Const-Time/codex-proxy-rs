@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { AccountModelAccess } from '@/api'
+import type { SelectOption } from '@/components/base/BaseSelect.vue'
 
 import { ListX, RefreshCw, Search } from '@lucide/vue'
 import { computed, nextTick, ref, shallowRef, useTemplateRef, watch } from 'vue'
@@ -19,6 +20,8 @@ import AccountModelOption from './AccountModelOption.vue'
 
 const props = withDefaults(defineProps<{
   accountId?: string
+  modelOptions?: SelectOption[]
+  modelOptionsLoading?: boolean
   disabled?: boolean
   allowPreserve?: boolean
 }>(), { disabled: false, allowPreserve: false })
@@ -27,7 +30,8 @@ const catalog = ref<Array<{ id: string, label: string }>>([])
 const search = ref('')
 const inputError = ref('')
 const request = useRequestState()
-const { loading, error } = request
+const { error } = request
+const loading = computed(() => props.modelOptionsLoading ?? request.loading.value)
 const cleanupOpen = shallowRef(false)
 const cleanupSelected = ref<string[]>([])
 const refreshButton = useTemplateRef<InstanceType<typeof BaseIconButton>>('refreshButton')
@@ -51,7 +55,8 @@ const mode = computed({
 const restricted = computed(() => mode.value === 'allowlist' || mode.value === 'denylist')
 const canAdd = computed(() => Boolean(search.value.trim()) && !model.value?.models.includes(search.value.trim()))
 const models = computed(() => {
-  const entries = new Map(catalog.value.map(item => [item.id, { ...item, unavailable: false }]))
+  const suggestions = props.modelOptions?.map(option => ({ id: option.value, label: option.label })) ?? catalog.value
+  const entries = new Map(suggestions.map(item => [item.id, { ...item, unavailable: false }]))
   for (const id of model.value?.models ?? []) {
     if (!entries.has(id))
       entries.set(id, { id, label: id, unavailable: true })

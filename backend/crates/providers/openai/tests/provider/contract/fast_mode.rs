@@ -41,65 +41,27 @@ fn prepare(provider: &CodexProvider, request: ProviderRequest, mode: FastMode) -
 }
 
 #[tokio::test]
-async fn fast_policy_uses_frozen_catalog_evidence_preserves_explicit_tiers_and_host_state() {
+async fn fast_policy_defers_wire_changes_until_account_selection() {
     let provider = provider(&Arc::new(MemoryAccountStore::default()));
     let cases = [
-        (None, None, Some(json!("priority")), None),
-        (
-            Some(Value::Null),
-            Some(Value::Null),
-            Some(json!("priority")),
-            Some(Value::Null),
-        ),
-        (
-            Some(json!("default")),
-            Some(json!("default")),
-            Some(json!("priority")),
-            Some(json!("default")),
-        ),
-        (
-            Some(json!("priority")),
-            Some(json!("priority")),
-            Some(json!("priority")),
-            Some(json!("default")),
-        ),
-        (
-            Some(json!("fast")),
-            Some(json!("fast")),
-            Some(json!("fast")),
-            Some(json!("default")),
-        ),
-        (
-            Some(json!("flex")),
-            Some(json!("flex")),
-            Some(json!("flex")),
-            Some(json!("flex")),
-        ),
-        (
-            Some(json!("auto")),
-            Some(json!("auto")),
-            Some(json!("auto")),
-            Some(json!("auto")),
-        ),
-        (
-            Some(json!(123)),
-            Some(json!(123)),
-            Some(json!(123)),
-            Some(json!(123)),
-        ),
-        (
-            Some(json!(" Priority ")),
-            Some(json!(" Priority ")),
-            Some(json!(" Priority ")),
-            Some(json!("default")),
-        ),
+        None,
+        Some(Value::Null),
+        Some(json!("default")),
+        Some(json!("priority")),
+        Some(json!("fast")),
+        Some(json!("ultrafast")),
+        Some(json!("flex")),
+        Some(json!("auto")),
+        Some(json!(123)),
+        Some(json!(" Priority ")),
     ];
     for supports in [false, true] {
-        for (input, default, enabled, disabled) in &cases {
-            for (mode, expected) in [
-                (FastMode::Default, default),
-                (FastMode::Enabled, if supports { enabled } else { input }),
-                (FastMode::Disabled, disabled),
+        for input in &cases {
+            for mode in [
+                FastMode::Default,
+                FastMode::Enabled,
+                FastMode::Ultrafast,
+                FastMode::Disabled,
             ] {
                 let mut body=json!({"model":"gpt-5.4","input":"hello","reasoning":{},"unknown":{"keep":true}}).as_object().unwrap().clone();
                 if let Some(input) = input {
@@ -151,7 +113,7 @@ async fn fast_policy_uses_frozen_catalog_evidence_preserves_explicit_tiers_and_h
                 };
                 assert_eq!(
                     request.protocol_payload().body().get("service_tier"),
-                    expected.as_ref(),
+                    input.as_ref(),
                     "{mode:?} supports={supports} input={input:?}"
                 );
                 assert_eq!(request.protocol_payload().context(), &context);
@@ -171,6 +133,60 @@ async fn fast_policy_uses_frozen_catalog_evidence_preserves_explicit_tiers_and_h
             }
         }
     }
+}
+
+async fn publish_fast_catalog(store: &MemoryAccountStore, provider: &CodexProvider) {
+    let account = store.account("acct_provider_contract").unwrap();
+    let mut document = vec![0];
+    serde_json::to_writer(
+        &mut document,
+        &json!({"models":[{
+            "slug": "gpt-5.4",
+            "display_name": "GPT-5.4",
+            "service_tiers": [
+                {"id":"priority", "name":"Fast", "description":""},
+                {"id":"ultrafast", "name":"Ultrafast", "description":""},
+            ],
+        }]}),
+    )
+    .unwrap();
+    assert!(
+        store
+            .save_account_catalog(
+                &gateway_core::account::AccountCatalogObservation {
+                    account_id: account.id().clone(),
+                    revision: account.revision(),
+                    plan: account.plan_type().map(str::to_owned),
+                    etag: None,
+                    observed_at: SystemTime::now(),
+                },
+                &document,
+            )
+            .await
+            .unwrap()
+    );
+    provider.query_model_capabilities().await.unwrap();
+}
+
+fn fast_context(
+    mode: FastMode,
+    pricing: gateway_core::metering::PricingOverrides,
+) -> AttemptContext {
+    AttemptContext::new(
+        RequestAttemptContext::new(
+            ModelRequestId::new("req_fast").unwrap(),
+            ClientApiKeyId::new("key_openai_contract").unwrap(),
+        )
+        .with_fast_mode(mode)
+        .with_pricing(Arc::new(pricing)),
+        NonZeroU32::MIN,
+        gateway_core::lifecycle::Deadline::default(),
+        account_policy(),
+        AccountAttemptContext::new(BTreeSet::new(), None, None)
+            .with_account_scope(contract_account_scope()),
+        None,
+        CancellationToken::new(),
+    )
 }
 
 #[tokio::test]
@@ -193,6 +209,20 @@ async fn fast_http_wire_and_pricing_follow_the_outbound_tier_preserving_response
             120000,
         ),
         (FastMode::Enabled, None, "priority", Some("default"), 40000),
+        (
+            FastMode::Enabled,
+            Some("ultrafast"),
+            "ultrafast",
+            Some("default"),
+            120000,
+        ),
+        (
+            FastMode::Ultrafast,
+            Some("priority"),
+            "ultrafast",
+            Some("default"),
+            120000,
+        ),
         (
             FastMode::Disabled,
             Some("priority"),
@@ -225,6 +255,7 @@ async fn fast_http_wire_and_pricing_follow_the_outbound_tier_preserving_response
             .mount(&server)
             .await;
         let provider = provider_with_base_url(&store, server.uri());
+        publish_fast_catalog(&store, &provider).await;
         let Operation::Generate(request) = http_generate_operation() else {
             panic!("generate");
         };
@@ -233,12 +264,8 @@ async fn fast_http_wire_and_pricing_follow_the_outbound_tier_preserving_response
             body.insert("service_tier".into(), json!(input));
         }
         let request = planned(Operation::Generate(request.with_protocol_body(body)), true);
-        let request = prepare(&provider, request, mode);
         let mut stream = provider
-            .execute(
-                request,
-                context_with_pricing("req_fast_http", CancellationToken::new(), pricing.clone()),
-            )
+            .execute(request, fast_context(mode, pricing.clone()))
             .await
             .unwrap();
         let mut costs = vec![];
@@ -277,7 +304,7 @@ async fn fast_http_wire_and_pricing_follow_the_outbound_tier_preserving_response
 }
 
 #[tokio::test]
-async fn fast_websocket_wire_uses_the_same_prepared_native_body() {
+async fn fast_websocket_wire_uses_the_policy_for_the_selected_account() {
     let store = Arc::new(MemoryAccountStore::default());
     create_account(&store, "acct_provider_contract").await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -300,13 +327,10 @@ async fn fast_websocket_wire_uses_the_same_prepared_native_body() {
         socket.send(Message::Text(json!({"type":"response.completed","response":{"id":"resp_fast_ws","model":"gpt-5.4","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}).to_string().into())).await.unwrap();
     });
     let provider = provider_with_base_url(&store, base_url);
-    let request = prepare(
-        &provider,
-        planned(generate_operation(), true),
-        FastMode::Enabled,
-    );
+    publish_fast_catalog(&store, &provider).await;
+    let request = planned(generate_operation(), true);
     let mut stream = provider
-        .execute(request, context("req_fast_ws", CancellationToken::new()))
+        .execute(request, fast_context(FastMode::Enabled, Default::default()))
         .await
         .unwrap();
     timeout(Duration::from_secs(5), async {

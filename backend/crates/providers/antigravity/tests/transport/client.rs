@@ -175,6 +175,30 @@ async fn dedicated_search_uses_the_resolved_model_and_marks_its_envelope() {
         )
         .await
         .unwrap();
+    let mut body = body;
+    body["system_instruction"] = json!({"parts":[{"text":"Return source titles"}]});
+    Mock::given(method("POST"))
+        .and(path("/v1internal:generateContent"))
+        .and(body_json(json!({
+            "project":"stub-project",
+            "model":"search-only",
+            "requestType":"web_search",
+            "request":body,
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(1)
+        .mount(&stub)
+        .await;
+    client
+        .generate(
+            "stub-project",
+            "search-only",
+            "stub-access",
+            body.to_string().as_bytes(),
+            GenerateMode::WebSearch,
+        )
+        .await
+        .unwrap();
 }
 
 fn frames(values: &[Value]) -> String {

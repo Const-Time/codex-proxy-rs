@@ -37,7 +37,6 @@ impl CodexProvider {
         context: AttemptContext,
         adapter: Arc<dyn UpstreamAdapter>,
     ) -> Result<ProviderStream, ProviderError> {
-        let operation = Operation::Generate(generate.clone());
         // Read host identity without normalizing or decoding the plugin-owned wire.
         let identity = crate::transport::request::adapter_request_identity(generate);
         let affinity = identity.as_ref().and_then(|request| {
@@ -75,13 +74,33 @@ impl CodexProvider {
         let account_selection_wait_ms =
             u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         // A native request without an explicit tier still uses Standard pricing.
-        let requested_service_tier = (generate.protocol_payload().protocol() == PROVIDER_NAME)
-            .then(|| {
-                let request =
-                    CodexResponsesRequest::from_body(generate.protocol_payload().body().clone());
-                normalize_service_tier(request.service_tier())
-                    .unwrap_or_else(|| "default".to_owned())
-            });
+        let payload = generate.protocol_payload();
+        let native_request = payload.protocol() == PROVIDER_NAME;
+        let tier = payload.body().get("service_tier");
+        let requested_service_tier = native_request.then(|| {
+            normalize_service_tier(tier.and_then(Value::as_str))
+                .unwrap_or_else(|| "default".to_owned())
+        });
+        let mut generate = generate.clone();
+        if native_request
+            && let Some(effective_tier) = crate::transport::protocol::responses::fast_policy_tier(
+                context.fast_mode(),
+                tier,
+                group_fast_policy_configured(&context),
+                |tier| {
+                    self.catalog
+                        .account_advertises_tier(lease.account(), model.as_str(), tier)
+                },
+            )
+        {
+            let mut body = payload.body().clone();
+            body.insert(
+                "service_tier".to_owned(),
+                Value::String(effective_tier.to_owned()),
+            );
+            generate = generate.with_protocol_body(body);
+        }
+        let operation = Operation::Generate(generate);
         let lease = Arc::new(lease);
         let metadata = ProviderCallMetadata::new(
             ProviderKind::new(PROVIDER_NAME).map_err(|_| {

@@ -12,7 +12,7 @@ use gateway_core::routing::{
         SnapshotFacts, SnapshotProviderAccountFacts, SnapshotStoreError, SnapshotStorePort,
     },
 };
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 
 use crate::{Revision, StoreError, StoreResult, postgres_unavailable};
 
@@ -45,6 +45,7 @@ pub struct RuntimeSnapshotData {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotAccountGroupData {
+    pub policy: gateway_admin::model::account_groups::AccountGroupPolicy,
     pub id: AccountGroupId,
     pub name: String,
     pub enabled: bool,
@@ -169,7 +170,13 @@ impl SnapshotStorePort for PgRuntimeSnapshotRepository {
             let account_groups = data
                 .account_groups
                 .into_iter()
-                .map(|group| SnapshotAccountGroupFacts::new(group.id, group.name, group.enabled))
+                .map(|group| {
+                    SnapshotAccountGroupFacts::new(group.id, group.name, group.enabled)
+                        .with_model_access(group.policy.model_access)
+                        .with_fast_mode(group.policy.fast_mode)
+                        .with_image_generation(group.policy.allow_image_generation)
+                        .with_subagents(group.policy.allow_subagents)
+                })
                 .collect();
             let provider_accounts = data
                 .provider_accounts
@@ -324,18 +331,21 @@ async fn load_client_keys(
 async fn load_account_groups(
     transaction: &mut Transaction<'_, Postgres>,
 ) -> StoreResult<Vec<SnapshotAccountGroupData>> {
-    let rows = sqlx::query_as::<_, (String, String, bool)>(
-        "select id, name, enabled from account_groups order by id",
+    let rows = sqlx::query(
+        "select id, name, enabled, model_access_json, fast_mode, allow_image_generation, allow_subagents
+         from account_groups order by id",
     )
     .fetch_all(&mut **transaction)
     .await
     .map_err(|_| postgres_unavailable("load snapshot account groups"))?;
     rows.into_iter()
-        .map(|(id, name, enabled)| {
+        .map(|row| {
             Ok(SnapshotAccountGroupData {
-                id: AccountGroupId::new(id).map_err(|_| invalid("invalid account group id"))?,
-                name,
-                enabled,
+                id: AccountGroupId::new(row.get::<String, _>("id"))
+                    .map_err(|_| invalid("invalid account group id"))?,
+                name: row.get("name"),
+                enabled: row.get("enabled"),
+                policy: super::account_groups::group_policy_from_row(&row)?,
             })
         })
         .collect()

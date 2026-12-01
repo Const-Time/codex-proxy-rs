@@ -1,3 +1,4 @@
+import type { AccountModelAccess } from './accounts'
 import type { MultiplierScope } from './pricing'
 import request from '../request'
 
@@ -24,7 +25,16 @@ export interface AccountGroupUsage {
   retainedTotalUsd: string
 }
 
-export interface AccountGroup extends AccountGroupRef {
+export type GroupFastMode = 'default' | 'disabled' | 'enabled' | 'ultrafast'
+
+export interface AccountGroupPolicy {
+  modelAccess: AccountModelAccess
+  fastMode: GroupFastMode
+  allowImageGeneration: boolean
+  allowSubagents: boolean
+}
+
+export interface AccountGroup extends AccountGroupRef, AccountGroupPolicy {
   modelMultipliers: Record<string, string | { multiplier: string, scope: MultiplierScope }>
   dailyLimitUsd: string
   weeklyLimitUsd: string
@@ -66,7 +76,7 @@ interface AccountGroupListParams {
   enabled?: boolean
 }
 
-interface AccountGroupCreateParam {
+interface AccountGroupCreateParam extends Partial<AccountGroupPolicy> {
   modelMultipliers: Record<string, string | { multiplier: string, scope: MultiplierScope }>
   dailyLimitUsd: string
   weeklyLimitUsd: string
@@ -75,7 +85,7 @@ interface AccountGroupCreateParam {
   color: string
 }
 
-interface AccountGroupUpdateParam {
+interface AccountGroupUpdateParam extends Partial<AccountGroupPolicy> {
   modelMultipliers: Record<string, string | { multiplier: string, scope: MultiplierScope }>
   dailyLimitUsd: string
   weeklyLimitUsd: string

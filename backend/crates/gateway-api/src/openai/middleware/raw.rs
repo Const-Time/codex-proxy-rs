@@ -35,6 +35,18 @@ pub(in crate::openai) async fn respond(
         Ok(value) => value,
         Err(error) => return gateway_error_response(&error),
     };
+    if let Err(error) = prepared.client().check_group_permissions(&input.operation) {
+        service
+            .record_provider_endpoint_rejection(
+                &prepared,
+                input.client_ip,
+                input.user_agent,
+                input.endpoint,
+                &error,
+            )
+            .await;
+        return gateway_error_response(&error);
+    }
     let context = super::root::context(
         &prepared,
         &input.operation,

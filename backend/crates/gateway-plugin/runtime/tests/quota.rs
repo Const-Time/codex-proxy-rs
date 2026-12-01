@@ -105,6 +105,7 @@ async fn packaged_shared_budget_plugin_uses_native_permissions_cas_reset_and_res
         .create(
             &context,
             CreateAccountGroup {
+                policy: Default::default(),
                 budget: ClientBudgetLimits {
                     daily_usd: "2".parse().unwrap(),
                     weekly_usd: "10".parse().unwrap(),

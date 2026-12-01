@@ -1,6 +1,6 @@
 //! xAI OAuth account 的实时模型目录与可重建 TTL cache 边界。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fmt;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -867,14 +867,17 @@ pub struct GrokCredentialCatalogService {
     client: Arc<GrokModelCatalogClient>,
     cache: Arc<dyn GrokCredentialCatalogCache>,
     published: Arc<RwLock<PublishedCatalogState>>,
+    sync_lock: Arc<Mutex<()>>,
     wire_profile: XaiWireProfileState,
 }
 
 #[derive(Default)]
 struct PublishedCatalogState {
     generation: u64,
-    models: Vec<GrokCatalogModel>,
+    models: Vec<SourcedCatalogModel>,
 }
+
+type SourcedCatalogModel = (GrokCatalogModel, BTreeSet<ProviderAccountId>);
 
 impl GrokCredentialCatalogService {
     #[must_use]
@@ -889,6 +892,7 @@ impl GrokCredentialCatalogService {
             client: Arc::new(GrokModelCatalogClient::new(transport)),
             cache,
             published: Arc::new(RwLock::new(PublishedCatalogState::default())),
+            sync_lock: Arc::new(Mutex::new(())),
             wire_profile,
         }
     }
@@ -1040,27 +1044,39 @@ impl GrokCredentialCatalogService {
             .map_err(|_| GrokCredentialCatalogError::Cache)
     }
 
-    /// Provider Registry 构建 RuntimeSnapshot 时使用的实时能力目录。
     pub async fn query_models(&self) -> Result<Vec<GrokCatalogModel>, GrokCredentialCatalogError> {
-        self.fetch_and_cache().await
+        self.query_sourced_models()
+            .await
+            .map(|models| models.into_iter().map(|(model, _)| model).collect())
     }
 
-    async fn fetch_and_cache(&self) -> Result<Vec<GrokCatalogModel>, GrokCredentialCatalogError> {
+    /// A change in the accounts that supply a model advances the published generation.
+    pub(crate) async fn query_sourced_models(
+        &self,
+    ) -> Result<Vec<SourcedCatalogModel>, GrokCredentialCatalogError> {
+        let _sync = self.sync_lock.lock().await;
         let candidates = self
             .repository
             .list_loaded_for_provider()
             .await
-            .map_err(|_| GrokCredentialCatalogError::Store)?
-            .into_iter()
-            .filter(eligible_catalog_candidate)
-            .collect::<Vec<_>>();
-        let groups = catalog_candidates_by_scope(candidates)?;
+            .map_err(|_| GrokCredentialCatalogError::Store)?;
+        let groups = match catalog_candidates_by_scope(candidates) {
+            Err(error @ GrokCredentialCatalogError::NoEligibleCredential) => {
+                self.publish_models(&[]);
+                return Err(error);
+            }
+            result => result?,
+        };
         // 单个套餐失败只跳过该套餐，不阻断其他套餐的目录同步。
         let mut fetched = Vec::with_capacity(groups.len());
         let mut last_error = None;
         for (scope, candidates) in groups {
+            let accounts = candidates
+                .iter()
+                .map(|candidate| candidate.account.id().clone())
+                .collect();
             match self.fetch_scope_catalog(scope.clone(), candidates).await {
-                Ok(catalog) => fetched.push(catalog),
+                Ok(catalog) => fetched.push((catalog, accounts)),
                 Err(error) => {
                     tracing::warn!(
                         scope = scope.as_str(),
@@ -1074,10 +1090,9 @@ impl GrokCredentialCatalogService {
         if fetched.is_empty() {
             return Err(last_error.unwrap_or(GrokCredentialCatalogError::NoEligibleCredential));
         }
-        fetched.sort_by(|left, right| left.scope.cmp(&right.scope));
         let models = strict_model_union(&fetched)?;
         let observed_at = Utc::now();
-        for fetched in fetched {
+        for (fetched, _) in fetched {
             let scope = fetched.scope.clone();
             if self
                 .cache
@@ -1137,7 +1152,7 @@ impl GrokCredentialCatalogService {
         Err(last_error.unwrap_or(GrokCredentialCatalogError::NoEligibleCredential))
     }
 
-    fn publish_models(&self, models: &[GrokCatalogModel]) {
+    fn publish_models(&self, models: &[SourcedCatalogModel]) {
         let mut published = self
             .published
             .write()
@@ -1235,18 +1250,23 @@ async fn fetch_candidate_catalog(
 }
 
 fn strict_model_union(
-    fetched: &[FetchedCredentialCatalog],
-) -> Result<Vec<GrokCatalogModel>, GrokCredentialCatalogError> {
-    let mut union = BTreeMap::<String, GrokCatalogModel>::new();
-    for credential in fetched {
+    fetched: &[(FetchedCredentialCatalog, BTreeSet<ProviderAccountId>)],
+) -> Result<Vec<SourcedCatalogModel>, GrokCredentialCatalogError> {
+    let mut union = BTreeMap::<String, SourcedCatalogModel>::new();
+    for (credential, accounts) in fetched {
         for model in credential.snapshot.models() {
             let slug = model.request_model().as_str().to_owned();
-            if let Some(existing) = union.get(&slug) {
-                if existing != model {
-                    return Err(GrokCredentialCatalogError::ConflictingModelFacts);
+            match union.entry(slug) {
+                Entry::Vacant(entry) => {
+                    entry.insert((model.clone(), accounts.clone()));
                 }
-            } else {
-                union.insert(slug, model.clone());
+                Entry::Occupied(mut entry) => {
+                    let (existing, sources) = entry.get_mut();
+                    if existing != model {
+                        return Err(GrokCredentialCatalogError::ConflictingModelFacts);
+                    }
+                    sources.extend(accounts.iter().cloned());
+                }
             }
         }
     }
