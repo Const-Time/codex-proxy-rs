@@ -526,14 +526,9 @@ async fn diagnostics_should_group_same_email_accounts_by_stable_ref() {
     assert_eq!(
         diagnostics
             .iter()
-            .map(|item| item.key.as_str())
+            .map(|item| (item.key.as_str(), item.name.as_str()))
             .collect::<Vec<_>>(),
-        vec!["acct_snap_a", "acct_snap_b"]
-    );
-    assert!(
-        diagnostics
-            .iter()
-            .all(|item| item.name == "same@example.invalid")
+        vec![("acct_snap_a", "Alpha"), ("acct_snap_b", "Beta")]
     );
     assert!(diagnostics.iter().all(|item| item.request_count == 1));
 
@@ -608,8 +603,8 @@ async fn diagnostics_should_fallback_to_name_then_ref_for_missing_snapshots() {
 }
 
 #[tokio::test]
-async fn diagnostics_should_prefer_the_latest_non_null_email_snapshot() {
-    let Some(database) = TestDatabase::create("snapshot_diagnostics_latest_email").await else {
+async fn diagnostics_should_prefer_latest_display_name_over_older_email() {
+    let Some(database) = TestDatabase::create("snapshot_diagnostics_latest_name").await else {
         return;
     };
     let started_at = Utc::now();
@@ -662,7 +657,7 @@ async fn diagnostics_should_prefer_the_latest_non_null_email_snapshot() {
 
     assert_eq!(diagnostics.len(), 1);
     assert_eq!(diagnostics[0].key, "acct_snapshot_history");
-    assert_eq!(diagnostics[0].name, "history@example.invalid");
+    assert_eq!(diagnostics[0].name, "Newer Name");
     assert_eq!(diagnostics[0].request_count, 2);
     database.close().await;
 }
