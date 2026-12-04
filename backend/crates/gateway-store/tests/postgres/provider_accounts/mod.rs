@@ -708,8 +708,8 @@ async fn terminal_admin_list_filters_and_sorts_before_pagination_with_retained_u
     charlie.name = "Beta".to_owned();
     charlie.email = Some("charlie@example.invalid".to_owned());
     let mut invalid = account("acct_invalid", "user-invalid");
-    invalid.name = "from invalid".to_owned();
-    invalid.email = Some("invalid@example.invalid".to_owned());
+    invalid.name = " openai OAuth ".to_owned();
+    invalid.email = Some("aardvark@example.invalid".to_owned());
     invalid.credential_state = CredentialState::Invalid;
     let mut disabled = account("acct_disabled", "user-disabled");
     disabled.name = "disabled".to_owned();
@@ -818,8 +818,9 @@ async fn terminal_admin_list_filters_and_sorts_before_pagination_with_retained_u
             .iter()
             .map(|item| item.account.id.as_str())
             .collect::<Vec<_>>(),
-        ["acct_beta", "acct_charlie"]
+        ["acct_invalid", "acct_beta"]
     );
+    assert_eq!(name_page.items[0].account.name, " openai OAuth ");
 
     let usage_page = store
         .list_accounts(

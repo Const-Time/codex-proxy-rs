@@ -306,7 +306,7 @@ Guardian 子代理只有在同一个 Client Key、同一个已选账号内找到
 - `provider`: `all`、`openai`、`xai`；
 - `groupId`: 分组 ID、`ungrouped`，或省略以不过滤；
 - `status`: `normal`、`quota_exhausted`、`rate_limited`、`disabled`、`error`；
-- `sortBy`: `name`、`email`、`status`、`planType`、`usage`、`lastUsedAt`、`expiresAt`。`name` 按显示名称排序，缺失时使用邮箱、上游账号标识或本地 ID；
+- `sortBy`: `name`、`email`、`status`、`planType`、`usage`、`lastUsedAt`、`expiresAt`。`name` 按显示名称排序，OAuth 默认名称优先用邮箱前缀，缺失时回退到邮箱、上游账号标识或本地 ID；
 - `sortDirection`: `asc`、`desc`。
 
 账号视图和 Dashboard 账号概览中的 `planType` 保留原始套餐值；`planTypeDisplay` 由后端先按 Provider 解析名称，

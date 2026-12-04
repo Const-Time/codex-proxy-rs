@@ -1,7 +1,7 @@
 import type { Account, AccountQuotaWindow, AccountUsage } from '@/api'
 import { formatInteger } from '../../../utils/number.ts'
 import { isRecord } from '../../../utils/object.ts'
-import { isSupportedProvider } from '../../../utils/providers.ts'
+import { isSupportedProvider, providerDisplayName } from '../../../utils/providers.ts'
 
 const quotaLimitLabels = new Map<string, string>([
   ['gemini models', 'Gemini 模型'],
@@ -88,7 +88,7 @@ export function resolveAccountPlanDisplay(input: {
 }
 
 export function resolveAccountIdentityDisplay(
-  account: Pick<Account, 'id' | 'email'> & Partial<Pick<Account, 'accountId' | 'userId' | 'name' | 'authenticationKind'>>,
+  account: Pick<Account, 'id' | 'email'> & Partial<Pick<Account, 'accountId' | 'userId' | 'name' | 'provider' | 'authenticationKind'>>,
   titleMode: 'local-part' | 'email' = 'local-part',
 ) {
   if (account.authenticationKind === 'api_key') {
@@ -104,7 +104,11 @@ export function resolveAccountIdentityDisplay(
   const accountId = typeof account.accountId === 'string' ? account.accountId.trim() : ''
   const name = typeof account.name === 'string' ? account.name.trim() : ''
   const userId = typeof account.userId === 'string' ? account.userId.trim() : ''
-  const fallback = (titleMode === 'email' && email) || name || email || accountId || userId || String(account.id)
+  const providerLabel = providerDisplayName(account.provider)
+  const hasDefaultName = account.authenticationKind === 'oauth' && providerLabel
+    && name.toLowerCase() === `${providerLabel.toLowerCase()} oauth`
+  const displayName = hasDefaultName ? email?.split('@', 1)[0] : name
+  const fallback = (titleMode === 'email' && email) || displayName || email || accountId || userId || String(account.id)
   const details = email || userId
   const secondaryText = titleMode === 'email'
     ? null

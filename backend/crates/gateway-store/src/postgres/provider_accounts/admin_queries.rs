@@ -232,7 +232,15 @@ fn admin_account_order(sort: Option<AdminAccountSort>) -> String {
     };
     let expression = match sort.field {
         AdminAccountSortField::Name => {
-            "lower(coalesce(nullif(btrim(a.name), ''), nullif(btrim(a.email), ''), nullif(btrim(a.upstream_account_id), ''), nullif(btrim(a.upstream_user_id), ''), a.id))"
+            "lower(coalesce(
+                case when a.authentication_kind = 'oauth'
+                          and a.provider_kind in ('openai', 'xai', 'antigravity')
+                          and lower(btrim(a.name)) = (a.provider_kind || ' oauth')
+                     then nullif(split_part(btrim(a.email), '@', 1), '')
+                     else nullif(btrim(a.name), '')
+                end,
+                nullif(btrim(a.email), ''), nullif(btrim(a.upstream_account_id), ''),
+                nullif(btrim(a.upstream_user_id), ''), a.id))"
         }
         AdminAccountSortField::Email => "a.email",
         AdminAccountSortField::Status => {

@@ -8,7 +8,7 @@ import AccountPlanBadge from './AccountPlanBadge.vue'
 
 type AccountRow = Awaited<ReturnType<typeof getAccounts>>['items'][number]
 type AccountIdentity = Pick<AccountRow, 'id' | 'email' | 'planType' | 'planTypeDisplay'>
-  & Partial<Pick<AccountRow, 'accountId' | 'userId' | 'name' | 'authenticationKind'>>
+  & Partial<Pick<AccountRow, 'accountId' | 'userId' | 'name' | 'provider' | 'authenticationKind'>>
 
 const props = withDefaults(
   defineProps<{

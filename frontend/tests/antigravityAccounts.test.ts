@@ -96,8 +96,8 @@ test('Antigravity plan display maps tier labels without inventing free for missi
 
 test('account identity handles verified Google email and email-less OAuth fallback cleanly', () => {
   assert.deepEqual(
-    resolveAccountIdentityDisplay({ id: 'acct_1', email: 'dev@gmail.com', name: 'Antigravity OAuth', userId: '108234' }),
-    { displayTitle: 'Antigravity OAuth', secondaryText: 'dev@gmail.com', identityTitle: 'Antigravity OAuth\ndev@gmail.com' },
+    resolveAccountIdentityDisplay({ id: 'acct_1', email: 'dev@gmail.com', name: 'Antigravity OAuth', userId: '108234', provider: 'antigravity', authenticationKind: 'oauth' }),
+    { displayTitle: 'dev', secondaryText: 'dev@gmail.com', identityTitle: 'dev\ndev@gmail.com' },
   )
   assert.deepEqual(
     resolveAccountIdentityDisplay({ id: 'acct_2', email: null, name: 'Work AGY', userId: '108234', accountId: null }),
@@ -111,6 +111,26 @@ test('account identity handles verified Google email and email-less OAuth fallba
     resolveAccountIdentityDisplay({ id: 'acct_4', email: null, name: '密钥账号', authenticationKind: 'api_key' }),
     { displayTitle: '密钥账号', secondaryText: null, identityTitle: '密钥账号' },
   )
+})
+
+test('OpenAI OAuth default labels fall back to identity and custom labels keep priority', () => {
+  const account = {
+    id: 'acct_openai',
+    name: ' openai OAuth ',
+    provider: 'openai',
+    authenticationKind: 'oauth',
+    email: 'dev@example.test',
+    accountId: 'upstream-id',
+  } as const
+  assert.deepEqual(resolveAccountIdentityDisplay(account), {
+    displayTitle: 'dev',
+    secondaryText: 'dev@example.test',
+    identityTitle: 'dev\ndev@example.test',
+  })
+  assert.equal(resolveAccountIdentityDisplay(account, 'email').displayTitle, 'dev@example.test')
+  assert.equal(resolveAccountIdentityDisplay({ ...account, email: null }).displayTitle, 'upstream-id')
+  assert.equal(resolveAccountIdentityDisplay({ ...account, name: 'OpenAI OAuth Team' }).displayTitle, 'OpenAI OAuth Team')
+  assert.equal(resolveAccountIdentityDisplay({ ...account, authenticationKind: 'api_key' }).displayTitle, 'openai OAuth')
 })
 
 test('Antigravity capability guards hide unsupported forecast/estimates and allow OAuth reauthorization', () => {
