@@ -295,7 +295,7 @@ watch(showBatchEditModal, (open) => {
             </template>
 
             <template #identity="{ row }">
-              <AccountIdentityCell :account="row" />
+              <AccountIdentityCell :account="row" title-mode="email" />
             </template>
 
             <template #provider="{ row }">

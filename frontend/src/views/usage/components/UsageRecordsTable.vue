@@ -6,8 +6,8 @@ import { Minimize2 } from '@lucide/vue'
 import { inject } from 'vue'
 import BaseTable from '@/components/base/BaseTable/index.vue'
 import ProviderIconGroup from '@/components/ProviderIconGroup.vue'
+import { usageAccountText } from '../utils/account'
 import {
-  usageAccountText,
   usageAuthenticationKind,
   usageIsCompact,
   usageUserAgent,

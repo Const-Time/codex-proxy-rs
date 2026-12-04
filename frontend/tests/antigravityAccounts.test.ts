@@ -127,7 +127,14 @@ test('OpenAI OAuth default labels fall back to identity and custom labels keep p
     secondaryText: 'dev@example.test',
     identityTitle: 'dev\ndev@example.test',
   })
-  assert.equal(resolveAccountIdentityDisplay(account, 'email').displayTitle, 'dev@example.test')
+  const emailOnly = { displayTitle: 'dev@example.test', secondaryText: null, identityTitle: 'dev@example.test' }
+  assert.deepEqual(resolveAccountIdentityDisplay({ ...account, name: 'Team' }, 'email'), emailOnly)
+  assert.deepEqual(resolveAccountIdentityDisplay({ ...account, authenticationKind: 'api_key' }, 'email'), emailOnly)
+  assert.deepEqual(resolveAccountIdentityDisplay({ ...account, email: null, name: 'Team', userId: 'user-id' }, 'email'), {
+    displayTitle: 'Team',
+    secondaryText: null,
+    identityTitle: 'Team',
+  })
   assert.equal(resolveAccountIdentityDisplay({ ...account, email: null }).displayTitle, 'upstream-id')
   assert.equal(resolveAccountIdentityDisplay({ ...account, name: 'OpenAI OAuth Team' }).displayTitle, 'OpenAI OAuth Team')
   assert.equal(resolveAccountIdentityDisplay({ ...account, authenticationKind: 'api_key' }).displayTitle, 'openai OAuth')

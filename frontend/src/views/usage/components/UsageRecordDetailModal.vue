@@ -11,11 +11,11 @@ import BaseTable from '@/components/base/BaseTable/index.vue'
 import BaseChart from '@/components/charts/BaseChart.vue'
 import { chartTooltipStyle } from '@/components/charts/tooltip'
 import { useChartPalette } from '@/composables/useChartPalette'
+import { usageAccountText } from '../utils/account'
 import { displayValue, fieldLabelClass, fieldValueBaseClass, fieldValueClass } from '../utils/detail'
 import { formatDuration } from '../utils/format'
 import { deliveryStateText, usageDisplayOutcome } from '../utils/opsErrorPresentation'
 import {
-  usageAccountText,
   usageBilling,
   usageBillingText,
   usageClientIp,
@@ -125,7 +125,6 @@ interface AttemptRow {
   transport: string
   statusCode: number | null
   accountLabel: string
-  accountId: string | null
   latencyMs: number | null
 }
 
@@ -151,8 +150,7 @@ const attemptRows = computed<AttemptRow[]>(() =>
     model: attempt.model,
     transport: attempt.transport,
     statusCode: attempt.statusCode,
-    accountLabel: attempt.accountName?.trim() || attempt.accountEmail?.trim() || attempt.accountId || '—',
-    accountId: attempt.accountId,
+    accountLabel: usageAccountText(attempt),
     latencyMs: attempt.latencyMs,
   })),
 )
@@ -479,7 +477,7 @@ const tokenDonutOption = computed<EChartsOption>(() => {
           <template #accountLabel="{ row }">
             <span
               class="block max-w-full truncate font-mono text-cp-sm font-bold text-cp-text"
-              :title="row.accountId || ''"
+              :title="row.accountLabel"
             >
               {{ row.accountLabel }}
             </span>

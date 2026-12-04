@@ -11,6 +11,7 @@ import BaseTable from '@/components/base/BaseTable/index.vue'
 import ProviderIconGroup from '@/components/ProviderIconGroup.vue'
 import { useOpsErrorsTable } from '../composables/useOpsErrorsTable'
 import { opsErrorColumns } from '../constants'
+import { usageAccountText } from '../utils/account'
 import { entryRejected } from '../utils/opsErrorPresentation'
 import { usageUserAgent } from '../utils/records'
 import { usageUserDisplay } from '../utils/user'
@@ -55,11 +56,7 @@ function showDetail(record: OpsError) {
 }
 
 function accountText(record: OpsError) {
-  return record.accountName?.trim()
-    || record.accountEmail?.trim()
-    || record.metadata.accountLabel
-    || record.accountId
-    || (entryRejected(record) ? '未调用上游' : '未记录')
+  return usageAccountText(record, entryRejected(record) ? '未调用上游' : '未记录')
 }
 
 function modelText(record: OpsError) {

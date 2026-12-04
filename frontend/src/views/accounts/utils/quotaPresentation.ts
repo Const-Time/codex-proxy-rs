@@ -91,16 +91,24 @@ export function resolveAccountIdentityDisplay(
   account: Pick<Account, 'id' | 'email'> & Partial<Pick<Account, 'accountId' | 'userId' | 'name' | 'provider' | 'authenticationKind'>>,
   titleMode: 'local-part' | 'email' = 'local-part',
 ) {
+  const email = account.email?.trim()
+  if (titleMode === 'email' && email) {
+    return {
+      displayTitle: email,
+      secondaryText: null,
+      identityTitle: email,
+    }
+  }
+
   if (account.authenticationKind === 'api_key') {
-    const label = account.name?.trim() || account.email?.trim() || account.accountId?.trim() || String(account.id)
+    const label = account.name?.trim() || email || account.accountId?.trim() || String(account.id)
     return {
       displayTitle: label,
-      secondaryText: null as string | null,
+      secondaryText: null,
       identityTitle: label,
     }
   }
 
-  const email = account.email?.trim()
   const accountId = typeof account.accountId === 'string' ? account.accountId.trim() : ''
   const name = typeof account.name === 'string' ? account.name.trim() : ''
   const userId = typeof account.userId === 'string' ? account.userId.trim() : ''
@@ -108,7 +116,7 @@ export function resolveAccountIdentityDisplay(
   const hasDefaultName = account.authenticationKind === 'oauth' && providerLabel
     && name.toLowerCase() === `${providerLabel.toLowerCase()} oauth`
   const displayName = hasDefaultName ? email?.split('@', 1)[0] : name
-  const fallback = (titleMode === 'email' && email) || displayName || email || accountId || userId || String(account.id)
+  const fallback = displayName || email || accountId || userId || String(account.id)
   const details = email || userId
   const secondaryText = titleMode === 'email'
     ? null

@@ -5,6 +5,7 @@ import type { OpsError } from '@/api'
 import { computed, inject } from 'vue'
 import BaseButton from '@/components/base/BaseButton.vue'
 import BaseModal from '@/components/base/BaseModal/index.vue'
+import { usageAccountText } from '../utils/account'
 import { entryRejected, failureClassText } from '../utils/opsErrorPresentation'
 import { usageUserDisplay } from '../utils/user'
 import RequestDiagnosticsPanel from './RequestDiagnosticsPanel.vue'
@@ -30,10 +31,7 @@ const open = defineModel<boolean>({ default: false })
 const panelClass = 'min-w-0 rounded-cp-card bg-cp-fill-quaternary px-4 py-3.5'
 const panelTitleClass = 'm-0 text-cp-sm leading-none font-heavy text-cp-text-secondary'
 
-const accountLabel = computed(() => props.record?.accountName?.trim()
-  || props.record?.accountEmail?.trim()
-  || props.record?.metadata.accountLabel
-  || props.record?.accountId)
+const accountLabel = computed(() => props.record && usageAccountText(props.record, ''))
 const userLabel = computed(() => !personal?.value && props.record ? usageUserDisplay(props.record).label : null)
 
 const errorFields = computed(() => visibleFields([

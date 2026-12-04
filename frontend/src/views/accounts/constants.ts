@@ -26,7 +26,7 @@ export const accountColumns = defineTableColumns<AccountRow>([
     label: '账号',
     kind: 'identity',
     size: '3xl',
-    sortable: 'name',
+    sortable: 'email',
   },
   {
     key: 'provider',
