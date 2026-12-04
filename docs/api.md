@@ -1195,7 +1195,7 @@ Antigravity 的 GenAI 模型目录位于 `GET /v1beta/models`。列表使用 `pa
 
 原生 `generateContent` 请求只声明 `googleSearch` 且未设置 `thinkingConfig` 时，可通过 `gemini-3.1-flash-lite-preview` 或分组别名使用账号目录声明的专用搜索模型。分组别名要求该账号在同一个授权组内至少允许一个分组变体和搜索目标。已有的原生模型和显式映射按声明路由。
 
-Claude 原生生成会为相邻历史中能唯一配对的工具调用与结果补齐缺失 ID。同名并行调用和存在 ID 冲突的历史交给上游校验。Claude 和 Gemini 切换家族时，网关处理可识别的异家族思考签名，保留普通文本、工具历史及未知签名。输入计数保持原始历史。
+Claude 原生生成在相邻 `model`／`user` 轮次中按工具名补齐缺失的 `id`。同名调用和结果各只有一个时，一侧已有 ID 就沿用，两侧均缺失时生成确定性配对 ID。同名并行调用要求调用与结果数量一致且两侧全部缺失 ID，按各自出现顺序配对，遵循 [GenAI 并行函数调用规则](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/tools/function-calling#parallel_function_calling)。生成的 ID 避开正文已有 ID，工具参数、结果、思考签名及已有字段保留原始表达；同名并行历史混有 ID、数量不匹配、孤立结果或 ID 冲突时保留原样，由上游校验。Claude 和 Gemini 切换家族时，网关处理可识别的异家族思考签名，保留普通文本、工具历史及未知签名。输入计数保持原始历史。
 
 GenAI 的分组模型别名通过 `generationConfig.thinkingConfig.thinkingLevel` 选择上游声明的变体。例如可在目录中的分组模型上指定 `HIGH`。只允许使用密钥所在账号范围内的变体，直接请求完整模型名时使用该模型。Chat 请求填写对象型 `web_search_options` 时，Antigravity 使用账号目录声明的专用搜索模型。请求模型和搜索模型均受账号模型权限约束。
 
