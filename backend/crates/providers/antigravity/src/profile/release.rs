@@ -16,7 +16,7 @@ use serde::Deserialize;
 use super::selection::{Architecture, ClientKind, Platform, ReleaseTarget, valid_version};
 use crate::ConfigError;
 
-const DESKTOP_PAGE: &str = "https://antigravity.google/download";
+const DESKTOP_PAGE: &str = "https://antigravity.google/download/";
 const CLI_MANIFESTS: &str =
     "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests";
 const DESKTOP_DOWNLOADS: &str =

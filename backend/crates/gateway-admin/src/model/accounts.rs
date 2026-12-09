@@ -208,6 +208,14 @@ pub struct AccountPageItem {
     pub projection: AccountStatusProjection,
 }
 
+/// 只读 Codex 用量目录条目：仅暴露展示名所需的身份事实，不含任何凭证。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexUsageAccountSummary {
+    pub id: String,
+    pub name: String,
+    pub email: Option<String>,
+}
+
 /// Passive Codex subscription facts for an explicitly selected account.
 pub struct CodexUsageAccount {
     pub plan_type: Option<String>,

@@ -62,7 +62,7 @@ async fn t3_reads_account_wide_codex_windows_in_the_cliproxy_wire_format() {
     assert_eq!(listed.headers()[header::CACHE_CONTROL], "no-store");
     assert_eq!(
         body(listed).await,
-        json!({"files": [{"id": ACCOUNT, "auth_index": ACCOUNT, "provider": "codex"}]})
+        json!({"files": [auth_file("synthetic account", Some("private@example.test"))]})
     );
 
     let result = quota(&router).await;
@@ -175,6 +175,50 @@ async fn t3_access_is_scoped_to_the_read_only_key_and_eligible_allowlisted_accou
 }
 
 #[tokio::test]
+async fn t3_auth_files_resolve_display_names_from_name_and_email() {
+    let fixture = fixture().await;
+    let router = router(&fixture, Some(config()));
+    // Custom name wins and the email is still exposed through both aliases.
+    set_identity(&fixture, "  Work Account  ", Some(" work@example.test "));
+    assert_eq!(
+        body(request(&router, LIST, Some(KEY), None).await).await,
+        json!({"files": [auth_file("Work Account", Some("work@example.test"))]})
+    );
+    // The default OAuth name falls back to the trimmed email instead of the ID.
+    set_identity(&fixture, "OpenAI OAuth", Some("  oauth@example.test "));
+    assert_eq!(
+        body(request(&router, LIST, Some(KEY), None).await).await,
+        json!({"files": [auth_file("oauth@example.test", Some("oauth@example.test"))]})
+    );
+    // A custom name without email omits both email fields.
+    set_identity(&fixture, "Personal", None);
+    assert_eq!(
+        body(request(&router, LIST, Some(KEY), None).await).await,
+        json!({"files": [auth_file("Personal", None)]})
+    );
+    // Blank or default names without email fall back to the local account ID.
+    for (name, email) in [("", None), ("   ", None), ("openai oauth", Some("   "))] {
+        set_identity(&fixture, name, email);
+        assert_eq!(
+            body(request(&router, LIST, Some(KEY), None).await).await,
+            json!({"files": [auth_file(ACCOUNT, None)]})
+        );
+    }
+}
+
+#[tokio::test]
+async fn t3_auth_files_never_expose_upstream_identities() {
+    let fixture = fixture().await;
+    let router = router(&fixture, Some(config()));
+    let listed = body(request(&router, LIST, Some(KEY), None).await).await;
+    let encoded = listed.to_string();
+    for hidden in ["private-user-id", "private-account-id"] {
+        assert!(!encoded.contains(hidden), "{hidden} leaked: {encoded}");
+    }
+    assert_eq!(listed["files"][0]["id"], ACCOUNT);
+}
+
+#[tokio::test]
 async fn t3_accepts_native_keys_without_configuration_and_enforces_their_live_scope() {
     let fixture = fixture().await;
     let usage = Arc::new(KeyUsage::default());
@@ -185,7 +229,7 @@ async fn t3_accepts_native_keys_without_configuration_and_enforces_their_live_sc
     assert_eq!(listed.status(), StatusCode::OK);
     assert_eq!(
         body(listed).await,
-        json!({"files": [{"id": ACCOUNT, "auth_index": ACCOUNT, "provider": "codex"}]})
+        json!({"files": [auth_file("synthetic account", Some("private@example.test"))]})
     );
     let response = request(
         &router,
@@ -340,6 +384,28 @@ async fn request(router: &Router, path: &str, key: Option<&str>, value: Option<V
         request.body(Body::empty())
     };
     router.clone().oneshot(request.unwrap()).await.unwrap()
+}
+
+fn auth_file(name: &str, email: Option<&str>) -> Value {
+    let mut file = json!({
+        "id": ACCOUNT,
+        "auth_index": ACCOUNT,
+        "name": name,
+        "label": name,
+        "provider": "codex",
+    });
+    if let Some(email) = email {
+        file["email"] = json!(email);
+        file["account"] = json!(email);
+    }
+    file
+}
+
+fn set_identity(fixture: &AdminTestFixture, name: &str, email: Option<&str>) {
+    let mut item = fixture.account.lock().unwrap();
+    let account = &mut item.as_mut().unwrap().account;
+    account.name = name.to_owned();
+    account.email = email.map(str::to_owned);
 }
 
 fn call(account: &str, method: &str, url: &str) -> Value {

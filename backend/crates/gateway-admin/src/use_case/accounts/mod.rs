@@ -22,7 +22,8 @@ use crate::{
         accounts::{
             AccountConnectionTestEvent, AccountConnectionTestEventStream, AccountListQuery,
             AccountPageItem, AccountUpdateResult, AccountUsage, AccountUsageWindowQuery,
-            AccountsUpdateResult, BatchUpdateAccounts, CodexUsageAccount, UpdateAccount,
+            AccountsUpdateResult, BatchUpdateAccounts, CodexUsageAccount, CodexUsageAccountSummary,
+            UpdateAccount,
         },
         observability::TimeRange,
         provider_credentials::{
@@ -95,10 +96,10 @@ pub trait AccountsService: Send + Sync {
     ) -> Result<AccountDirectoryItem, AdminError>;
 
     /// Select enabled Codex OAuth accounts from the caller's authorized candidates.
-    async fn codex_usage_account_ids(
+    async fn codex_usage_accounts(
         &self,
         account_ids: &[ProviderAccountId],
-    ) -> Result<Vec<String>, AdminError>;
+    ) -> Result<Vec<CodexUsageAccountSummary>, AdminError>;
 
     /// Read a stored quota for an enabled Codex OAuth account.
     async fn codex_usage_account(
@@ -903,10 +904,10 @@ impl AccountsService for DefaultAccountsService {
         self.load_directory_item(account_id, refresh).await
     }
 
-    async fn codex_usage_account_ids(
+    async fn codex_usage_accounts(
         &self,
         account_ids: &[ProviderAccountId],
-    ) -> Result<Vec<String>, AdminError> {
+    ) -> Result<Vec<CodexUsageAccountSummary>, AdminError> {
         if account_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -915,7 +916,7 @@ impl AccountsService for DefaultAccountsService {
             .map(ToString::to_string)
             .collect::<Vec<_>>();
         self.accounts
-            .codex_usage_account_ids(&account_ids)
+            .codex_usage_accounts(&account_ids)
             .await
             .map_err(|error| map_store_error(error, "Codex usage accounts"))
     }

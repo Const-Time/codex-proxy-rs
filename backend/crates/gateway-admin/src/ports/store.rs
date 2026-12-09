@@ -18,7 +18,8 @@ use crate::model::{
     accounts::{
         AccountListQuery, AccountPage, AccountPageItem, AccountRuntimeSnapshot,
         AccountUpdateResult, AccountUsage, AccountUsageWindowQuery, AccountUsageWindowResult,
-        AccountsUpdateResult, BatchUpdateAccounts, DeleteAccounts, UpdateAccount,
+        AccountsUpdateResult, BatchUpdateAccounts, CodexUsageAccountSummary, DeleteAccounts,
+        UpdateAccount,
     },
     auth::{AdminAuditEvent, AdminSession},
     client_keys::{
@@ -163,10 +164,10 @@ pub trait AccountStore:
         runtime: AccountRuntimeSnapshot,
     ) -> AdminStoreResult<Option<AccountPageItem>>;
 
-    async fn codex_usage_account_ids(
+    async fn codex_usage_accounts(
         &self,
         _account_ids: &[String],
-    ) -> AdminStoreResult<Vec<String>> {
+    ) -> AdminStoreResult<Vec<CodexUsageAccountSummary>> {
         Err(AdminStoreError::new(
             AdminStoreErrorKind::Unavailable,
             "Codex usage accounts",

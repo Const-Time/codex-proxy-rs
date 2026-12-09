@@ -646,12 +646,12 @@ impl AccountStore for PgAdminAccountStore {
         }))
     }
 
-    async fn codex_usage_account_ids(
+    async fn codex_usage_accounts(
         &self,
         account_ids: &[String],
-    ) -> AdminStoreResult<Vec<String>> {
-        sqlx::query_scalar(
-            "select id from provider_accounts
+    ) -> AdminStoreResult<Vec<CodexUsageAccountSummary>> {
+        sqlx::query_as::<_, (String, String, Option<String>)>(
+            "select id, name, email from provider_accounts
              where id = any($1) and enabled and provider_kind = 'openai'
                and authentication_kind = 'oauth'
              order by id",
@@ -659,6 +659,11 @@ impl AccountStore for PgAdminAccountStore {
         .bind(account_ids)
         .fetch_all(&self.pool)
         .await
+        .map(|rows| {
+            rows.into_iter()
+                .map(|(id, name, email)| CodexUsageAccountSummary { id, name, email })
+                .collect()
+        })
         .map_err(|_| admin_store_error(ENTITY, postgres_unavailable("list Codex usage accounts")))
     }
 

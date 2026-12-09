@@ -1003,8 +1003,12 @@ CLIProxyAPI 的 Codex 额度子集默认接受网关客户端 API 密钥（`Auth
 
 | 方法 | 路由 | 说明 |
 | --- | --- | --- |
-| `GET` | `/v0/management/auth-files` | 返回 `{files:[{id,auth_index,provider:"codex"}]}`。仅包含当前密钥可访问的已启用 OpenAI OAuth 账号，标识使用本地账号 ID。 |
+| `GET` | `/v0/management/auth-files` | 返回 `{files:[{id,auth_index,name,label,email?,account?,provider:"codex"}]}`。仅包含当前密钥可访问的已启用 OpenAI OAuth 账号；`id` 与 `auth_index` 是本地账号 ID，`name`/`label` 是展示名。 |
 | `POST` | `/v0/management/api-call` | 只接受 `auth_index`、嵌套 `method: "GET"` 及 `url: "https://chatgpt.com/backend-api/wham/usage"` 的额度查询。返回 `{status_code:200,body:"…"}`，其中 `body` 是包含 `plan_type` 与 `rate_limit` 的 JSON 字符串。 |
+
+展示名解析顺序：自定义账号名（去除首尾空白且不等于默认的 `OpenAI OAuth`）优先；否则使用存在且非空的账号邮箱；
+两者都没有时回退到本地账号 ID。邮箱存在时同时填入 `email` 与 `account`，否则省略这两个字段；响应不包含令牌、
+`upstream_user_id` 或 `upstream_account_id`。`auth_index` 仍直接用于 `api-call` 查号。
 
 只使用已保存的账号级主、次窗口，重置时间单位是 Unix 秒。未知用量窗口省略，没有可用窗口时 `rate_limit` 为 `null`。嵌套 URL 只用于识别操作，调用方提供的头不会被传给上游。模型目录、重置卡消费及用户日/周美元预算不属于此只读接口。
 

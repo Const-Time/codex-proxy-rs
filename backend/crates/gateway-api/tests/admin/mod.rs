@@ -23,7 +23,8 @@ use gateway_admin::{
         accounts::{
             AccountListQuery, AccountPage, AccountPageItem, AccountRuntimeSnapshot,
             AccountUpdateResult, AccountUsage, AccountUsageWindowQuery, AccountUsageWindowResult,
-            AccountsUpdateResult, BatchUpdateAccounts, DeleteAccounts, UpdateAccount,
+            AccountsUpdateResult, BatchUpdateAccounts, CodexUsageAccountSummary, DeleteAccounts,
+            UpdateAccount,
         },
         auth::{AdminAuditEvent, AdminSession},
         client_distribution::{
@@ -1074,10 +1075,10 @@ impl AccountStore for UnusedStore {
         Err(unavailable("account"))
     }
 
-    async fn codex_usage_account_ids(
+    async fn codex_usage_accounts(
         &self,
         candidates: &[String],
-    ) -> AdminStoreResult<Vec<String>> {
+    ) -> AdminStoreResult<Vec<CodexUsageAccountSummary>> {
         Ok(self
             .account
             .lock()
@@ -1090,7 +1091,11 @@ impl AccountStore for UnusedStore {
                     && account.authentication_kind == "oauth"
                     && candidates.contains(&account.id)
             })
-            .map(|account| account.id.clone())
+            .map(|account| CodexUsageAccountSummary {
+                id: account.id.clone(),
+                name: account.name.clone(),
+                email: account.email.clone(),
+            })
             .collect())
     }
 

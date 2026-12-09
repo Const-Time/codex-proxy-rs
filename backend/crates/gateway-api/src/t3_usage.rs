@@ -11,7 +11,7 @@ use axum::{
 };
 use gateway_admin::model::{
     AdminError,
-    accounts::CodexUsageAccount,
+    accounts::{CodexUsageAccount, CodexUsageAccountSummary},
     provider_credentials::{ProviderQuotaWindowRole, QuotaLocalUsageAttribution},
 };
 use gateway_core::{
@@ -30,6 +30,7 @@ use crate::{
 
 const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const MAX_ACCOUNTS: usize = 128;
+const DEFAULT_OAUTH_NAME: &str = "OpenAI OAuth";
 const NO_STORE: [(header::HeaderName, &str); 1] = [(header::CACHE_CONTROL, "no-store")];
 
 #[derive(Clone, Deserialize, PartialEq, Eq)]
@@ -171,11 +172,49 @@ struct AuthFiles {
     files: Vec<AuthFile>,
 }
 
+/// CLIProxyAPI `auth-files` 条目。
+///
+/// `id` 与 `auth_index` 都是本地账号 ID，保证唯一键与 `api-call` 查号一致；`name`/`label`
+/// 承载展示名，`email`/`account` 只在存在邮箱时出现。
 #[derive(Serialize)]
 struct AuthFile {
     id: String,
     auth_index: String,
+    name: String,
+    label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
     provider: &'static str,
+}
+
+impl AuthFile {
+    /// 解析只读目录条目的展示名：自定义名优先，默认名回退邮箱，最后回退账号 ID。
+    fn from_summary(account: CodexUsageAccountSummary) -> Self {
+        let email = account
+            .email
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let trimmed_name = account.name.trim();
+        let display_name =
+            if !trimmed_name.is_empty() && !trimmed_name.eq_ignore_ascii_case(DEFAULT_OAUTH_NAME) {
+                trimmed_name.to_owned()
+            } else {
+                email.clone().unwrap_or_else(|| account.id.clone())
+            };
+        Self {
+            id: account.id.clone(),
+            auth_index: account.id,
+            name: display_name.clone(),
+            label: display_name,
+            email: email.clone(),
+            account: email,
+            provider: "codex",
+        }
+    }
 }
 
 async fn auth_files(
@@ -185,15 +224,11 @@ async fn auth_files(
     let files = state
         .admin
         .accounts()
-        .codex_usage_account_ids(&auth.candidates())
+        .codex_usage_accounts(&auth.candidates())
         .await
         .map_err(quota_unavailable)?
         .into_iter()
-        .map(|id| AuthFile {
-            auth_index: id.clone(),
-            id,
-            provider: "codex",
-        })
+        .map(AuthFile::from_summary)
         .collect();
     auth.check_current()?;
     Ok((NO_STORE, Json(AuthFiles { files })))

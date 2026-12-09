@@ -13,8 +13,8 @@ use gateway_admin::{
         MutationActor, MutationContext, PageSize,
         accounts::{
             AccountListQuery, AccountRuntimeSnapshot, AccountSort, AccountSortField, AccountStatus,
-            AccountUsageWindowQuery, BatchUpdateAccounts, DeleteAccounts, SortDirection,
-            UpdateAccount,
+            AccountUsageWindowQuery, BatchUpdateAccounts, CodexUsageAccountSummary, DeleteAccounts,
+            SortDirection, UpdateAccount,
         },
         observability::TimeRange,
         provider_credentials::{
@@ -105,8 +105,14 @@ async fn codex_usage_catalog_filters_authorized_enabled_oauth_accounts() {
     xai.provider_kind = "xai".to_owned();
     let mut api_key = account("acct_api_key", "user-api-key");
     api_key.authentication_kind = "api_key".to_owned();
+    let mut codex = account("acct_codex", "user-codex");
+    codex.name = "Work Account".to_owned();
+    codex.email = Some("work@example.invalid".to_owned());
+    let mut unnamed = account("acct_codex_unnamed", "user-codex-unnamed");
+    unnamed.name = "OpenAI OAuth".to_owned();
+    unnamed.email = None;
     let mut authorized = Vec::new();
-    for candidate in [account("acct_codex", "user-codex"), disabled, xai, api_key] {
+    for candidate in [codex, unnamed, disabled, xai, api_key] {
         authorized.push(candidate.id.clone());
         repository.insert_provider_account(candidate).await.unwrap();
     }
@@ -116,8 +122,19 @@ async fn codex_usage_catalog_filters_authorized_enabled_oauth_accounts() {
         .unwrap();
     let store = admin_account_store(&database.pool);
     assert_eq!(
-        store.codex_usage_account_ids(&authorized).await.unwrap(),
-        ["acct_codex"]
+        store.codex_usage_accounts(&authorized).await.unwrap(),
+        [
+            CodexUsageAccountSummary {
+                id: "acct_codex".to_owned(),
+                name: "Work Account".to_owned(),
+                email: Some("work@example.invalid".to_owned()),
+            },
+            CodexUsageAccountSummary {
+                id: "acct_codex_unnamed".to_owned(),
+                name: "OpenAI OAuth".to_owned(),
+                email: None,
+            },
+        ]
     );
     database.close().await;
 }
