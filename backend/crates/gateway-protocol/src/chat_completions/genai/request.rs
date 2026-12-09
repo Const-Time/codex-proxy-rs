@@ -3,7 +3,10 @@
 use crate::chat_completions::{
     ChatError,
     error::{invalid, unsupported},
-    request::{request_effort_value, string},
+    request::{
+        block_text, empty_history_content, empty_history_part, reasoning_effort, response_format,
+        string,
+    },
     validate_request,
 };
 use serde_json::{Map, Value, json};
@@ -24,7 +27,7 @@ pub fn convert_request(chat: &Map<String, Value>) -> Result<Map<String, Value>, 
     }
     let mut system = Vec::new();
     if let Some(instructions) = chat.get("instructions").filter(|v| !v.is_null()) {
-        system.extend(parts(instructions, "instructions", true)?);
+        system.extend(parts(instructions, "instructions", "system")?);
     }
     let mut contents = Vec::new();
     let mut calls = BTreeMap::new();
@@ -41,7 +44,7 @@ pub fn convert_request(chat: &Map<String, Value>) -> Result<Map<String, Value>, 
             system.extend(parts(
                 &message["content"],
                 &format!("{path}.content"),
-                true,
+                role,
             )?);
             continue;
         }
@@ -59,7 +62,7 @@ pub fn convert_request(chat: &Map<String, Value>) -> Result<Map<String, Value>, 
             }
             let mut text = Vec::new();
             let mut media = Vec::new();
-            for part in parts(&message["content"], &format!("{path}.content"), false)? {
+            for part in parts(&message["content"], &format!("{path}.content"), role)? {
                 if let Some(value) = part.get("text").and_then(Value::as_str) {
                     text.push(value.to_owned());
                 } else {
@@ -72,12 +75,12 @@ pub fn convert_request(chat: &Map<String, Value>) -> Result<Map<String, Value>, 
             }
             vec![response]
         } else {
-            let mut content = if message["content"].is_null() {
-                Vec::new()
-            } else {
-                parts(&message["content"], &format!("{path}.content"), false)?
-            };
-            if let Some(refusal) = message.get("refusal").and_then(Value::as_str) {
+            let mut content = parts(&message["content"], &format!("{path}.content"), role)?;
+            if let Some(refusal) = message
+                .get("refusal")
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+            {
                 content.push(json!({"text":refusal}));
             }
             for (call_index, call) in message
@@ -116,6 +119,9 @@ pub fn convert_request(chat: &Map<String, Value>) -> Result<Map<String, Value>, 
             }
             content
         };
+        if role == "assistant" && content.is_empty() {
+            continue;
+        }
         append(
             &mut contents,
             if role == "assistant" { "model" } else { "user" },
@@ -180,7 +186,7 @@ pub fn convert_request(chat: &Map<String, Value>) -> Result<Map<String, Value>, 
             generation.insert(to.into(), value.clone());
         }
     }
-    if let Some(effort) = request_effort_value(chat)? {
+    if let Some(effort) = reasoning_effort(chat) {
         let budget: i64 = match effort.as_str() {
             Some("none") => 0,
             Some("minimal" | "low") => 1024,
@@ -200,11 +206,7 @@ pub fn convert_request(chat: &Map<String, Value>) -> Result<Map<String, Value>, 
             },
         );
     }
-    if let Some(format) = chat
-        .get("response_format")
-        .or_else(|| chat.get("text").and_then(|v| v.get("format")))
-        .filter(|v| !v.is_null())
-    {
+    if let Some(format) = response_format(chat) {
         match format["type"].as_str() {
             Some("json_schema") => {
                 generation.insert("responseMimeType".into(), json!("application/json"));
@@ -247,7 +249,11 @@ fn append(contents: &mut Vec<Value>, role: &str, parts: Vec<Value>) {
     }
 }
 
-fn parts(value: &Value, path: &str, system: bool) -> Result<Vec<Value>, ChatError> {
+fn parts(value: &Value, path: &str, role: &str) -> Result<Vec<Value>, ChatError> {
+    if empty_history_content(role, value) {
+        return Ok(Vec::new());
+    }
+    let system = matches!(role, "system" | "developer");
     if let Some(text) = value.as_str() {
         return Ok(vec![json!({"text":text})]);
     }
@@ -256,12 +262,13 @@ fn parts(value: &Value, path: &str, system: bool) -> Result<Vec<Value>, ChatErro
         .ok_or_else(|| invalid(path))?
         .iter()
         .enumerate()
+        .filter(|(_, part)| !empty_history_part(role, part))
         .map(|(index, part)| {
             let path = format!("{path}[{index}]");
             let kind = string(part.get("type"), &format!("{path}.type"), false)?;
             match kind {
                 "text" | "input_text" | "output_text" => {
-                    Ok(json!({"text":string(part.get("text"), &format!("{path}.text"), true)?}))
+                    Ok(json!({"text":block_text(part.get("text"), &path)?}))
                 }
                 "refusal" if !system => Ok(
                     json!({"text":string(part.get("refusal"), &format!("{path}.refusal"), true)?}),

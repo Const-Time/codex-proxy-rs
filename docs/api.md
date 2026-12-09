@@ -1189,6 +1189,8 @@ Chat Completions 使用原生 OpenAI Provider 时，选号读取 `x-codex-turn-m
 
 Chat 错误公开 `message`、`type`、`code` 和 `param`，可附带 `headers.x-retry-metadata` 和 `recovery.action`。错误提供重试时间时，HTTP 响应通过 `Retry-After` 返回，流式错误通过 `headers.retry-after` 返回。
 
+Chat 内容块中显式 `"text": null` 按空字符串处理；`system`、`developer`、`assistant` 的正文缺省、为 `null` 或 `""` 时省略，空文本块不生成上游内容，保留空白字符和带缓存断点的块。全部消息均为空占位时返回 `400`。`tool` 消息缺少 `tool_call_id` 时，Responses 目标按名称或待决调用顺序配对，具名独立结果不占用待决调用；Messages 与 GenAI 仍要求调用 ID。`stop` 在 Messages 中映射为 `stop_sequences`，在 GenAI 中映射为 `generationConfig.stopSequences`，空数组按省略处理；`stream_options` 可在非流式请求中携带，但只在流式请求生效。
+
 Antigravity 的 GenAI 模型目录位于 `GET /v1beta/models`。列表使用 `pageSize` 和 `pageToken` 分页，从响应中的 `nextPageToken` 继续读取。生成入口为 `POST /v1beta/models/{model}:generateContent` 和 `POST /v1beta/models/{model}:streamGenerateContent?alt=sse`。这些入口接受网关 API Key，可用 Bearer 或 `x-goog-api-key` 请求头，并按密钥可见的账号和模型筛选。
 
 模型的 `supportedGenerationMethods` 包含 `countTokens` 时，可以请求 `POST /v1beta/models/{model}:countTokens`。输入可直接提供 `contents`，也可使用 `generateContentRequest` 包装完整生成参数。后者存在时优先使用。返回上游的 `totalTokens`，计数本身不产生网关生成用量或费用。

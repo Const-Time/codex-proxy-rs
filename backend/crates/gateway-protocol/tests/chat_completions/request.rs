@@ -52,10 +52,7 @@ fn null_search_options_do_not_require_tools_before_or_after_conversion() {
 fn invalid_envelopes_and_stream_options_keep_safe_field_errors() {
     assert_eq!(parse_request(b"[").err(), Some(ChatError::MalformedJson));
     assert_eq!(parse_request(b"[]").err(), Some(ChatError::ExpectedObject));
-    for (field, value) in [
-        ("n", json!(2)),
-        ("stream_options", json!({"include_usage":true})),
-    ] {
+    for (field, value) in [("n", json!(2))] {
         let mut request = super::request();
         request.insert(field.into(), value);
         let error = parse_request(&serde_json::to_vec(&request).unwrap())
@@ -63,18 +60,82 @@ fn invalid_envelopes_and_stream_options_keep_safe_field_errors() {
             .unwrap();
         assert_eq!(error.parameter(), Some(field));
     }
+    // stream_options 只约束自身结构；非流式请求可携带，交付端按真实流式状态决定是否使用
+    let mut request = super::request();
+    request.insert("stream_options".into(), json!({"include_usage":true}));
+    assert!(
+        parse_request(&serde_json::to_vec(&request).unwrap())
+            .unwrap()
+            .include_usage
+    );
 }
 
 #[test]
-fn invalid_tool_history_reports_source_path() {
-    let request = json!({"model":"m","messages":[{"role":"tool","content":"ok"}]});
+fn anonymous_tool_history_is_accepted_and_named_outputs_keep_identity() {
+    let anonymous = json!({"model":"m","messages":[{"role":"tool","content":"ok"}]});
     assert_eq!(
-        parse_request(&serde_json::to_vec(&request).unwrap())
+        parse_request(&serde_json::to_vec(&anonymous).unwrap())
             .err()
             .unwrap()
             .parameter(),
         Some("messages[0].tool_call_id")
     );
+    let named = json!({"model":"m","messages":[{"role":"tool","name":"lookup","content":"ok"}]});
+    assert!(parse_request(&serde_json::to_vec(&named).unwrap()).is_ok());
+
+    let converted =
+        gateway_protocol::chat_completions::responses::convert_request(named.as_object().unwrap())
+            .unwrap();
+    assert_eq!(converted["input"][0]["type"], "function_call_output");
+    assert_eq!(converted["input"][0]["name"], "lookup");
+    assert!(converted["input"][0].get("call_id").is_none());
+}
+
+#[test]
+fn anonymous_tool_results_pair_with_pending_calls_in_order() {
+    let request = json!({
+        "model":"m",
+        "messages":[
+            {"role":"assistant","content":null,"tool_calls":[
+                {"id":"call_a","type":"function","function":{"name":"first","arguments":"{}"}},
+                {"id":"call_b","type":"function","function":{"name":"second","arguments":"{}"}}
+            ]},
+            {"role":"tool","content":"result-a"},
+            {"role":"tool","content":"result-b"}
+        ]
+    });
+    let converted = gateway_protocol::chat_completions::responses::convert_request(
+        request.as_object().unwrap(),
+    )
+    .unwrap();
+    let input = converted["input"].as_array().unwrap();
+    assert_eq!(input[0]["type"], "function_call");
+    assert_eq!(input[1]["type"], "function_call");
+    assert_eq!(input[2]["type"], "function_call_output");
+    assert_eq!(input[2]["call_id"], "call_a");
+    assert_eq!(input[2]["output"], "result-a");
+    assert_eq!(input[3]["type"], "function_call_output");
+    assert_eq!(input[3]["call_id"], "call_b");
+    assert_eq!(input[3]["output"], "result-b");
+}
+
+#[test]
+fn null_instruction_content_and_text_blocks_are_empty_not_sent() {
+    let request = json!({
+        "model":"m",
+        "messages":[
+            {"role":"system","content":null},
+            {"role":"developer","content":""},
+            {"role":"assistant","content":[{"type":"text","text":null}]},
+            {"role":"user","content":[{"type":"text","text":null}]}
+        ]
+    });
+    let body = request.as_object().unwrap();
+    assert!(parse_request(&serde_json::to_vec(&request).unwrap()).is_ok());
+    let responses = gateway_protocol::chat_completions::responses::convert_request(body).unwrap();
+    assert_eq!(responses["input"].as_array().unwrap().len(), 1);
+    assert_eq!(responses["input"][0]["role"], "user");
+    assert_eq!(responses["input"][0]["content"][0]["text"], "");
 }
 
 #[test]
