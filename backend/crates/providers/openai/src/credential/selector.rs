@@ -1289,47 +1289,46 @@ impl CodexCredentialSelector {
                 if account.authentication_kind() == CODEX_AUTHENTICATION_KIND_OAUTH
                     && account.has_refresh_token()
                     && !refreshed_rejected
+                    && let Some(expires_at) = account.access_token_expires_at()
                 {
-                    if let Some(expires_at) = account.access_token_expires_at() {
-                        if expires_at > now {
-                            // 资源服务拒绝未到期的访问令牌不能证明 refresh token 失效
-                            let expired = self
-                                .repository
-                                .store()
-                                .expire_access_token(account, now)
-                                .await
-                                .map_err(|_| CredentialSelectionError::Store)?;
-                            if expired {
-                                self.mark_rejected_access_token(account, now);
-                                tracing::info!(
-                                    account_id = %account.id(),
-                                    "OpenAI access token rejected before expiry; deferring to OAuth refresh"
-                                );
-                            }
-                            return Ok(());
-                        }
-                        if refresh_recovery_deadline(account.access_token_expires_at())
-                            .is_some_and(|deadline| deadline > now)
-                        {
+                    if expires_at > now {
+                        // 资源服务拒绝未到期的访问令牌不能证明 refresh token 失效
+                        let expired = self
+                            .repository
+                            .store()
+                            .expire_access_token(account, now)
+                            .await
+                            .map_err(|_| CredentialSelectionError::Store)?;
+                        if expired {
+                            self.mark_rejected_access_token(account, now);
                             tracing::info!(
                                 account_id = %account.id(),
-                                access_token_expires_at = ?account.access_token_expires_at()
-                                    .map(chrono::DateTime::<chrono::Utc>::from),
-                                recovery_deadline = ?refresh_recovery_deadline(account.access_token_expires_at())
-                                    .map(chrono::DateTime::<chrono::Utc>::from),
-                                "OpenAI access token expired; retaining account for bounded OAuth refresh recovery"
+                                "OpenAI access token rejected before expiry; deferring to OAuth refresh"
                             );
-                            self.mark_rejected_access_token(account, now);
-                            return self
-                                .apply_credential_state(
-                                    account,
-                                    CredentialState::Ready,
-                                    AccountErrorReason::AccessTokenExpired,
-                                    now,
-                                    message,
-                                )
-                                .await;
                         }
+                        return Ok(());
+                    }
+                    if refresh_recovery_deadline(account.access_token_expires_at())
+                        .is_some_and(|deadline| deadline > now)
+                    {
+                        tracing::info!(
+                            account_id = %account.id(),
+                            access_token_expires_at = ?account.access_token_expires_at()
+                                .map(chrono::DateTime::<chrono::Utc>::from),
+                            recovery_deadline = ?refresh_recovery_deadline(account.access_token_expires_at())
+                                .map(chrono::DateTime::<chrono::Utc>::from),
+                            "OpenAI access token expired; retaining account for bounded OAuth refresh recovery"
+                        );
+                        self.mark_rejected_access_token(account, now);
+                        return self
+                            .apply_credential_state(
+                                account,
+                                CredentialState::Ready,
+                                AccountErrorReason::AccessTokenExpired,
+                                now,
+                                message,
+                            )
+                            .await;
                     }
                 }
                 self.apply_credential_state(

@@ -1125,17 +1125,11 @@ fn fast_mode_is_scoped_to_the_account_bound_group() {
     let scope = FrozenAccountScope::new(
         Arc::new(directory),
         ClientRoutingScope::restricted(
-            [
-                enabled_group.clone(),
-                other_group.clone(),
-                disabled_group.clone(),
-            ]
-            .into_iter()
-            .map(|id| RoutingGroupSnapshot::new(id.clone(), id.to_string()))
-            .collect(),
-            [enabled_group.clone(), other_group.clone()]
+            [enabled_group.clone(), other_group.clone(), disabled_group]
                 .into_iter()
+                .map(|id| RoutingGroupSnapshot::new(id.clone(), id.to_string()))
                 .collect(),
+            [enabled_group, other_group].into_iter().collect(),
             [provider].into(),
         )
         .unwrap(),
