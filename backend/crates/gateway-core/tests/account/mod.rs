@@ -1096,3 +1096,67 @@ fn interval_retry_delay_excludes_saturated_unavailable_and_excluded_accounts() {
         None
     );
 }
+
+#[test]
+fn fast_mode_is_scoped_to_the_account_bound_group() {
+    use gateway_core::account::FastMode;
+    use gateway_core::routing::{AccountGroupId, RoutingGroupSnapshot};
+
+    let provider = ProviderKind::new("openai").unwrap();
+    let enabled_group = AccountGroupId::new("grp_00000000000000000000000000000001").unwrap();
+    let other_group = AccountGroupId::new("grp_00000000000000000000000000000002").unwrap();
+    let disabled_group = AccountGroupId::new("grp_00000000000000000000000000000003").unwrap();
+    let account = |id: &str, group: &AccountGroupId| {
+        (
+            ProviderAccountId::new(id).unwrap(),
+            RuntimeAccount::new(provider.clone(), [group.clone()].into()),
+        )
+    };
+    let directory = RuntimeAccountDirectory::new(BTreeMap::from([
+        account("acct_enabled", &enabled_group),
+        account("acct_other", &other_group),
+        account("acct_disabled", &disabled_group),
+    ]))
+    .with_group_fast_modes(BTreeMap::from([
+        (enabled_group.clone(), FastMode::Enabled),
+        (other_group.clone(), FastMode::Ultrafast),
+        (disabled_group.clone(), FastMode::Disabled),
+    ]));
+    let scope = FrozenAccountScope::new(
+        Arc::new(directory),
+        ClientRoutingScope::restricted(
+            [
+                enabled_group.clone(),
+                other_group.clone(),
+                disabled_group.clone(),
+            ]
+            .into_iter()
+            .map(|id| RoutingGroupSnapshot::new(id.clone(), id.to_string()))
+            .collect(),
+            [enabled_group.clone(), other_group.clone()]
+                .into_iter()
+                .collect(),
+            [provider].into(),
+        )
+        .unwrap(),
+    );
+    let enabled = ProviderAccountId::new("acct_enabled").unwrap();
+    let other = ProviderAccountId::new("acct_other").unwrap();
+    let disabled = ProviderAccountId::new("acct_disabled").unwrap();
+    assert_eq!(
+        scope.fast_mode_for_account(&enabled, "gpt-5.4"),
+        Some(FastMode::Enabled)
+    );
+    assert_eq!(
+        scope.fast_mode_for_account(&other, "gpt-5.4"),
+        Some(FastMode::Ultrafast)
+    );
+    // 禁用分组不参与账号级解析，由调用方回退 Key 级策略
+    assert_eq!(scope.fast_mode_for_account(&disabled, "gpt-5.4"), None);
+    // 显式请求覆盖优先于账号所属分组
+    let scope = scope.with_fast_mode_override(Some(FastMode::Disabled));
+    assert_eq!(
+        scope.fast_mode_for_account(&enabled, "gpt-5.4"),
+        Some(FastMode::Disabled)
+    );
+}

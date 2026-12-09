@@ -124,12 +124,6 @@ const QUOTA_FAILURE_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
 pub const OFFICIAL_CODEX_BASE_PATH: &str = "/backend-api";
 pub const OFFICIAL_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api";
 
-fn group_fast_policy_configured(context: &AttemptContext) -> bool {
-    context
-        .account_scope()
-        .is_some_and(|scope| scope.fast_mode() != gateway_core::account::FastMode::Default)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodexProviderTransport {
     HttpOnly,
@@ -536,10 +530,13 @@ impl Provider for CodexProvider {
                 account_selection_wait_ms,
             );
         }
-        // Select the effective tier using the account that will send this attempt.
+        // Select the effective tier from the group that actually matched this account.
+        let account_fast_mode = context.account_scope().and_then(|scope| {
+            scope.fast_mode_for_account(lease.account_id(), upstream_model.as_str())
+        });
         upstream_request.apply_fast_policy(
-            context.fast_mode(),
-            group_fast_policy_configured(&context),
+            account_fast_mode.unwrap_or_else(|| context.fast_mode()),
+            account_fast_mode.is_some(),
             |tier| {
                 self.catalog
                     .account_advertises_tier(lease.account(), upstream_model.as_str(), tier)

@@ -484,8 +484,14 @@ async fn compile_runtime_snapshot(
         .filter(|group| group.enabled && group.model_access.mode() != AccountModelAccessMode::All)
         .map(|group| (group.id.clone(), std::mem::take(&mut group.model_access)))
         .collect();
+    let group_fast_modes = groups
+        .values()
+        .map(|group| (group.id.clone(), group.fast_mode))
+        .collect();
     let account_directory = Arc::new(
-        RuntimeAccountDirectory::new(accounts).with_group_model_access(group_model_access),
+        RuntimeAccountDirectory::new(accounts)
+            .with_group_model_access(group_model_access)
+            .with_group_fast_modes(group_fast_modes),
     );
 
     let compiled = facts
@@ -514,7 +520,9 @@ async fn compile_runtime_snapshot(
                     .get(&group_id)
                     .ok_or(RuntimeSnapshotCompileError::InvalidData)?;
                 // Disabled groups still contribute feature policy while bound to the key.
-                fast_mode = fast_mode.merge(group.fast_mode);
+                if group.enabled {
+                    fast_mode = fast_mode.merge(group.fast_mode);
+                }
                 allow_image_generation &= group.allow_image_generation;
                 allow_subagents &= group.allow_subagents;
                 bound_groups.push(RoutingGroupSnapshot::new(

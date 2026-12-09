@@ -722,7 +722,7 @@ OAuth start 使用：
 分组创建、更新和列表记录支持 `modelAccess`、`fastMode`、`allowImageGeneration` 和 `allowSubagents`。创建时的默认配置允许所有模型、沿用客户端档位、允许生图及协作子代理。更新时省略字段保留当前设置。
 
 - `modelAccess` 与账号共用 `{ mode, models }`，支持 `all`、`allowlist`、`denylist`。需要同时满足账号规则和至少一个绑定且启用的分组规则。专用搜索的请求模型及实际搜索目标须被同一合格分组允许。
-- `fastMode` 支持 `default`、`disabled`、`enabled`、`ultrafast`。多组配置按 `disabled`、`enabled`、`ultrafast`、`default` 的顺序决定档位。强制档位以目标模型能力为准。直连上游按实际发送档位计费，托管上游适配器沿用客户端请求档位计费。
+- `fastMode` 支持 `default`、`disabled`、`enabled`、`ultrafast`。每次选定账号后，只合并当前 Key 绑定、已启用、包含该账号且允许本次上游模型的分组策略；同一账号命中多个有效分组时按 `disabled`、`enabled`、`ultrafast`、`default` 的顺序决定档位，未命中任何启用分组的账号回退 Key 级合并值。强制档位以目标模型能力为准。直连上游按实际发送档位计费，托管上游适配器沿用客户端请求档位计费。
 - `allowImageGeneration` 与 `allowSubagents` 为布尔值。任一绑定组关闭时，相应生图或协作子代理请求会被拒绝。权限随请求冻结，对 HTTP 和 WebSocket 请求均生效。
 
 列表数据为 `{ items, page, configRevision }`，其中 item 返回 `memberCount`、按 Provider 聚合的

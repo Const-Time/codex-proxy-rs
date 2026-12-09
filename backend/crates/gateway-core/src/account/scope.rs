@@ -89,6 +89,7 @@ pub struct RuntimeAccountDirectory {
     providers_with_accounts: BTreeSet<ProviderKind>,
     providers_by_group: BTreeMap<AccountGroupId, BTreeSet<ProviderKind>>,
     group_model_access: Arc<BTreeMap<AccountGroupId, AccountModelAccess>>,
+    group_fast_modes: Arc<BTreeMap<AccountGroupId, FastMode>>,
 }
 
 impl RuntimeAccountDirectory {
@@ -110,6 +111,7 @@ impl RuntimeAccountDirectory {
             providers_with_accounts,
             providers_by_group,
             group_model_access: Arc::default(),
+            group_fast_modes: Arc::default(),
         }
     }
 
@@ -120,6 +122,22 @@ impl RuntimeAccountDirectory {
     ) -> Self {
         self.group_model_access = Arc::new(policies);
         self
+    }
+
+    #[must_use]
+    pub fn with_group_fast_modes(mut self, policies: BTreeMap<AccountGroupId, FastMode>) -> Self {
+        self.group_fast_modes = Arc::new(policies);
+        self
+    }
+
+    #[must_use]
+    pub fn group_fast_mode(&self, group_id: &AccountGroupId) -> Option<FastMode> {
+        self.group_fast_modes.get(group_id).copied()
+    }
+
+    #[must_use]
+    pub fn group_model_access(&self, group_id: &AccountGroupId) -> Option<&AccountModelAccess> {
+        self.group_model_access.get(group_id)
     }
 
     #[must_use]
@@ -261,6 +279,7 @@ pub struct FrozenAccountScope {
     directory: Arc<RuntimeAccountDirectory>,
     client_scope: ClientRoutingScope,
     fast_mode: FastMode,
+    fast_mode_override: Option<FastMode>,
     allow_image_generation: bool,
     allow_subagents: bool,
 }
@@ -275,6 +294,7 @@ impl FrozenAccountScope {
             directory,
             client_scope,
             fast_mode: FastMode::Default,
+            fast_mode_override: None,
             allow_image_generation: true,
             allow_subagents: true,
         }
@@ -296,6 +316,59 @@ impl FrozenAccountScope {
     #[must_use]
     pub const fn fast_mode(&self) -> FastMode {
         self.fast_mode
+    }
+
+    /// 显式请求覆盖独立于分组策略；None 表示按选中账号的有效分组计算
+    #[must_use]
+    pub const fn with_fast_mode_override(mut self, fast_mode: Option<FastMode>) -> Self {
+        self.fast_mode_override = fast_mode;
+        self
+    }
+
+    #[must_use]
+    pub const fn fast_mode_override(&self) -> Option<FastMode> {
+        self.fast_mode_override
+    }
+
+    /// 只合并当前 Key 授权的启用分组中允许该模型的 Fast 策略。
+    ///
+    /// 返回 `None` 表示账号没有命中任何启用分组，调用方回退到 Key 级值；
+    /// `Some(Default)` 表示命中了显式跟随客户端的分组策略，不能再用 Key 级值覆盖。
+    #[must_use]
+    pub fn fast_mode_for_account(
+        &self,
+        account_id: &ProviderAccountId,
+        upstream_model: &str,
+    ) -> Option<FastMode> {
+        if let Some(mode) = self.fast_mode_override {
+            return Some(mode);
+        }
+        let account = self.directory.account(account_id)?;
+        let enabled = match &self.client_scope {
+            ClientRoutingScope::AllAccounts => None,
+            ClientRoutingScope::Restricted {
+                enabled_group_ids, ..
+            } => Some(enabled_group_ids),
+        };
+        let mut matched = false;
+        let mut mode = FastMode::Default;
+        for group_id in account.group_ids() {
+            if enabled.is_some_and(|groups| !groups.contains(group_id)) {
+                continue;
+            }
+            if self
+                .directory
+                .group_model_access(group_id)
+                .is_some_and(|access| !access.allows(upstream_model))
+            {
+                continue;
+            }
+            if let Some(policy) = self.directory.group_fast_mode(group_id) {
+                matched = true;
+                mode = mode.merge(policy);
+            }
+        }
+        matched.then_some(mode)
     }
 
     #[must_use]
