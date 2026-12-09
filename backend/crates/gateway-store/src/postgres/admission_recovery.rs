@@ -76,7 +76,9 @@ impl ClientAdmissionRecoveryRepository for PgClientAdmissionRecoveryRepository {
         >(
             "select client_api_key_ref, id, started_at, deadline_at, outcome, user_id
              from model_requests
-             where started_at >= $1 or outcome = 'running'
+             where (started_at >= $1 or outcome = 'running')
+               and (client_transport, request_kind)
+                   is distinct from ('internal_plugin', 'plugin_child_model')
              order by client_api_key_ref, started_at, id",
         )
         .bind(window_started_at)

@@ -150,6 +150,25 @@ pub(crate) fn derive_codex_endpoint_session_affinity(
     .with_thread(gateway_protocol::openai::codex_thread_id(&body, payload.context()).as_deref())
 }
 
+/// Chat Completions 转换前的入站会话身份。
+///
+/// 转换结果只保留 Codex Responses 正文；会话与线程身份仍在原始协议上下文中，
+/// 因此选号必须从未转换的 context 读取，正文不参与回退。
+pub(crate) fn derive_chat_session_affinity(
+    payload: &ProtocolPayload,
+    client_api_key_id: &ClientApiKeyId,
+) -> Option<CodexSessionAffinity> {
+    let empty = Map::new();
+    let session_id = gateway_protocol::openai::codex_session_id(&empty, payload.context())?;
+    session_affinity(
+        "root-session",
+        session_id.clone(),
+        Some(session_id),
+        client_api_key_id,
+    )?
+    .with_thread(gateway_protocol::openai::codex_thread_id(&empty, payload.context()).as_deref())
+}
+
 fn session_affinity(
     anchor_source: &'static str,
     anchor: String,

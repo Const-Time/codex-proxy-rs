@@ -57,7 +57,7 @@ use crate::credential::{
     CodexCredentialLease, CodexCredentialQuotaService, CodexCredentialRefreshOutcome,
     CodexCredentialRefreshService, CodexCredentialSelector, CodexCyberPolicyScope,
     CodexQuotaRefreshPolicy, CodexSessionAffinity, CredentialSelectionError, RuntimeCodexCookie,
-    SelectCodexCredential, SelectCodexProviderEndpointCredential,
+    SelectCodexCredential, SelectCodexProviderEndpointCredential, derive_chat_session_affinity,
     derive_codex_cyber_policy_session_key, derive_codex_endpoint_session_affinity,
     derive_codex_session_affinity, derive_previous_response_id_hash,
 };
@@ -80,7 +80,8 @@ use crate::transport::protocol::responses::{
 };
 use crate::transport::protocol::websocket::WEBSOCKET_CONNECTION_LIMIT_REACHED_CODE;
 use crate::transport::request::{
-    CodexRequestEncodeError, RequestAccountScope, encode_generate_request, scope_request_to_account,
+    CodexRequestEncodeError, RequestAccountScope, encode_generate_request,
+    map_none_reasoning_effort_to_low, scope_request_to_account,
 };
 use crate::transport::session::CodexSessionIdentity;
 use crate::transport::usage::normalize_service_tier;
@@ -430,6 +431,7 @@ impl Provider for CodexProvider {
             return self.execute_messages(generate, candidate, context).await;
         }
         let converted = translate_chat_request(generate)?;
+        let chat_converted = converted.is_some();
         let generate = converted.as_ref().unwrap_or(generate);
         let Some(upstream_model) = candidate.upstream_model() else {
             return Err(provider_error(
@@ -474,8 +476,12 @@ impl Provider for CodexProvider {
                 None
             };
         }
-        let session_affinity =
-            derive_codex_session_affinity(&upstream_request, context.client_api_key_ref());
+        // Chat 转换保留入站会话头，正文中的 Responses 专用字段不会进入转换结果
+        let session_affinity = if chat_converted {
+            derive_chat_session_affinity(generate.protocol_payload(), context.client_api_key_ref())
+        } else {
+            derive_codex_session_affinity(&upstream_request, context.client_api_key_ref())
+        };
         let cyber_policy_session_key =
             derive_codex_cyber_policy_session_key(&upstream_request, context.client_api_key_ref());
 
@@ -539,6 +545,13 @@ impl Provider for CodexProvider {
                     .account_advertises_tier(lease.account(), upstream_model.as_str(), tier)
             },
         );
+        // 显式 `none` 只在该账号目录已不接受 `none` 时才降级为 `low`
+        if self
+            .catalog
+            .should_replace_none_with_low(lease.account(), upstream_model.as_str())
+        {
+            map_none_reasoning_effort_to_low(upstream_request.body_mut());
+        }
         let lease = Arc::new(lease);
         // 首字计时的起点：账号选择完成之后、上游建立之前。
         if previous_session.as_ref().is_some_and(|state| {

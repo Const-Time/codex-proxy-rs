@@ -261,7 +261,7 @@ Guardian 子代理只有在同一个 Client Key、同一个已选账号内找到
 
 管理接口要求 admin 角色或部署级管理 API Key；个人接口、Client Key 全部操作以及使用记录接口必须使用本人 Cookie，不接受部署级 API Key。普通用户访问管理接口返回 403。Client Key 的所有权由会话决定，任何角色均无法列出、读取、修改或删除他人的 Key；请求体不接受 owner/role 等代操作字段。
 
-用户字段另包含 `maxConcurrency`、`requestsPerMinute`；两者为非负安全整数，省略或零表示不限。同一用户的全部密钥共享限流，管理员修改后发布运行时快照；已准入请求可完成。
+用户字段另包含 `maxConcurrency`、`requestsPerMinute`；`maxConcurrency` 限制同一用户同时执行的请求数，`requestsPerMinute` 限制最近 60 秒内成功准入的请求数。两者接受非负 64 位有符号整数，省略或零表示不限；较大的取值不会被准入层拒绝。同一用户的全部密钥共享限流，管理员修改后发布运行时快照；已准入请求可完成。
 
 `quotaMultipliers` 是分组 ID 到十进制字符串的映射，如 `{"grp_…":"2"}`，只允许授权分组，范围 0.01–1000，最多两位小数。用户编辑可配置；新用户默认 1 倍。有效日/周限额 = 分组日/周限额 × 用户额度倍率，分组为 0 时仍不限额。它不影响模型计费、历史消费和已用额度。更新接口省略该映射时保留已有授权的倍率；提交映射时未列出的授权分组恢复 1 倍。删除授权会删除对应倍率，再次授权默认为 1 倍。
 
@@ -1185,6 +1185,8 @@ Usage 列表和详情（含个人视图）返回 `requestedServiceTier` 与 `ups
 
 `POST /v1/chat/completions` 使用现有 API Key 和计费规则。请求以 Chat 形状进入请求插件和路由，选定的 Provider 再转换为自己的生成协议。OpenAI 和 xAI 使用 Responses，Antigravity 使用 GenAI。Chat 支持 JSON 和 SSE，按所选 Provider 支持的能力接收工具、图片和结构化输出。`stream_options.include_usage=true` 在成功终态附加 usage。
 
+Chat Completions 使用原生 OpenAI Provider 时，选号读取 `x-codex-turn-metadata` 中的会话与线程身份，也支持显式 `session-id` 或 `session_id` 请求头。严格模式下，根请求可在绑定账号受模型限制时迁移，后代线程跟随根请求的账号。
+
 Chat 错误公开 `message`、`type`、`code` 和 `param`，可附带 `headers.x-retry-metadata` 和 `recovery.action`。错误提供重试时间时，HTTP 响应通过 `Retry-After` 返回，流式错误通过 `headers.retry-after` 返回。
 
 Antigravity 的 GenAI 模型目录位于 `GET /v1beta/models`。列表使用 `pageSize` 和 `pageToken` 分页，从响应中的 `nextPageToken` 继续读取。生成入口为 `POST /v1beta/models/{model}:generateContent` 和 `POST /v1beta/models/{model}:streamGenerateContent?alt=sse`。这些入口接受网关 API Key，可用 Bearer 或 `x-goog-api-key` 请求头，并按密钥可见的账号和模型筛选。
@@ -1232,7 +1234,9 @@ SDK v2 将既有字段放在 `base` 成员，JSON 中仍为同层字段。管理
 Codex OAuth 编码器只移除顶层已确认不支持的采样、用户标识和 metadata 选项；
 `stream_options` 只移除 `include_usage`，嵌套业务字段保留。输出上限按
 `max_output_tokens`、`max_completion_tokens`、`max_tokens` 的顺序取首个非空值，
-统一发送为 `max_output_tokens`。第三方 API Key 请求不应用此 OAuth 转换。
+统一发送为 `max_output_tokens`。显式 `message` 的 `system` 角色改写为 `developer`。
+顶层与 `input` 中 `configuration_update` 的 `reasoning.effort` 为 `"none"` 时，仅当所选账号的
+上游模型目录列出 `low` 且未列出 `none` 才改为 `"low"`，其余情况保留原值。第三方 API Key 请求不应用此 OAuth 转换。
 
 账号模型成功率按最终成功、服务失败和未完成请求计算；调用方 4xx、取消及已经被后续成功恢复的中间请求不计入分母。
 没有有效样本显示 `—`，仅失败的模型显示 0%。模型的 `lastUsedAt` 可为空；用量次数、Token、费用仍仅来自原有的完成用量事实。

@@ -404,6 +404,21 @@ impl CodexCredentialCatalogService {
             == Some(true)
     }
 
+    /// 账号当前目录是否接受 `low` 推理强度但不再接受 `none`。
+    pub(crate) fn should_replace_none_with_low(
+        &self,
+        account: &ProviderAccount,
+        model: &str,
+    ) -> bool {
+        self.observed_model_support_matching(account, model, |candidate| {
+            let levels = candidate.capabilities().reasoning_efforts();
+            levels.iter().any(|level| level == "low") && !levels.iter().any(|level| level == "none")
+        })
+        .ok()
+        .flatten()
+            == Some(true)
+    }
+
     pub fn observed_model_support(
         &self,
         account: &ProviderAccount,

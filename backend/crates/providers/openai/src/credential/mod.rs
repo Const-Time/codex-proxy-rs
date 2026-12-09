@@ -24,7 +24,7 @@ pub(crate) use affinity::{
 pub(crate) use oauth::oauth_owner_ref;
 pub(crate) use types::parse_access_token_expiration;
 
-pub(crate) use affinity::derive_messages_session_affinity;
+pub(crate) use affinity::{derive_chat_session_affinity, derive_messages_session_affinity};
 pub use api_key::{
     ApiKeyAuthentication, ApiKeyConfiguration, ApiKeyCredentialData, ApiKeyProtocol,
     ApiKeyTransport, CODEX_AUTHENTICATION_KIND_API_KEY,

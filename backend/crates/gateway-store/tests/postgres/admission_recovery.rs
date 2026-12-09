@@ -47,6 +47,23 @@ async fn recovery_loads_precise_window_and_running_request_facts() {
         "running",
     )
     .await;
+    // 插件子请求不占用客户端准入额度；绑定到插件的宿主请求仍然计入
+    seed_request(
+        &database.pool,
+        "nested-child",
+        now - Duration::seconds(8),
+        now + Duration::seconds(30),
+        "running",
+    )
+    .await;
+    sqlx::query(
+        "update model_requests set client_transport = 'internal_plugin',
+           request_kind = case id when 'recent-running' then 'plugin_bound_model' else 'plugin_child_model' end
+         where id in ('nested-child', 'recent-running')",
+    )
+    .execute(&database.pool)
+    .await
+    .unwrap();
 
     let repository = PgClientAdmissionRecoveryRepository::new(database.pool.clone());
     let actual = repository

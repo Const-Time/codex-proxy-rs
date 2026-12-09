@@ -792,6 +792,8 @@ const IMAGE_MODELS: &[&str] = &[
     "gpt-image-2.5-sunburst-2026-09-08",
     "gpt-image-2.5-flare",
     "gpt-image-2.5-flare-2026-09-08",
+    "gpt-image-2.6-sunburst",
+    "gpt-image-2.6-flare",
 ];
 const IMAGE_TEXT_RATES: TokenRates = TokenRates::new(50_000, 0, 12_500);
 const IMAGE_TOKEN_RATES: TokenRates = TokenRates::new(80_000, 300_000, 20_000);

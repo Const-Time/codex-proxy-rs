@@ -49,11 +49,20 @@ async fn active_count_is_key_scoped_and_excludes_expired_leases() {
     delete_namespace_keys(&mut connection, &namespace).await;
 }
 
-#[test]
-fn client_admission_rejects_values_outside_redis_exact_integer_range() {
-    let mut request = admission_request("request-1", "key-1", Duration::from_secs(30));
+#[tokio::test]
+async fn configured_limits_above_lua_integer_precision_allow_requests() {
+    let Some((repository, mut connection, namespace)) = repository().await else {
+        return;
+    };
+    // 限额只与 ZCARD 比较，超出 Lua 精确整数范围也始终放行
+    let mut request = admission_request("req_large_limits", "key-1", Duration::from_secs(30));
     request.limits.max_concurrency = 1_u64 << 53;
-    assert!(request.validate().is_err());
+    request.limits.requests_per_minute = i64::MAX as u64;
+    assert_eq!(
+        repository.admit_client_request(&request).await.unwrap(),
+        ClientAdmissionDecision::Granted
+    );
+    delete_namespace_keys(&mut connection, &namespace).await;
 }
 
 #[test]

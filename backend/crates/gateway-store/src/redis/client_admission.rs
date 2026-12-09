@@ -157,8 +157,6 @@ impl ClientAdmissionRequest {
             return Err(invalid("lease TTL must be positive"));
         }
         redis_duration_millis(self.lease_ttl)?;
-        redis_integer(self.limits.max_concurrency, "maximum concurrency")?;
-        redis_integer(self.limits.requests_per_minute, "requests per minute")?;
         Ok(())
     }
 }
@@ -305,6 +303,7 @@ impl ClientAdmissionRepository for RedisClientAdmissionRepository {
             .key(&keys[1])
             .arg(&request.model_request_id)
             .arg(lease_ttl_ms)
+            // 脚本只与 ZCARD 比较：超出 Lua 精确整数范围的限额始终大于实际计数
             .arg(request.limits.max_concurrency)
             .arg(request.limits.requests_per_minute)
             .arg(MAX_REDIS_EXACT_INTEGER)

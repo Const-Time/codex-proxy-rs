@@ -243,6 +243,34 @@ fn normalize_codex_request_body(body: &mut Map<String, Value>) {
     }
 }
 
+/// 目标账号模型目录支持 `low` 而不支持 `none` 时，把显式 `none` 推理强度改为 `low`。
+///
+/// 只处理顶层 `reasoning.effort` 与 `input` 中 `configuration_update` 的同名字段；
+/// 其他位置、其他取值及未知条目保持原样。
+pub(crate) fn map_none_reasoning_effort_to_low(body: &mut Map<String, Value>) {
+    fn normalize(fields: &mut Map<String, Value>) {
+        if let Some(effort) = fields
+            .get_mut("reasoning")
+            .and_then(Value::as_object_mut)
+            .and_then(|reasoning| reasoning.get_mut("effort"))
+            && effort.as_str() == Some("none")
+        {
+            *effort = Value::from("low");
+        }
+    }
+    if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
+        for item in input {
+            let Some(item) = item.as_object_mut() else {
+                continue;
+            };
+            if item.get("type").and_then(Value::as_str) == Some("configuration_update") {
+                normalize(item);
+            }
+        }
+    }
+    normalize(body);
+}
+
 fn extract_request_context(request: &mut CodexResponsesRequest) {
     let context = ExtractedRequestContext::from_body(request.body());
     request.turn_state = context.turn_state;
