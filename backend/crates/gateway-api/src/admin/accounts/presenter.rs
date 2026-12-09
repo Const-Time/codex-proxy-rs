@@ -233,6 +233,7 @@ pub(crate) fn quota_window_view(window: ProviderQuotaWindow) -> AccountQuotaWind
             sample_start: china_rfc3339(&estimate.sample_start),
             sample_end: china_rfc3339(&estimate.sample_end),
         }),
+        reset_at: reset_at.as_ref().map(china_rfc3339),
         reset_at_display: reset_at.map_or_else(|| "—".to_owned(), |value| china_datetime(&value)),
     }
 }

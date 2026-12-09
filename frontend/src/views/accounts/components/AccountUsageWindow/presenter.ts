@@ -322,3 +322,25 @@ function requestTimeline(
     }
   })
 }
+
+const relativeTimeFormat = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' })
+const countdownMinuteMs = 60 * 1000
+const countdownHourMs = 60 * countdownMinuteMs
+const countdownDayMs = 24 * countdownHourMs
+
+/** 用浏览器本地化格式显示距重置的剩余时间；无有效时间或已到期时返回空串。 */
+export function formatQuotaResetCountdown(resetAt: string | null | undefined, nowMs: number): string {
+  if (!resetAt)
+    return ''
+  const target = Date.parse(resetAt)
+  if (!Number.isFinite(target))
+    return ''
+  const remaining = target - nowMs
+  if (remaining <= 0)
+    return ''
+  if (remaining < countdownHourMs)
+    return relativeTimeFormat.format(Math.ceil(remaining / countdownMinuteMs), 'minute')
+  if (remaining < countdownDayMs)
+    return relativeTimeFormat.format(Math.ceil(remaining / countdownHourMs), 'hour')
+  return relativeTimeFormat.format(Math.ceil(remaining / countdownDayMs), 'day')
+}

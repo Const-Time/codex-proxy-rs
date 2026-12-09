@@ -8,7 +8,7 @@ import { useUiClock } from '@/composables/useUiClock'
 import { quotaWindowConsumptionDisplay, quotaWindowDisplayLabel } from '../../utils/quotaPresentation'
 import AccountRequestTimeline from '../AccountUsageWindow/AccountRequestTimeline.vue'
 import AccountUsageWindow from '../AccountUsageWindow/index.vue'
-import { resolveAccountUsageWindowPresentation } from '../AccountUsageWindow/presenter'
+import { formatQuotaResetCountdown, resolveAccountUsageWindowPresentation } from '../AccountUsageWindow/presenter'
 import AccountQuotaWindowGroup from './WindowGroup.vue'
 
 const props = withDefaults(defineProps<{
@@ -47,6 +47,7 @@ const detailItems = computed(() =>
       usedPercent: window.usedPercent,
       usedPercentDisplay: window.usedPercentDisplay,
       resetAtDisplay: window.resetAtDisplay,
+      resetCountdown: formatQuotaResetCountdown(window.resetAt, now.value.getTime()),
       localUsageDisplay: quotaWindowConsumptionDisplay(window.localUsage),
       percentTextClass: view.quota.percentTextClass,
       barClass: view.quota.barClass,
@@ -181,7 +182,7 @@ function quotaWindowCode(windowSeconds: number | null, role: AccountQuotaWindow[
                 重置时间
               </dt>
               <dd class="m-0 truncate text-right font-mono font-emphasis tabular-nums text-cp-text-secondary">
-                {{ item.resetAtDisplay }}
+                <span v-if="item.resetCountdown" class="whitespace-nowrap">{{ item.resetCountdown }} / </span>{{ item.resetAtDisplay }}
               </dd>
             </template>
           </dl>

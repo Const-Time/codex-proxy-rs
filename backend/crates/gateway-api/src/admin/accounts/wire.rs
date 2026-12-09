@@ -366,6 +366,7 @@ pub struct AccountQuotaWindowView {
     pub local_usage: Option<serde_json::Value>,
     pub estimated_quota: Option<AccountQuotaEstimateView>,
     pub estimate_hint: Option<String>,
+    pub reset_at: Option<String>,
     pub reset_at_display: String,
 }
 

@@ -974,7 +974,8 @@ OpenAI 新请求会记录 `upstream.location.applied`（选定账号的代理位
 
 Dashboard 的 `accountUsage[]` 由后端提供 `usageWindow`、`metricLabel`、`metricValue`。
 `usageWindow` 复用账号额度窗口合同，缺失额度事实时为 `null`；窗口标签、百分比、触顶状态、重置时间
-和本地用量由 Provider/Admin 投影。前端不得从套餐缺失推断免费套餐，也不得从显示时舍入的百分比推断
+和本地用量由 Provider/Admin 投影。额度窗口同时返回可空 RFC3339 `resetAt`，`resetAtDisplay` 保留部署时区展示字符串；前端据此计算实时重置倒计时。
+前端不得从套餐缺失推断免费套餐，也不得从显示时舍入的百分比推断
 触顶。滚动窗口使用相应时间范围的本地用量，独立于 Dashboard 的今日统计范围。
 
 请求列表与详情新增可空的 `upstreamResponseModel`，记录上游明确报告的返回模型，不用请求模型

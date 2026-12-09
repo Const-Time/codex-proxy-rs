@@ -6,6 +6,7 @@ import { useUiClock } from '@/composables/useUiClock'
 import { quotaWindowDisplayLabel, shouldShowWindowEstimate } from '../../utils/quotaPresentation'
 import AccountRequestTimeline from '../AccountUsageWindow/AccountRequestTimeline.vue'
 import {
+  formatQuotaResetCountdown,
   quotaWindowLocalUsageDisplay,
   quotaWindowPresentation,
   resolveAccountUsageWindowPresentation,
@@ -43,6 +44,7 @@ const items = computed(() => props.windows.map((window) => {
     usedPercentDisplay: window.usedPercentDisplay,
     localUsageDisplay: quotaWindowLocalUsageDisplay(window),
     resetAtDisplay: window.resetAtDisplay,
+    resetCountdown: formatQuotaResetCountdown(window.resetAt, now.value.getTime()),
     showEstimate: shouldShowWindowEstimate(window),
     estimateDisplay: estimateCostDisplay(window.estimatedQuota?.totalUsd, estimateCostCoverage(window.estimatedQuota).raw),
     estimateBilledDisplay: estimateCostDisplay(window.estimatedQuota?.billedTotalUsd, estimateCostCoverage(window.estimatedQuota).billed),
@@ -144,7 +146,7 @@ const items = computed(() => props.windows.map((window) => {
           <p class="m-0 flex min-w-0 items-center justify-between gap-2 text-[10px] leading-3.5 text-cp-text-tertiary">
             <span class="shrink-0 font-emphasis">重置</span>
             <span class="min-w-0 truncate font-mono font-emphasis tabular-nums" :title="item.resetAtDisplay">
-              {{ item.resetAtDisplay }}
+              <span v-if="item.resetCountdown" class="whitespace-nowrap">{{ item.resetCountdown }} / </span>{{ item.resetAtDisplay }}
             </span>
           </p>
           <div v-if="item.showEstimate" class="grid gap-1 rounded bg-cp-fill-quaternary px-2 py-1.5 text-cp-xs" :title="item.estimateTitle">
