@@ -52,14 +52,12 @@ fn null_search_options_do_not_require_tools_before_or_after_conversion() {
 fn invalid_envelopes_and_stream_options_keep_safe_field_errors() {
     assert_eq!(parse_request(b"[").err(), Some(ChatError::MalformedJson));
     assert_eq!(parse_request(b"[]").err(), Some(ChatError::ExpectedObject));
-    for (field, value) in [("n", json!(2))] {
-        let mut request = super::request();
-        request.insert(field.into(), value);
-        let error = parse_request(&serde_json::to_vec(&request).unwrap())
-            .err()
-            .unwrap();
-        assert_eq!(error.parameter(), Some(field));
-    }
+    let mut request = super::request();
+    request.insert("n".into(), json!(2));
+    let error = parse_request(&serde_json::to_vec(&request).unwrap())
+        .err()
+        .unwrap();
+    assert_eq!(error.parameter(), Some("n"));
     // stream_options 只约束自身结构；非流式请求可携带，交付端按真实流式状态决定是否使用
     let mut request = super::request();
     request.insert("stream_options".into(), json!({"include_usage":true}));
