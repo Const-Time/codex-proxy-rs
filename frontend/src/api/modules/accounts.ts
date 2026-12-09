@@ -478,11 +478,13 @@ export function getAccountModels(data: AccountIdParam) {
   })
 }
 
-export function refreshAccountModels(data: AccountIdParam) {
+export function refreshAccountModels({ accountId, provider }: AccountIdParam & { provider?: string }) {
   return request<AccountModelsResponse>({
     url: '/api/admin/accounts/models/refresh',
     method: 'POST',
-    data,
+    data: { accountId },
+    // OpenAI 上游目录由正文进度决定超时，界面通过取消信号结束等待
+    timeout: provider === 'openai' ? 0 : undefined,
   })
 }
 

@@ -1,6 +1,6 @@
 //! Codex 账号 entitlement 的进程内快照，以及账号级 Redis 模型目录 cache。
 
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry};
 use std::fmt;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
@@ -34,9 +34,19 @@ const MAX_RESPONSE_ETAG_BYTES: usize = 256;
 const ACCOUNT_CATALOG_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const MAX_ACCOUNT_CATALOG_MODELS: usize = 2_048;
 const MODEL_CATALOG_TIMEOUT: Duration = Duration::from_secs(15);
+/// 账号重试与手动刷新等待完整响应，避免慢目录被 15 秒总预算截断
+const MANUAL_CATALOG_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONCURRENT_CATALOGS: usize = 4;
 const CATALOG_REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const SCHEDULING_CATALOG_MAX_AGE: Duration = Duration::from_secs(30 * 60);
+const CATALOG_BACKOFF_BASE: Duration = Duration::from_secs(60);
+const CATALOG_BACKOFF_MAX: Duration = Duration::from_secs(30 * 60);
+
+#[derive(Default, Clone, Copy)]
+struct CatalogRefreshBackoff {
+    failures: u32,
+    retry_at: Option<SystemTime>,
+}
 
 /// OpenAI 按账号、凭据版本与套餐隔离的模型目录作用域。
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -258,6 +268,7 @@ pub struct CodexCredentialCatalogService {
     refresh_lock: Arc<tokio::sync::Mutex<()>>,
     etags: Arc<Mutex<CatalogEtagState>>,
     etag_notification: Arc<Notify>,
+    refresh_backoff: Arc<Mutex<HashMap<String, CatalogRefreshBackoff>>>,
 }
 
 impl CodexCredentialCatalogService {
@@ -279,6 +290,7 @@ impl CodexCredentialCatalogService {
             refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
             etags: Arc::new(Mutex::new(CatalogEtagState::default())),
             etag_notification: Arc::new(Notify::new()),
+            refresh_backoff: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -515,7 +527,9 @@ impl CodexCredentialCatalogService {
             self.base_url.clone(),
             CodexWireProfileState::new(self.profile.snapshot()),
         );
-        let fetched = self.fetch_account_models(&client, account, None).await?;
+        let fetched = self
+            .fetch_account_models(&client, account, None, MANUAL_CATALOG_TIMEOUT)
+            .await?;
         let catalog = CodexAccountCatalog::new(
             scope.clone(),
             fetched.observed_at.into(),
@@ -678,6 +692,38 @@ impl CodexCredentialCatalogService {
         Ok(())
     }
 
+    fn catalog_refresh_deferred(&self, scope: &CodexCatalogScope) -> bool {
+        let now = SystemTime::now();
+        self.refresh_backoff
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(scope.as_str())
+            .and_then(|state| state.retry_at)
+            .is_some_and(|retry_at| retry_at > now)
+    }
+
+    fn record_catalog_failure(&self, scope: &CodexCatalogScope) {
+        let now = SystemTime::now();
+        let mut backoff = self
+            .refresh_backoff
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = backoff.entry(scope.as_str().to_owned()).or_default();
+        state.failures = state.failures.saturating_add(1);
+        let exponent = state.failures.saturating_sub(1).min(5);
+        let delay = CATALOG_BACKOFF_BASE
+            .saturating_mul(1_u32 << exponent)
+            .min(CATALOG_BACKOFF_MAX);
+        state.retry_at = now.checked_add(delay);
+    }
+
+    fn clear_catalog_failure(&self, scope: &CodexCatalogScope) {
+        self.refresh_backoff
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(scope.as_str());
+    }
+
     async fn fetch_catalog(
         &self,
         force: bool,
@@ -696,6 +742,7 @@ impl CodexCredentialCatalogService {
         let mut scope_catalogs = BTreeMap::new();
         let mut etags = Vec::new();
         let mut last_error = None;
+        let mut deferred_scopes = 0;
         let mut fresh_scopes = 0;
         let client = &client;
         let previous_ref = previous.as_ref();
@@ -706,6 +753,25 @@ impl CodexCredentialCatalogService {
             })
             .map(|(scope, account)| async move {
                 let cached = previous_ref.and_then(|s| s.scope_catalogs.get(&scope));
+                if !force && self.catalog_refresh_deferred(&scope) {
+                    // 失败作用域按独立退避重试；保留旧目录证据继续参与探测
+                    let retained = cached.map(|entry| FetchedAccountModels {
+                        models: entry.content.as_ref().clone(),
+                        etag: None,
+                        observed_at: entry.observed_at,
+                    });
+                    return match retained {
+                        Some(fetched) => (scope, account, Ok(fetched), true),
+                        None => (
+                            scope,
+                            account,
+                            Err(CodexCredentialCatalogError::Upstream {
+                                detail: "model catalog refresh deferred".to_owned(),
+                            }),
+                            true,
+                        ),
+                    };
+                }
                 let result = if !force
                     && let Some(entry) = cached.filter(|e| {
                         e.observed_at
@@ -718,26 +784,36 @@ impl CodexCredentialCatalogService {
                         observed_at: entry.observed_at,
                     })
                 } else {
-                    self.fetch_account_models(client, &account, None).await
+                    self.fetch_account_models(client, &account, None, MODEL_CATALOG_TIMEOUT)
+                        .await
                 };
-                (scope, account, result)
+                (scope, account, result, false)
             })
             .buffered(MAX_CONCURRENT_CATALOGS);
         futures::pin_mut!(catalogs);
-        while let Some((scope, account, result)) = catalogs.next().await {
+        while let Some((scope, account, result, deferred)) = catalogs.next().await {
+            if deferred {
+                deferred_scopes += 1;
+            }
             let accounts = BTreeSet::from([account.id().clone()]);
             let fetched = match result {
                 Ok(fetched) => {
-                    fresh_scopes += 1;
-                    self.replace_account_catalog(&CodexAccountCatalog::new(
-                        scope.clone(),
-                        fetched.observed_at.into(),
-                        model_ids(&fetched.models),
-                    ))
-                    .await?;
+                    if !deferred {
+                        fresh_scopes += 1;
+                        self.clear_catalog_failure(&scope);
+                        self.replace_account_catalog(&CodexAccountCatalog::new(
+                            scope.clone(),
+                            fetched.observed_at.into(),
+                            model_ids(&fetched.models),
+                        ))
+                        .await?;
+                    }
                     fetched
                 }
                 Err(error) => {
+                    if !deferred {
+                        self.record_catalog_failure(&scope);
+                    }
                     let retained = previous.as_ref().and_then(|snapshot| {
                         snapshot
                             .scope_catalogs
@@ -792,10 +868,20 @@ impl CodexCredentialCatalogService {
             );
             etags.extend(fetched.etag);
         }
-        if fresh_scopes == 0
-            && let Some(error) = last_error.as_ref()
-        {
-            return Err(error.clone());
+        if fresh_scopes == 0 {
+            // 全部作用域在退避中时直接复用上一份快照，避免把“等待重试”当成失败
+            if deferred_scopes > 0
+                && let Some(previous) = previous.as_ref()
+            {
+                return Ok(FetchedCatalog {
+                    snapshot: previous.clone(),
+                    etags: Vec::new(),
+                    refresh_error: None,
+                });
+            }
+            if let Some(error) = last_error.as_ref() {
+                return Err(error.clone());
+            }
         }
         let observed_at = SystemTime::now();
         let snapshot = CodexCredentialCatalogSnapshot {
@@ -852,8 +938,9 @@ impl CodexCredentialCatalogService {
         client: &CodexBackendClient,
         account: &ProviderAccount,
         client_version: Option<&str>,
+        timeout: Duration,
     ) -> Result<FetchedAccountModels, CodexCredentialCatalogError> {
-        tokio::time::timeout(MODEL_CATALOG_TIMEOUT, async {
+        tokio::time::timeout(timeout, async {
             let credential = self
                 .repository
                 .load_runtime_credential(account)

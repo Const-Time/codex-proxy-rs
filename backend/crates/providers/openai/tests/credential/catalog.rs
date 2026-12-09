@@ -1535,7 +1535,7 @@ async fn slow_api_key_catalogs_share_a_deadline_and_preserve_healthy_catalogs() 
     }
     let scope = client_scope(&accounts);
     let slow_id = ProviderAccountId::new("acct_slow_0").expect("account ID");
-    let (client, refresh) = tokio::time::timeout(Duration::from_secs(17), async {
+    let (client, refresh) = tokio::time::timeout(Duration::from_secs(35), async {
         tokio::join!(
             service.client_model_catalog(&scope, "1.0.0"),
             service.refresh_account_catalog(&slow_id)
@@ -1656,4 +1656,18 @@ async fn a_cold_catalog_is_unobserved_until_an_explicit_or_background_refresh() 
             .unwrap(),
         Some(false)
     );
+}
+
+#[tokio::test]
+async fn failed_catalog_scope_backs_off_before_retrying() {
+    let store = Arc::new(MemoryAccountStore::default());
+    seed_account_with_plan(&store, "acct_backoff", "pro").await;
+    let server = MockServer::start().await;
+    plan_response(&server, "acct_backoff", 503, &[]).await;
+    let service = service_with_catalog_cache(&store, server.uri(), catalog_cache());
+    assert!(service.refresh_catalogs().await.is_err());
+    let after_first = server.received_requests().await.unwrap().len();
+    // 同一作用域在退避窗口内不再发起上游请求
+    let _ = service.refresh_catalogs().await;
+    assert_eq!(server.received_requests().await.unwrap().len(), after_first);
 }

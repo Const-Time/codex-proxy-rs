@@ -379,8 +379,9 @@ export function useAccountConnectionTest(options: { reload: () => Promise<unknow
     modelRequestMode.value = refresh ? 'refresh' : 'load'
     connectionTestError.value = ''
     try {
-      const load = refresh ? refreshAccountModels : getAccountModels
-      const result = await load({ accountId: account.id })
+      const result = refresh
+        ? await refreshAccountModels({ accountId: account.id, provider: account.provider })
+        : await getAccountModels({ accountId: account.id })
       if (!modelsRequest.isCurrent(requestId))
         return
       applyConnectionTestModels(result, refresh)
