@@ -523,6 +523,23 @@ fn infrastructure<T>(_: T) -> ProviderError {
     unsent(Kind::ProviderInfrastructureUnavailable)
 }
 
+fn pre_delivery_rejection(error: ProviderError) -> ProviderError {
+    // 明确拒绝没有生成结果；账号级隔离与冷却仍由 Core 的交付屏障约束
+    if !error.retry_is_prohibited()
+        && matches!(
+            error.kind(),
+            Kind::Unauthorized
+                | Kind::RateLimited
+                | Kind::QuotaExhausted
+                | Kind::UpstreamCapacityUnavailable
+        )
+    {
+        error.with_replay_safe().with_pre_delivery_retry()
+    } else {
+        error
+    }
+}
+
 async fn record_failure(
     error: &ProviderError,
     account: &ProviderAccount,
@@ -533,17 +550,10 @@ async fn record_failure(
     if error.send_state() != UpstreamSendState::Sent {
         return;
     }
+    // 访问状态只由资源服务的明确拒绝更新；普通 401 仍交给 AT 续期
+    crate::credential::record_account_failure(accounts, account, error).await;
     match error.kind() {
-        Kind::Unauthorized => {
-            if accounts
-                .expire_access_token(account, SystemTime::now())
-                .await
-                .is_err()
-            {
-                tracing::warn!("Antigravity credential expiry could not be updated");
-            }
-        }
-        Kind::RateLimited | Kind::QuotaExhausted => {
+        Kind::RateLimited | Kind::QuotaExhausted | Kind::UpstreamCapacityUnavailable => {
             let delay = error
                 .retry_after()
                 .unwrap_or(Duration::from_secs(30))
@@ -713,6 +723,10 @@ impl Provider for AntigravityProvider {
             mut projection,
             ..
         } = prepared;
+        // 原生 GenAI 交付 Google RPC 错误封套；Chat 转换交付 Chat 错误封套
+        let native_error = !matches!(kind, RequestKind::Generate(GenerateMode::Chat { .. }));
+        let diagnostic = ctx.is_diagnostic_required_account();
+        let error_token = token.clone();
         let event_stream = async_stream::try_stream! {
             if cancel.is_cancelled() {
                 Err(unsent(Kind::Cancelled))?;
@@ -734,6 +748,16 @@ impl Provider for AntigravityProvider {
                 } => result,
             };
             let record = async |error: ProviderError| {
+                let error = if error.send_state() == UpstreamSendState::Sent {
+                    if diagnostic {
+                        crate::transport::connection_test_error(error, &error_token)
+                    } else {
+                        crate::transport::client_error(error, &error_token, native_error)
+                    }
+                } else {
+                    error
+                };
+                let error = pre_delivery_rejection(error);
                 if records_feedback {
                     record_failure(&error, &account, &model, accounts.as_ref(), cooldowns.as_ref()).await;
                 }
@@ -745,7 +769,7 @@ impl Provider for AntigravityProvider {
             };
             let mut upstream: EventStream = match kind {
                 RequestKind::CountTokens => Box::pin(decode_count_response(
-                    response, model.clone(), deadline, cancel, started_at,
+                    response, model.clone(), deadline, cancel, started_at, &token,
                 )),
                 RequestKind::Generate(mode) => Box::pin(decode_cloud_code_response(
                     response,

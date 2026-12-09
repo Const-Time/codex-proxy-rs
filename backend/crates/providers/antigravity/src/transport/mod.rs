@@ -10,7 +10,8 @@ mod tool_ids;
 pub use client::{Catalog, CloudCodeClient, GenerateMode};
 pub(crate) use client::{Model, unwrap_frame};
 pub use count::decode_count_response;
-pub(crate) use failure::{sent, unsent};
+pub use failure::{AccountRejection, account_rejection, client_error};
+pub(crate) use failure::{connection_test_error, sent, unsent};
 pub use response::{CloudCodeResponseContext, decode_cloud_code_response};
 
 use gateway_core::account::{InvalidOutboundProxy, OutboundProxy};

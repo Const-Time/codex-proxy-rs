@@ -37,9 +37,10 @@ pub use provider::{
 };
 #[doc(hidden)]
 pub use transport::Catalog as CloudCodeCatalog;
+#[doc(hidden)]
 pub use transport::{
-    CloudCodeClient, CloudCodeResponseContext, GenerateMode, decode_cloud_code_response,
-    decode_count_response,
+    AccountRejection, CloudCodeClient, CloudCodeResponseContext, GenerateMode, account_rejection,
+    client_error, decode_cloud_code_response, decode_count_response,
 };
 
 const NAME: &str = "antigravity";

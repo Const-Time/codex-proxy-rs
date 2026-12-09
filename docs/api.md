@@ -1193,6 +1193,8 @@ Antigravity 的 GenAI 模型目录位于 `GET /v1beta/models`。列表使用 `pa
 
 模型的 `supportedGenerationMethods` 包含 `countTokens` 时，可以请求 `POST /v1beta/models/{model}:countTokens`。输入可直接提供 `contents`，也可使用 `generateContentRequest` 包装完整生成参数。后者存在时优先使用。返回上游的 `totalTokens`，计数本身不产生网关生成用量或费用。
 
+上游结构化拒绝在生成、计数和模型目录查询中保留 HTTP 状态、`ErrorInfo.reason` 和重试时间；HTTP 200 中的 Google RPC 错误按同一规则处理，已开始交付的原生流通过 SSE 错误帧结束。`VALIDATION_REQUIRED` 将账号标记为 `invalid/account_unverified`，账号停用类原因标记为 `banned/account_banned`，普通权限与请求策略拒绝不推断封禁；后台目录和额度查询跳过已隔离账号，管理员完成上游验证后显式恢复。验证链接及其他错误 metadata 只保留在受控诊断中，不发送给模型客户端。令牌续期保留提交时的访问状态。
+
 原生 `generateContent` 请求只声明 `googleSearch` 且未设置 `thinkingConfig` 时，可通过 `gemini-3.1-flash-lite-preview` 或分组别名使用账号目录声明的专用搜索模型。分组别名要求该账号在同一个授权组内至少允许一个分组变体和搜索目标。已有的原生模型和显式映射按声明路由。
 
 Claude 原生生成在相邻 `model`／`user` 轮次中按工具名补齐缺失的 `id`。同名调用和结果各只有一个时，一侧已有 ID 就沿用，两侧均缺失时生成确定性配对 ID。同名并行调用要求调用与结果数量一致且两侧全部缺失 ID，按各自出现顺序配对，遵循 [GenAI 并行函数调用规则](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/tools/function-calling#parallel_function_calling)。生成的 ID 避开正文已有 ID，工具参数、结果、思考签名及已有字段保留原始表达；同名并行历史混有 ID、数量不匹配、孤立结果或 ID 冲突时保留原样，由上游校验。Claude 和 Gemini 切换家族时，网关处理可识别的异家族思考签名，保留普通文本、工具历史及未知签名。输入计数保持原始历史。

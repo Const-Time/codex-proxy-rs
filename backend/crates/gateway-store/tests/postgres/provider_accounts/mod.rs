@@ -3142,6 +3142,7 @@ pub(super) fn account(id: &str, upstream_user_id: &str) -> NewProviderAccount {
 fn credential_update(account_id: &str, revision: u64, marker: &str) -> ProviderCredentialUpdate {
     ProviderCredentialUpdate {
         preserve_profile: false,
+        preserve_credential_state: false,
         preserve_access_token_expiry: false,
         account_id: account_id.to_owned(),
         expected_revision: Revision::new(revision).expect("credential revision"),
@@ -3875,5 +3876,85 @@ async fn revoked_access_token_moves_exhausted_account_into_error_list_until_rota
     let current = repository.get_account(&id).await.unwrap().unwrap();
     assert!(current.access_token_expires_at().unwrap() > SystemTime::now());
     assert!(current.quota().is_exhausted());
+    database.close().await;
+}
+
+#[tokio::test]
+async fn credential_rotation_keeps_verified_access_state_when_requested() {
+    let Some(database) = TestDatabase::create("credential_state_rotation").await else {
+        return;
+    };
+    let repository = PgProviderAccountRepository::new(database.pool.clone());
+    let id = ProviderAccountId::new("acct_state_rotation").unwrap();
+    repository
+        .insert_provider_account(account(id.as_str(), "user-state-rotation"))
+        .await
+        .unwrap();
+    sqlx::query(
+        "update provider_accounts
+         set credential_state = 'invalid',
+             last_error_reason = 'account_unverified',
+             last_error_message = 'verify the account'
+         where id = $1",
+    )
+    .bind(id.as_str())
+    .execute(&database.pool)
+    .await
+    .expect("seed verified denial state");
+
+    let current = repository.get_account(&id).await.unwrap().unwrap();
+    let mut preserved =
+        credential_update(id.as_str(), current.revision().get(), "preserved-secret");
+    preserved.preserve_credential_state = true;
+    repository
+        .rotate_provider_account(RotateProviderAccount {
+            settings: None,
+            scope: ProviderAccountAdminScope {
+                provider_kind: "openai".to_owned(),
+            },
+            profile: profile(id.as_str(), "preserved rotation"),
+            replacement_identity: None,
+            credential: preserved,
+            audit: audit("audit_preserve_state", "refresh", id.as_str()),
+        })
+        .await
+        .unwrap();
+    let state: (String, Option<String>, Option<String>) = sqlx::query_as(
+        "select credential_state, last_error_reason, last_error_message
+         from provider_accounts where id = $1",
+    )
+    .bind(id.as_str())
+    .fetch_one(&database.pool)
+    .await
+    .unwrap();
+    assert_eq!(state.0, "invalid");
+    assert_eq!(state.1.as_deref(), Some("account_unverified"));
+    assert_eq!(state.2.as_deref(), Some("verify the account"));
+
+    let current = repository.get_account(&id).await.unwrap().unwrap();
+    repository
+        .rotate_provider_account(RotateProviderAccount {
+            settings: None,
+            scope: ProviderAccountAdminScope {
+                provider_kind: "openai".to_owned(),
+            },
+            profile: profile(id.as_str(), "recovered rotation"),
+            replacement_identity: None,
+            credential: credential_update(id.as_str(), current.revision().get(), "recovered"),
+            audit: audit("audit_reset_state", "rotate", id.as_str()),
+        })
+        .await
+        .unwrap();
+    let state: (String, Option<String>, Option<String>) = sqlx::query_as(
+        "select credential_state, last_error_reason, last_error_message
+         from provider_accounts where id = $1",
+    )
+    .bind(id.as_str())
+    .fetch_one(&database.pool)
+    .await
+    .unwrap();
+    assert_eq!(state.0, "ready");
+    assert_eq!(state.1, None);
+    assert_eq!(state.2, None);
     database.close().await;
 }

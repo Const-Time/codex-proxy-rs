@@ -917,12 +917,13 @@ pub(crate) async fn rotate_provider_account_in_transaction(
              quota_reset_at = case when $11 then null else quota_reset_at end,
              quota_limit_window_minutes = case when $11 then null else quota_limit_window_minutes end,
              credential_state = case
+                 when $16::boolean then credential_state
                  when $11::boolean or credential_state <> 'unknown' then 'ready'
                  else 'unknown'
              end,
-             credential_observed_at = now(),
-             last_error_reason = null,
-             last_error_message = null,
+             credential_observed_at = case when $16::boolean then credential_observed_at else now() end,
+             last_error_reason = case when $16::boolean then last_error_reason else null end,
+             last_error_message = case when $16::boolean then last_error_message else null end,
              updated_at = greatest(now(), updated_at)
          where id = $1 and provider_kind = $2
            and credential_revision = $3
@@ -943,6 +944,7 @@ pub(crate) async fn rotate_provider_account_in_transaction(
     .bind(upstream_account_id)
     .bind(update.preserve_profile)
     .bind(update.preserve_access_token_expiry)
+    .bind(update.preserve_credential_state)
     .fetch_optional(&mut **transaction)
     .await
     .map_err(|error| {

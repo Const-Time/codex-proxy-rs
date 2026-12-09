@@ -21,7 +21,9 @@ pub fn decode_count_response(
     deadline: Deadline,
     cancel: CancellationToken,
     started_at: Instant,
+    token: &str,
 ) -> impl Stream<Item = Result<ProviderEvent, ProviderError>> + Send + 'static {
+    let token = token.to_owned();
     let headers_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
     async_stream::try_stream! {
         let mut body = Vec::new();
@@ -39,6 +41,13 @@ pub fn decode_count_response(
             body.extend_from_slice(&chunk);
         }
         let value: Value = serde_json::from_slice(&body).map_err(|_| sent(Kind::Protocol))?;
+        if super::failure::google_error(&value).is_some_and(Value::is_object) {
+            Err(super::failure::body_error(
+                None,
+                &String::from_utf8_lossy(&body),
+                &token,
+            ))?;
+        }
         // The upstream protobuf JSON omits the default zero count.
         if value.as_object().is_some_and(serde_json::Map::is_empty) {
             body = br#"{"totalTokens":0}"#.to_vec();

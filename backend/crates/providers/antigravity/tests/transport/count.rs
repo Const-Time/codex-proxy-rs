@@ -100,6 +100,7 @@ fn decode(
         Deadline::from(SystemTime::now() + Duration::from_secs(5)),
         cancellation,
         Instant::now(),
+        "stub-access",
     )
 }
 

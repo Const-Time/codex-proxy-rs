@@ -241,6 +241,19 @@ impl CatalogService {
         refresh: bool,
     ) -> Result<ProviderModels, ProviderAdminError> {
         let current = self.credentials.current(id).await?;
+        // 已确认验证失败或停用的账号不再探测目录，保留既有目录直到状态恢复
+        if !refresh
+            && matches!(
+                current.account.credential_state(),
+                gateway_core::account::CredentialState::Invalid
+                    | gateway_core::account::CredentialState::Banned
+            )
+        {
+            return Ok(ProviderModels {
+                models: Vec::new(),
+                observed_at: None,
+            });
+        }
         if !refresh {
             for (accounts, cat) in self
                 .catalogs()
@@ -271,14 +284,15 @@ impl CatalogService {
         )
         .map_err(|_| error(AdminKind::Unavailable))?;
         let observed_at = SystemTime::now();
-        let catalog = client
-            .catalog(&material.access_token)
-            .await
-            .map_err(|e| match e.kind() {
-                Kind::Unauthorized => error(AdminKind::CredentialRefreshRequired),
-                _ => error(AdminKind::Unavailable)
-                    .with_public_message("Antigravity 项目或模型目录查询失败"),
-            })?;
+        let result = client.catalog(&material.access_token).await;
+        if let Err(error) = &result {
+            super::record_account_failure(self.accounts.as_ref(), &current.account, error).await;
+        }
+        let catalog = result.map_err(|e| match e.kind() {
+            Kind::Unauthorized => error(AdminKind::CredentialRefreshRequired),
+            _ => error(AdminKind::Unavailable)
+                .with_public_message("Antigravity 项目或模型目录查询失败"),
+        })?;
         self.publish(
             &current.account,
             current.account.plan_type().map(str::to_owned),
@@ -499,6 +513,11 @@ impl CatalogService {
             .map_err(|_| WorkerTaskError::safe("读取 Antigravity 账号失败"))?;
         due.retain(|account| {
             account.enabled()
+                && !matches!(
+                    account.credential_state(),
+                    gateway_core::account::CredentialState::Invalid
+                        | gateway_core::account::CredentialState::Banned
+                )
                 && account.authentication_kind() == "oauth"
                 && observations.get(account.id()).is_none_or(|observation| {
                     observation.revision != account.revision()

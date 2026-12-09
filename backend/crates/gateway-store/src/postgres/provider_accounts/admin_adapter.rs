@@ -324,6 +324,7 @@ impl PgAdminAccountStore {
                     next_refresh_at: prepared.next_refresh_at,
                     preserve_profile: prepared.preserve_profile,
                     preserve_access_token_expiry: prepared.preserve_access_token_expiry,
+                    preserve_credential_state: prepared.preserve_credential_state,
                 },
                 audit: mutation_audit(
                     context,

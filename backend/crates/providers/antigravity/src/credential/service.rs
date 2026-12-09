@@ -242,6 +242,7 @@ impl CredentialService {
             Ok(grant) => grant,
         };
         self.rotation(&current.account, grant, guards)
+            .map(PreparedCredentialRotation::preserving_credential_state)
     }
 
     pub(super) fn rotation(
@@ -265,6 +266,7 @@ impl CredentialService {
             email: grant.email,
             plan_type: None,
             preserve_profile: true,
+            preserve_credential_state: false,
             preserve_access_token_expiry: false,
             provider_material: document(grant.material)?,
             has_refresh_token: true,
