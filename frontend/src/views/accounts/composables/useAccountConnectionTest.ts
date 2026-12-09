@@ -163,6 +163,7 @@ export function useAccountConnectionTest(options: { reload: () => Promise<unknow
   const connectionTestModelOptions = ref<ConnectionTestModelOption[]>([])
   const testingConnectionId = shallowRef<string>()
   let source: EventSource | undefined
+  let modelsController: AbortController | undefined
   let connectionTestStartedAtMs = 0
 
   const connectionTestStatusView = computed(() => {
@@ -204,7 +205,6 @@ export function useAccountConnectionTest(options: { reload: () => Promise<unknow
 
   function openConnectionTest(account: Account) {
     closeConnectionTest()
-    modelsRequest.invalidate()
     testingAccount.value = account
     connectionTestSelectedModel.value = ''
     connectionTestModelOptions.value = []
@@ -375,13 +375,16 @@ export function useAccountConnectionTest(options: { reload: () => Promise<unknow
   }
 
   async function loadConnectionTestModels(account: Account, refresh: boolean) {
+    modelsController?.abort()
+    const controller = new AbortController()
+    modelsController = controller
     const requestId = modelsRequest.start()
     modelRequestMode.value = refresh ? 'refresh' : 'load'
     connectionTestError.value = ''
     try {
       const result = refresh
-        ? await refreshAccountModels({ accountId: account.id, provider: account.provider })
-        : await getAccountModels({ accountId: account.id })
+        ? await refreshAccountModels({ accountId: account.id }, controller.signal)
+        : await getAccountModels({ accountId: account.id }, controller.signal)
       if (!modelsRequest.isCurrent(requestId))
         return
       applyConnectionTestModels(result, refresh)
@@ -398,6 +401,8 @@ export function useAccountConnectionTest(options: { reload: () => Promise<unknow
         toast.error(connectionTestError.value)
     }
     finally {
+      if (modelsController === controller)
+        modelsController = undefined
       modelsRequest.finish(requestId)
     }
   }
@@ -465,14 +470,19 @@ export function useAccountConnectionTest(options: { reload: () => Promise<unknow
     }
   }
 
+  function disposeConnectionTest() {
+    closeConnectionTest()
+    modelsRequest.invalidate()
+    modelsController?.abort()
+    modelsController = undefined
+  }
+
   watch(showConnectionTestModal, (open) => {
-    if (!open) {
-      closeConnectionTest()
-      modelsRequest.invalidate()
-    }
+    if (!open)
+      disposeConnectionTest()
   }, { flush: 'sync' })
 
-  onBeforeUnmount(closeConnectionTest)
+  onBeforeUnmount(disposeConnectionTest)
 
   return {
     showConnectionTestModal,

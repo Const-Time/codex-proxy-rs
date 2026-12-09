@@ -159,14 +159,22 @@ impl RequestSettings {
             .as_ref()
             .is_some_and(|scope| scope.client_key_id == key.as_str())
     }
+
+    pub(crate) fn execution_fast_mode(&self) -> Option<FastMode> {
+        let scope = self.execution.as_ref()?;
+        Some(
+            scope
+                .fast_mode
+                .as_ref()
+                .map_or(scope.input.fast_mode, |change| change.value),
+        )
+    }
+
     pub fn execution_values(&self) -> Option<ExecutionSettings> {
         let scope = self.execution.as_ref()?;
         Some(ExecutionSettings {
             runtime: self.values().clone(),
-            fast_mode: scope
-                .fast_mode
-                .as_ref()
-                .map_or(scope.input.fast_mode, |change| change.value),
+            fast_mode: self.execution_fast_mode()?,
             client_limits: scope
                 .client_limits
                 .as_ref()

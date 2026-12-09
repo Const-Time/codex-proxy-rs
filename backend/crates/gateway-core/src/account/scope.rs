@@ -345,15 +345,15 @@ impl FrozenAccountScope {
         }
         let account = self.directory.account(account_id)?;
         let enabled = match &self.client_scope {
-            ClientRoutingScope::AllAccounts => None,
+            ClientRoutingScope::AllAccounts => return None,
             ClientRoutingScope::Restricted {
                 enabled_group_ids, ..
-            } => Some(enabled_group_ids),
+            } => enabled_group_ids,
         };
         let mut matched = false;
         let mut mode = FastMode::Default;
         for group_id in account.group_ids() {
-            if enabled.is_some_and(|groups| !groups.contains(group_id)) {
+            if !enabled.contains(group_id) {
                 continue;
             }
             if self

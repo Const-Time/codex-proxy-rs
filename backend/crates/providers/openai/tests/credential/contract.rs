@@ -1091,6 +1091,48 @@ fn credential_expired_failure_defers_unexpired_oauth_token_to_refresh() {
 }
 
 #[test]
+fn stale_oauth_success_does_not_reset_recovery_for_a_refreshed_token() {
+    use gateway_core::account::{CredentialCasOutcome, CredentialCasUpdate, ProviderAccountUpdate};
+
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_primary", "at-original");
+    let original = store.account("acct_primary").expect("account");
+    let selector = selector(&store, Arc::new(TestLeaseCoordinator::default()));
+    block_on(selector.record_failure(&original, CodexAccountFailure::CredentialExpired, None))
+        .expect("first rejection");
+
+    let profile = profile("chatgpt-acct_primary");
+    let update = CredentialCasUpdate::new(
+        original.id().clone(),
+        original.revision(),
+        ProviderAccountUpdate {
+            account_id: original.id().clone(),
+            name: original.name().to_owned(),
+            email: original.email().map(str::to_owned),
+            plan_type: original.plan_type().map(str::to_owned),
+        },
+        CodexCredentialCodec::encode_new(&secret("at-refreshed"), &profile, Vec::new()).unwrap(),
+        true,
+        profile.access_token_expires_at.map(Into::into),
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        block_on(store.compare_and_swap_credential(update)).unwrap(),
+        CredentialCasOutcome::Updated(_)
+    ));
+    let refreshed = store.account("acct_primary").expect("refreshed account");
+    assert_ne!(refreshed.revision(), original.revision());
+    block_on(selector.record_success(&original, None, original.id()));
+    block_on(selector.record_failure(&refreshed, CodexAccountFailure::CredentialExpired, None))
+        .expect("refreshed token rejected");
+    assert_eq!(
+        store.account("acct_primary").unwrap().credential_state(),
+        CredentialState::Expired
+    );
+}
+
+#[test]
 fn credential_expired_failure_keeps_expired_oauth_for_bounded_refresh_recovery() {
     let store = Arc::new(MemoryAccountStore::default());
     let mut expired_profile = profile("chatgpt-acct_primary");

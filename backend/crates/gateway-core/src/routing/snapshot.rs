@@ -486,6 +486,7 @@ async fn compile_runtime_snapshot(
         .collect();
     let group_fast_modes = groups
         .values()
+        .filter(|group| group.enabled)
         .map(|group| (group.id.clone(), group.fast_mode))
         .collect();
     let account_directory = Arc::new(

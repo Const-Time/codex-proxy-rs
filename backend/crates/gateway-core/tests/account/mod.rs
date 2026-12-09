@@ -1122,8 +1122,9 @@ fn fast_mode_is_scoped_to_the_account_bound_group() {
         (other_group.clone(), FastMode::Ultrafast),
         (disabled_group.clone(), FastMode::Disabled),
     ]));
+    let directory = Arc::new(directory);
     let scope = FrozenAccountScope::new(
-        Arc::new(directory),
+        directory.clone(),
         ClientRoutingScope::restricted(
             [enabled_group.clone(), other_group.clone(), disabled_group]
                 .into_iter()
@@ -1137,6 +1138,8 @@ fn fast_mode_is_scoped_to_the_account_bound_group() {
     let enabled = ProviderAccountId::new("acct_enabled").unwrap();
     let other = ProviderAccountId::new("acct_other").unwrap();
     let disabled = ProviderAccountId::new("acct_disabled").unwrap();
+    let unbound = FrozenAccountScope::new(directory, ClientRoutingScope::all_accounts());
+    assert_eq!(unbound.fast_mode_for_account(&enabled, "gpt-5.4"), None);
     assert_eq!(
         scope.fast_mode_for_account(&enabled, "gpt-5.4"),
         Some(FastMode::Enabled)

@@ -197,6 +197,7 @@ test('usage cards cache selected metrics independently and never share another f
 
 test('a superseded account connection test cannot close the current stream', async () => {
   const connections: FakeEventSource[] = []
+  const refreshSignals: AbortSignal[] = []
   class FakeEventSource {
     onmessage: ((event: { data: string }) => void) | null = null
     onerror: (() => void) | null = null
@@ -215,7 +216,13 @@ test('a superseded account connection test cannot close the current stream', asy
   const fixture = load<{ useAccountConnectionTest: typeof import('../src/views/accounts/composables/useAccountConnectionTest.ts').useAccountConnectionTest }>('../src/views/accounts/composables/useAccountConnectionTest.ts', {
     '@lucide/vue': { CheckCircle2: {}, Clock3: {}, Wifi: {}, XCircle: {} },
     'es-toolkit': { clamp: (value: number, min: number, max: number) => Math.max(min, Math.min(max, value)) },
-    '@/api': { getAccountModels: async () => ({ models: [{ id: 'test-model', label: 'Test model' }] }) },
+    '@/api': {
+      getAccountModels: async () => ({ models: [{ id: 'test-model', label: 'Test model' }] }),
+      refreshAccountModels: (_query: unknown, signal: AbortSignal) => {
+        refreshSignals.push(signal)
+        return new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true }))
+      },
+    },
     '@/api/constants': { API_BASE_URL: '' },
     '@/composables/useRequestState': requestState.module,
     '@/utils/date': { formatDateTime: String, formatTime: String },
@@ -229,8 +236,11 @@ test('a superseded account connection test cannot close the current stream', asy
   const old = connections[0]!
   const staleMessage = old.onmessage!
   const staleError = old.onerror!
+  view.handleRefreshConnectionTestModels()
+  assert.equal(refreshSignals[0]?.aborted, false)
 
   view.openConnectionTest({ id: 'current-account' } as Account)
+  assert.equal(refreshSignals[0]?.aborted, true)
   await new Promise(resolve => setImmediate(resolve))
   view.handleTestConnection()
   const current = connections[1]!
@@ -245,7 +255,12 @@ test('a superseded account connection test cannot close the current stream', asy
   assert.equal(current.closed, true)
   assert.equal(view.connectionTestStatus.value, 'success')
   assert.equal(view.testingConnectionId.value, undefined)
+  view.handleRefreshConnectionTestModels()
+  assert.equal(refreshSignals[1]?.aborted, false)
   fixture.dispose()
+  assert.equal(refreshSignals[1]?.aborted, true)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(fixture.errors.length, 0)
   requestState.dispose()
 })
 

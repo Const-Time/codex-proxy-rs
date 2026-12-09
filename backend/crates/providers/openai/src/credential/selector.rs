@@ -1430,8 +1430,14 @@ impl CodexCredentialSelector {
             .risk_recovery
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        active_risk_recovery(&mut recovery, account.id().as_str(), now).rejected_revision =
-            Some(account.revision());
+        let state = active_risk_recovery(&mut recovery, account.id().as_str(), now);
+        if state
+            .rejected_revision
+            .is_none_or(|revision| revision <= account.revision())
+        {
+            state.rejected_revision = Some(account.revision());
+            state.observed_at = state.observed_at.max(now);
+        }
     }
 
     async fn apply_credential_state(
@@ -1460,11 +1466,24 @@ impl CodexCredentialSelector {
         session_affinity_key: Option<&ProviderSessionAffinityKey>,
         expected_affinity_account_id: &ProviderAccountId,
     ) {
-        self.restore_recoverable_account_state(account).await;
-        self.risk_recovery
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(account.id().as_str());
+        let observed_at = SystemTime::now();
+        if self
+            .restore_recoverable_account_state(account, observed_at)
+            .await
+        {
+            let mut recovery = self
+                .risk_recovery
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if recovery.get(account.id().as_str()).is_some_and(|state| {
+                state.observed_at <= observed_at
+                    && state
+                        .rejected_revision
+                        .is_none_or(|revision| revision <= account.revision())
+            }) {
+                recovery.remove(account.id().as_str());
+            }
+        }
         let Some(key) = session_affinity_key else {
             return;
         };
@@ -1515,17 +1534,20 @@ impl CodexCredentialSelector {
         }
     }
 
-    async fn restore_recoverable_account_state(&self, account: &ProviderAccount) {
+    async fn restore_recoverable_account_state(
+        &self,
+        account: &ProviderAccount,
+        observed_at: SystemTime,
+    ) -> bool {
         let Ok(current) = self.current_account(account.id()).await else {
-            return;
+            return false;
         };
         if current.provider() != &self.provider_kind
             || current.revision() != account.revision()
             || !current.enabled()
         {
-            return;
+            return false;
         }
-        let observed_at = SystemTime::now();
         if current.credential_state() != CredentialState::Ready
             && let Err(error) = self
                 .repository
@@ -1549,6 +1571,7 @@ impl CodexCredentialSelector {
                 "OpenAI quota recovery after successful upstream response failed"
             );
         }
+        true
     }
 
     pub async fn current_account(

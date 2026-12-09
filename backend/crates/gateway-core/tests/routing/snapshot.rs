@@ -578,15 +578,52 @@ fn standalone_genai_group_search_requires_one_group_to_allow_variant_and_target(
                 .collect(),
         );
         let store = Arc::new(TestSnapshotStore::new(Ok(facts)));
-        let snapshot =
-            block_on(RuntimeSnapshotCompiler::new(store, providers.clone()).compile()).unwrap();
-        let scope = snapshot.client_policies().next().unwrap().account_scope();
+        let snapshot = Arc::new(
+            block_on(RuntimeSnapshotCompiler::new(store, providers.clone()).compile()).unwrap(),
+        );
+        let policy = snapshot.client_policies().next().unwrap();
+        let scope = policy.account_scope();
         assert_eq!(scope.fast_mode(), FastMode::Enabled);
         // 停用分组不参与账号级解析，也不会覆盖启用分组的档位
         assert_eq!(
             scope.fast_mode_for_account(&account, "physical"),
             Some(FastMode::Ultrafast)
         );
+        let settings = gateway_core::routing::RequestSettings::new(snapshot.clone())
+            .with_execution(policy, None);
+        for (request_fast, expected) in [
+            (FastMode::Default, FastMode::Ultrafast),
+            (FastMode::Disabled, FastMode::Disabled),
+        ] {
+            use gateway_core::engine::{
+                AccountAttemptContext, ModelRequestId, RequestAttemptContext,
+            };
+            let mut values = settings.execution_values().unwrap();
+            values.fast_mode = request_fast;
+            let context = AttemptContext::new(
+                RequestAttemptContext::new(
+                    ModelRequestId::new("req_fast").unwrap(),
+                    policy.key_id().clone(),
+                )
+                .with_request_settings(Some(settings.replace_execution(&values, "test").unwrap()))
+                .with_fast_mode(request_fast.merge(scope.fast_mode())),
+                std::num::NonZeroU32::MIN,
+                gateway_core::lifecycle::Deadline::default(),
+                gateway_core::account::AccountSelectionPolicy::new(
+                    gateway_core::account::RotationStrategy::Smart,
+                    std::num::NonZeroU32::MIN,
+                    std::time::Duration::from_secs(1),
+                ),
+                AccountAttemptContext::new(BTreeSet::new(), None, None)
+                    .with_account_scope(scope.clone()),
+                None,
+                gateway_core::lifecycle::CancellationToken::new(),
+            );
+            assert_eq!(
+                context.fast_mode_for_account(&account, "physical"),
+                (expected, true)
+            );
+        }
         assert!(!scope.allows_image_generation());
         assert!(!scope.allows_subagents());
         let scope = Arc::new(scope.execution_target(Some(&kind), Some(&account), &BTreeSet::new()));

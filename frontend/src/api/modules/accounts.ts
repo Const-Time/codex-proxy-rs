@@ -471,21 +471,22 @@ export function consumeAccountResetCredit(data: AccountResetCreditConsumeParam) 
   })
 }
 
-export function getAccountModels(data: AccountIdParam) {
+export function getAccountModels(data: AccountIdParam, signal?: AbortSignal) {
   return request<AccountModelsResponse>({
     url: '/api/admin/accounts/models',
     method: 'GET',
     params: data,
+    signal,
   })
 }
 
-export function refreshAccountModels({ accountId, provider }: AccountIdParam & { provider?: string }) {
+export function refreshAccountModels(data: AccountIdParam, signal?: AbortSignal) {
   return request<AccountModelsResponse>({
     url: '/api/admin/accounts/models/refresh',
     method: 'POST',
-    data: { accountId },
-    // OpenAI 上游目录由正文进度决定超时，界面通过取消信号结束等待
-    timeout: provider === 'openai' ? 0 : undefined,
+    data,
+    signal,
+    timeout: 35_000,
   })
 }
 

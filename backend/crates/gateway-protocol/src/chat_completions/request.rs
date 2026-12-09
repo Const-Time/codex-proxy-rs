@@ -92,7 +92,6 @@ pub fn validate_request(body: &Map<String, Value>) -> Result<(), ChatError> {
                 pending_calls.remove(0);
             }
         } else {
-            pending_calls.clear();
             if message
                 .get("tool_call_id")
                 .is_some_and(|v| !v.is_null() && v != "")
@@ -101,7 +100,11 @@ pub fn validate_request(body: &Map<String, Value>) -> Result<(), ChatError> {
             }
         }
         let content = message.get("content").unwrap_or(&Value::Null);
-        if !empty_history_content(role, content) {
+        let empty_content = empty_history_content(role, content);
+        if role != "tool" && (!empty_content || refusal.is_some() || !calls.is_empty()) {
+            pending_calls.clear();
+        }
+        if !empty_content {
             if !content.is_string() && !content.is_array() {
                 return Err(invalid(&format!("{path}.content")));
             }

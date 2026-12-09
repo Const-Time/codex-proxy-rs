@@ -1557,6 +1557,38 @@ async fn slow_api_key_catalogs_share_a_deadline_and_preserve_healthy_catalogs() 
     ));
 }
 
+#[tokio::test(start_paused = true)]
+async fn manual_refresh_deadline_includes_waiting_for_the_catalog_lock() {
+    use std::time::Duration;
+
+    let store = Arc::new(MemoryAccountStore::default());
+    let account = seed_account(&store, "acct_queued").await;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let hook_started = started.clone();
+    store.on_credential_load(Arc::new(move |_, _, _| {
+        let started = hook_started.clone();
+        Box::pin(async move {
+            started.notify_one();
+            std::future::pending().await
+        })
+    }));
+
+    let service = service(&store);
+    let first_service = service.clone();
+    let first_id = account.id().clone();
+    let first = tokio::spawn(async move { first_service.refresh_account_catalog(&first_id).await });
+    started.notified().await;
+
+    let queued_at = tokio::time::Instant::now();
+    let result = service.refresh_account_catalog(account.id()).await;
+    assert!(matches!(
+        result,
+        Err(CodexCredentialCatalogError::Upstream { .. })
+    ));
+    assert!(queued_at.elapsed() < Duration::from_secs(31));
+    assert!(first.await.unwrap().is_err());
+}
+
 #[tokio::test]
 async fn catalog_restore_is_network_free_and_fenced_by_current_credential() {
     let store = Arc::new(MemoryAccountStore::default());

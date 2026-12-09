@@ -512,6 +512,21 @@ impl CodexCredentialCatalogService {
         &self,
         account: &ProviderAccount,
     ) -> Result<CodexAccountCatalog, CodexCredentialCatalogError> {
+        // Apply the same budget while waiting for the shared catalog refresh lock.
+        tokio::time::timeout(
+            MANUAL_CATALOG_TIMEOUT,
+            self.fetch_and_publish_account_catalog(account),
+        )
+        .await
+        .map_err(|_| CodexCredentialCatalogError::Upstream {
+            detail: "model catalog timed out".to_owned(),
+        })?
+    }
+
+    async fn fetch_and_publish_account_catalog(
+        &self,
+        account: &ProviderAccount,
+    ) -> Result<CodexAccountCatalog, CodexCredentialCatalogError> {
         let _refresh = self.refresh_lock.lock().await;
         let mut snapshot = match self.restored_snapshot().await {
             Ok(snapshot) => snapshot,

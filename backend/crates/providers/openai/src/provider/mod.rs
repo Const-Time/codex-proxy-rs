@@ -531,17 +531,12 @@ impl Provider for CodexProvider {
             );
         }
         // Select the effective tier from the group that actually matched this account.
-        let account_fast_mode = context.account_scope().and_then(|scope| {
-            scope.fast_mode_for_account(lease.account_id(), upstream_model.as_str())
+        let (fast_mode, group_policy_configured) =
+            context.fast_mode_for_account(lease.account_id(), upstream_model.as_str());
+        upstream_request.apply_fast_policy(fast_mode, group_policy_configured, |tier| {
+            self.catalog
+                .account_advertises_tier(lease.account(), upstream_model.as_str(), tier)
         });
-        upstream_request.apply_fast_policy(
-            account_fast_mode.unwrap_or_else(|| context.fast_mode()),
-            account_fast_mode.is_some(),
-            |tier| {
-                self.catalog
-                    .account_advertises_tier(lease.account(), upstream_model.as_str(), tier)
-            },
-        );
         // 显式 `none` 只在该账号目录已不接受 `none` 时才降级为 `low`
         if self
             .catalog

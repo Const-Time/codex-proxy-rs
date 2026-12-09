@@ -98,10 +98,12 @@ fn anonymous_tool_results_pair_with_pending_calls_in_order() {
                 {"id":"call_a","type":"function","function":{"name":"first","arguments":"{}"}},
                 {"id":"call_b","type":"function","function":{"name":"second","arguments":"{}"}}
             ]},
+            {"role":"assistant","content":null},
             {"role":"tool","content":"result-a"},
-            {"role":"tool","content":"result-b"}
+            {"role":"tool","tool_call_id":"call_b","content":"result-b"}
         ]
     });
+    assert!(parse_request(&serde_json::to_vec(&request).unwrap()).is_ok());
     let converted = gateway_protocol::chat_completions::responses::convert_request(
         request.as_object().unwrap(),
     )
@@ -115,6 +117,27 @@ fn anonymous_tool_results_pair_with_pending_calls_in_order() {
     assert_eq!(input[3]["type"], "function_call_output");
     assert_eq!(input[3]["call_id"], "call_b");
     assert_eq!(input[3]["output"], "result-b");
+}
+
+#[test]
+fn responses_preserves_explicit_tool_results_and_ignores_empty_foreign_fields() {
+    let request = json!({
+        "model":"m",
+        "messages":[
+            {"role":"tool","tool_call_id":"existing-call","content":"result"},
+            {"role":"user","content":"continue","tool_calls":[],"refusal":"","tool_call_id":""}
+        ]
+    });
+    let parsed = parse_request(&serde_json::to_vec(&request).unwrap()).unwrap();
+    let converted =
+        gateway_protocol::chat_completions::responses::convert_request(&parsed.body).unwrap();
+    assert_eq!(
+        converted["input"][0],
+        json!({
+            "type":"function_call_output","call_id":"existing-call","output":"result"
+        })
+    );
+    assert_eq!(converted["input"][1]["content"][0]["text"], "continue");
 }
 
 #[test]

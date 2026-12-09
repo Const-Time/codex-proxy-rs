@@ -492,6 +492,31 @@ impl AttemptContext {
     pub fn fast_mode(&self) -> crate::account::FastMode {
         self.request.fast_mode
     }
+
+    /// Resolve the selected account's group policy together with the frozen request setting.
+    #[must_use]
+    pub fn fast_mode_for_account(
+        &self,
+        account_id: &ProviderAccountId,
+        upstream_model: &str,
+    ) -> (crate::account::FastMode, bool) {
+        use crate::account::FastMode;
+
+        let Some(group_mode) = self
+            .account_scope()
+            .and_then(|scope| scope.fast_mode_for_account(account_id, upstream_model))
+        else {
+            return (self.fast_mode(), false);
+        };
+        let request_mode = self
+            .settings()
+            .and_then(crate::routing::RequestSettings::execution_fast_mode)
+            .unwrap_or_else(|| self.fast_mode());
+        (
+            request_mode.merge(group_mode),
+            group_mode != FastMode::Default,
+        )
+    }
     #[must_use]
     pub fn response_control(&self) -> Option<&response_control::ResponseControl> {
         self.request.response_control.as_ref()

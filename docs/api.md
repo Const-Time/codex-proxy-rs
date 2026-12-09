@@ -227,7 +227,7 @@ Guardian 子代理只有在同一个 Client Key、同一个已选账号内找到
 上游 WebSocket 每 25 秒发送保活 Ping；心跳不刷新业务等待超时或连接寿命。
 复用连接首次未启用搜索、后续请求新增 hosted search 时，在发送前重建连接并重放完整请求。
 
-管理员按账号刷新 OpenAI / xAI 模型目录时，会优先使用被指定账号自身的凭据，即使该账号已停用。
+管理员按账号刷新 OpenAI / xAI 模型目录时，会优先使用被指定账号自身的凭据，即使该账号已停用。OpenAI 账号目录刷新共享 30 秒预算，等待刷新锁也计入该预算。
 此例外只服务于管理端目录查询与连接测试，不允许停用账号参与普通客户端调度或后台目录发现。
 
 ## 4. 用户认证与授权
@@ -723,7 +723,7 @@ OAuth start 使用：
 分组创建、更新和列表记录支持 `modelAccess`、`fastMode`、`allowImageGeneration` 和 `allowSubagents`。创建时的默认配置允许所有模型、沿用客户端档位、允许生图及协作子代理。更新时省略字段保留当前设置。
 
 - `modelAccess` 与账号共用 `{ mode, models }`，支持 `all`、`allowlist`、`denylist`。需要同时满足账号规则和至少一个绑定且启用的分组规则。专用搜索的请求模型及实际搜索目标须被同一合格分组允许。
-- `fastMode` 支持 `default`、`disabled`、`enabled`、`ultrafast`。每次选定账号后，只合并当前 Key 绑定、已启用、包含该账号且允许本次上游模型的分组策略；同一账号命中多个有效分组时按 `disabled`、`enabled`、`ultrafast`、`default` 的顺序决定档位，未命中任何启用分组的账号回退 Key 级合并值。强制档位以目标模型能力为准。直连上游按实际发送档位计费，托管上游适配器沿用客户端请求档位计费。
+- `fastMode` 支持 `default`、`disabled`、`enabled`、`ultrafast`。每次选定账号后，合并请求级设置和当前 Key 绑定、已启用、包含该账号且允许本次上游模型的分组策略。合并顺序为 `disabled`、`enabled`、`ultrafast`、`default`。未命中任何有效分组时回退 Key 级合并值。强制档位以目标模型能力为准。直连上游按实际发送档位计费，托管上游适配器沿用客户端请求档位计费。
 - `allowImageGeneration` 与 `allowSubagents` 为布尔值。任一绑定组关闭时，相应生图或协作子代理请求会被拒绝。权限随请求冻结，对 HTTP 和 WebSocket 请求均生效。
 
 列表数据为 `{ items, page, configRevision }`，其中 item 返回 `memberCount`、按 Provider 聚合的

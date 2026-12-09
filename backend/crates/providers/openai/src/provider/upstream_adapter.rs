@@ -82,14 +82,13 @@ impl CodexProvider {
                 .unwrap_or_else(|| "default".to_owned())
         });
         let mut generate = generate.clone();
-        let account_fast_mode = context
-            .account_scope()
-            .and_then(|scope| scope.fast_mode_for_account(lease.account_id(), model.as_str()));
+        let (fast_mode, group_policy_configured) =
+            context.fast_mode_for_account(lease.account_id(), model.as_str());
         if native_request
             && let Some(effective_tier) = crate::transport::protocol::responses::fast_policy_tier(
-                account_fast_mode.unwrap_or_else(|| context.fast_mode()),
+                fast_mode,
                 tier,
-                account_fast_mode.is_some(),
+                group_policy_configured,
                 |tier| {
                     self.catalog
                         .account_advertises_tier(lease.account(), model.as_str(), tier)
