@@ -286,6 +286,14 @@ impl CodexCredentialRefreshService {
                 return Ok(CodexCredentialRefreshOutcome::LeaseUnavailable { account_id });
             }
         };
+        // 候选快照在取锁前读取，其他刷新或 Cookie 写回可能已推进版本
+        match self.repository.load_complete_data(&due.account).await {
+            Ok(_) => {}
+            Err(CredentialRepositoryError::RevisionConflict) => {
+                return Ok(CodexCredentialRefreshOutcome::Stale { account_id });
+            }
+            Err(error) => return Err(error.into()),
+        }
         let refresh_token = due
             .secret
             .refresh_token

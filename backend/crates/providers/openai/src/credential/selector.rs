@@ -8,8 +8,8 @@ use std::time::{Duration, SystemTime};
 use gateway_core::account::{
     AccountCandidate, AccountCapacitySnapshot, AccountEligibilityPolicy, AccountErrorReason,
     AccountFeedbackStats, AccountRuntimeSignals, AccountSchedulingBlocker, AccountSelectionContext,
-    AccountSelector, AccountStatus, CredentialState, PreferredAccountSelection, ProviderAccount,
-    ProviderAccountId, QuotaEvidence, QuotaState,
+    AccountSelector, AccountStatus, CredentialRevision, CredentialState, PreferredAccountSelection,
+    ProviderAccount, ProviderAccountId, QuotaEvidence, QuotaState,
 };
 use gateway_core::engine::{AttemptContext, ContinuationAttempt};
 use gateway_core::provider_ports::{
@@ -85,6 +85,8 @@ pub enum CodexAccountFailure {
 struct RiskRecoveryState {
     challenge_count: u32,
     path_block_count: u32,
+    /// 已因访问令牌被拒而交给 OAuth 续期的凭据版本
+    rejected_revision: Option<CredentialRevision>,
     observed_at: SystemTime,
 }
 
@@ -1275,31 +1277,60 @@ impl CodexCredentialSelector {
         let message = message.filter(|value| !value.trim().is_empty());
         match failure {
             CodexAccountFailure::CredentialExpired => {
+                let rejected_revision = self
+                    .risk_recovery
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(account.id().as_str())
+                    .and_then(|state| state.rejected_revision);
+                // 续期后的新令牌再次被拒才标记 Expired；同一令牌只缩短到期时间
+                let refreshed_rejected =
+                    rejected_revision.is_some_and(|revision| revision != account.revision());
                 if account.authentication_kind() == CODEX_AUTHENTICATION_KIND_OAUTH
                     && account.has_refresh_token()
-                    && account
-                        .access_token_expires_at()
-                        .is_some_and(|expires_at| expires_at <= now)
-                    && refresh_recovery_deadline(account.access_token_expires_at())
-                        .is_some_and(|deadline| deadline > now)
+                    && !refreshed_rejected
                 {
-                    tracing::info!(
-                        account_id = %account.id(),
-                        access_token_expires_at = ?account.access_token_expires_at()
-                            .map(chrono::DateTime::<chrono::Utc>::from),
-                        recovery_deadline = ?refresh_recovery_deadline(account.access_token_expires_at())
-                            .map(chrono::DateTime::<chrono::Utc>::from),
-                        "OpenAI access token expired; retaining account for bounded OAuth refresh recovery"
-                    );
-                    return self
-                        .apply_credential_state(
-                            account,
-                            CredentialState::Ready,
-                            AccountErrorReason::AccessTokenExpired,
-                            now,
-                            message,
-                        )
-                        .await;
+                    if let Some(expires_at) = account.access_token_expires_at() {
+                        if expires_at > now {
+                            // 资源服务拒绝未到期的访问令牌不能证明 refresh token 失效
+                            let expired = self
+                                .repository
+                                .store()
+                                .expire_access_token(account, now)
+                                .await
+                                .map_err(|_| CredentialSelectionError::Store)?;
+                            if expired {
+                                self.mark_rejected_access_token(account, now);
+                                tracing::info!(
+                                    account_id = %account.id(),
+                                    "OpenAI access token rejected before expiry; deferring to OAuth refresh"
+                                );
+                            }
+                            return Ok(());
+                        }
+                        if refresh_recovery_deadline(account.access_token_expires_at())
+                            .is_some_and(|deadline| deadline > now)
+                        {
+                            tracing::info!(
+                                account_id = %account.id(),
+                                access_token_expires_at = ?account.access_token_expires_at()
+                                    .map(chrono::DateTime::<chrono::Utc>::from),
+                                recovery_deadline = ?refresh_recovery_deadline(account.access_token_expires_at())
+                                    .map(chrono::DateTime::<chrono::Utc>::from),
+                                "OpenAI access token expired; retaining account for bounded OAuth refresh recovery"
+                            );
+                            self.mark_rejected_access_token(account, now);
+                            return self
+                                .apply_credential_state(
+                                    account,
+                                    CredentialState::Ready,
+                                    AccountErrorReason::AccessTokenExpired,
+                                    now,
+                                    message,
+                                )
+                                .await;
+                        }
+                    }
                 }
                 self.apply_credential_state(
                     account,
@@ -1393,6 +1424,15 @@ impl CodexCredentialSelector {
                 Ok(())
             }
         }
+    }
+
+    fn mark_rejected_access_token(&self, account: &ProviderAccount, now: SystemTime) {
+        let mut recovery = self
+            .risk_recovery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        active_risk_recovery(&mut recovery, account.id().as_str(), now).rejected_revision =
+            Some(account.revision());
     }
 
     async fn apply_credential_state(
@@ -1705,6 +1745,7 @@ fn active_risk_recovery<'a>(
         .or_insert(RiskRecoveryState {
             challenge_count: 0,
             path_block_count: 0,
+            rejected_revision: None,
             observed_at: now,
         })
 }

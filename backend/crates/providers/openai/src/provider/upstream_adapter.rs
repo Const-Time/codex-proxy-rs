@@ -132,7 +132,7 @@ impl CodexProvider {
             model,
             requested_service_tier,
         });
-        let events = UpstreamAdapterInvocation {
+        let mut events = UpstreamAdapterInvocation {
             operation,
             context,
             metadata: metadata.clone(),
@@ -140,6 +140,29 @@ impl CodexProvider {
         }
         .into_stream(adapter);
         let mutation = lease.allows_account_state_mutation();
+        let selector = Arc::clone(&self.selector);
+        let success_lease = Arc::clone(&lease);
+        let events: EventStream = Box::pin(async_stream::try_stream! {
+            while let Some(event) = events.next().await {
+                let event = event?;
+                // 适配器完成事实由宿主在 RPC 成功结束后发布，成功反馈需在交付前记录
+                if mutation
+                    && event
+                        .canonical_facts()
+                        .iter()
+                        .any(|fact| matches!(fact, GatewayEvent::Completed(_)))
+                {
+                    selector
+                        .record_success(
+                            success_lease.account(),
+                            None,
+                            success_lease.account_id(),
+                        )
+                        .await;
+                }
+                yield event;
+            }
+        });
         let stream = ProviderStream::new(metadata, events, lease);
         Ok(if mutation {
             stream.with_filtered_account_feedback(

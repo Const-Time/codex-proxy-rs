@@ -1054,7 +1054,7 @@ fn selector_returns_capacity_error_when_every_redis_lease_is_busy() {
 }
 
 #[test]
-fn credential_expired_failure_marks_unified_account_expired() {
+fn credential_expired_failure_defers_unexpired_oauth_token_to_refresh() {
     let store = Arc::new(MemoryAccountStore::default());
     create_account(&store, "acct_primary", "at-primary");
     let selector = selector(&store, Arc::new(TestLeaseCoordinator::default()));
@@ -1070,25 +1070,24 @@ fn credential_expired_failure_marks_unified_account_expired() {
             }),
         )
         .expect("select account");
-    block_on(selector.record_failure(
-        lease.account(),
-        CodexAccountFailure::CredentialExpired,
-        None,
-    ))
-    .expect("record credential expiry");
-    assert_eq!(
-        store
-            .account("acct_primary")
-            .expect("account")
-            .credential_state(),
-        CredentialState::Expired
+    let revision = lease.account().revision();
+    for _ in 0..2 {
+        block_on(selector.record_failure(
+            lease.account(),
+            CodexAccountFailure::CredentialExpired,
+            None,
+        ))
+        .expect("record credential expiry");
+    }
+    let account = store.account("acct_primary").expect("account");
+    // 未到期的访问令牌被拒后只提前到期，状态与版本留给 OAuth 续期处理
+    assert_eq!(account.credential_state(), CredentialState::Ready);
+    assert_eq!(account.revision(), revision);
+    assert!(
+        account
+            .access_token_expires_at()
+            .is_some_and(|expires_at| expires_at <= SystemTime::now())
     );
-    let account = store.account("acct_primary").expect("expired account");
-    assert_eq!(
-        account.last_error_reason(),
-        Some(AccountErrorReason::AccessTokenExpired)
-    );
-    assert_eq!(account.last_error_message(), None);
 }
 
 #[test]
