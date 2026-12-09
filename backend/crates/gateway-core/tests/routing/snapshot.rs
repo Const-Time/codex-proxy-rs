@@ -581,7 +581,12 @@ fn standalone_genai_group_search_requires_one_group_to_allow_variant_and_target(
         let snapshot =
             block_on(RuntimeSnapshotCompiler::new(store, providers.clone()).compile()).unwrap();
         let scope = snapshot.client_policies().next().unwrap().account_scope();
-        assert_eq!(scope.fast_mode(), FastMode::Disabled);
+        assert_eq!(scope.fast_mode(), FastMode::Enabled);
+        // 停用分组不参与账号级解析，也不会覆盖启用分组的档位
+        assert_eq!(
+            scope.fast_mode_for_account(&account, "physical"),
+            Some(FastMode::Ultrafast)
+        );
         assert!(!scope.allows_image_generation());
         assert!(!scope.allows_subagents());
         let scope = Arc::new(scope.execution_target(Some(&kind), Some(&account), &BTreeSet::new()));
