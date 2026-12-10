@@ -16,10 +16,3 @@ platforms:
     archive: tar.gz
     docker: true
     dockerPlatform: linux/arm64
-
-  - os: darwin
-    arch: arm64
-    runner: macos-15
-    target: aarch64-apple-darwin
-    binary: codex-proxy-rs
-    archive: tar.gz

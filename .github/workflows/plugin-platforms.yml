@@ -53,11 +53,6 @@ jobs:
       TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Setup native Rust
-        if: runner.os == 'macOS'
-        uses: dtolnay/rust-toolchain@1a3a6d54512beeaffd394f8d516ca16f2c506a20 # 1.97
-        with:
-          targets: ${{ matrix.target }}
       - name: Cache Cargo
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -69,7 +64,6 @@ jobs:
           restore-keys: |
             plugin-platforms-${{ matrix.target }}-${{ hashFiles('backend/Cargo.lock', 'backend/**/Cargo.toml', 'backend/rust-toolchain.toml') }}-
       - name: Check Linux release environment
-        if: runner.os == 'Linux'
         shell: bash
         run: |
           mkdir -p "$HOME/.cargo"
@@ -80,9 +74,6 @@ jobs:
             -v "$HOME/.cargo:/cargo" -v "$PWD:/workspace" -w /workspace \
             rust:1.97-bookworm@sha256:77fac8b98f9f46062bb680b6d25d5bcaabfc400143952ebc572e924bcbedc3fa \
             bash .github/scripts/check-plugin-platform
-      - name: Check macOS release environment
-        if: runner.os == 'macOS'
-        run: bash .github/scripts/check-plugin-platform
       - name: Upload checked binaries and results
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

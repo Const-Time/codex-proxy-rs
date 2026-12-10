@@ -70,16 +70,15 @@ class ReleaseAssetsTest(unittest.TestCase):
         with patch.object(assets.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "HTTP 404")):
             self.assertIsNone(assets.release("owner/repo", "v1.2.3"))
 
-    def test_linux_and_docker_publication_do_not_depend_on_macos(self):
-        # Inspect job dependency boundaries without requiring a third-party YAML parser.
-        text = Path(__file__).parents[1].joinpath("workflows/release.yml").read_text()
-        linux = text.split("  package-assets:\n", 1)[1].split("  package-non-docker-assets:\n", 1)[0]
-        publish = text.split("  publish:\n", 1)[1].split("  publish-non-docker:\n", 1)[0]
+    def test_channel_index_depends_on_linux_publication(self):
+        text = Path(__file__).parents[1].joinpath("workflows/release.yml").read_text(encoding="utf-8")
+        linux = text.split("  package-assets:\n", 1)[1].split("  build-docker-image:\n", 1)[0]
+        publish, channel = text.split("  publish:\n", 1)[1].split("  publish-channel-index:\n", 1)
         self.assertIn("needs: [release-info, quality, build-docker-binary]", linux)
         self.assertIn("needs: [release-info, package-assets, build-docker-image]", publish)
-        mac = text.split("  publish-non-docker:\n", 1)[1].split("  publish-channel-index:\n", 1)[0]
-        self.assertIn("needs: [release-info, package-non-docker-assets]", mac)
-        self.assertIn("release-publication-${{ github.repository }}", mac)
+        self.assertIn("needs: [release-info, publish]\n", channel)
+        self.assertNotIn("non_docker_matrix", text)
+        self.assertNotIn("publish-non-docker", text)
 
 
 if __name__ == "__main__":

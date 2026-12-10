@@ -35,9 +35,7 @@ jobs:
       docker_version: ${{ steps.version.outputs.docker_version }}
       build_time: ${{ steps.version.outputs.build_time }}
       git_sha: ${{ steps.version.outputs.git_sha }}
-      platform_matrix: ${{ steps.version.outputs.platform_matrix }}
       docker_matrix: ${{ steps.version.outputs.docker_matrix }}
-      non_docker_matrix: ${{ steps.version.outputs.non_docker_matrix }}
       docker_platforms: ${{ steps.version.outputs.docker_platforms }}
       previous_tag: ${{ steps.version.outputs.previous_tag }}
       prerelease: ${{ steps.version.outputs.prerelease }}
@@ -122,8 +120,6 @@ jobs:
 
           required_platform_keys = %w[os arch runner target binary archive]
           seen_platforms = {}
-          docker_platform_jobs = []
-          non_docker_platform_jobs = []
           docker_platforms = []
           platforms.each_with_index do |platform, index|
             fail("#{platforms_path}: platforms[#{index}] must be a table") unless platform.is_a?(Hash)
@@ -136,23 +132,17 @@ jobs:
             fail("#{platforms_path}: duplicate platform #{platform_key}") if seen_platforms[platform_key]
             seen_platforms[platform_key] = true
             platform["artifact"] = "#{APP_NAME}-#{platform_key}"
-            if platform["docker"] == true
-              docker_platform = require_string(platform, "dockerPlatform", "#{platforms_path}: platforms[#{index}]")
-              platform["dockerPlatform"] = docker_platform
-              docker_platform_jobs << platform
-              docker_platforms << docker_platform
-            else
-              non_docker_platform_jobs << platform
+            unless platform["os"] == "linux" && platform["docker"] == true
+              fail("#{platforms_path}: platforms[#{index}] must be a Linux Docker platform")
             end
+            docker_platform = require_string(platform, "dockerPlatform", "#{platforms_path}: platforms[#{index}]")
+            platform["dockerPlatform"] = docker_platform
+            docker_platforms << docker_platform
           end
-
-          fail("#{platforms_path}: at least one platform must set docker = true") if docker_platforms.empty?
 
           git_sha, status = Open3.capture2("git", "rev-parse", "HEAD")
           fail("failed to resolve git sha") unless status.success?
-          matrix = JSON.generate({ "include" => platforms })
-          docker_matrix = JSON.generate({ "include" => docker_platform_jobs })
-          non_docker_matrix = JSON.generate({ "include" => non_docker_platform_jobs })
+          docker_matrix = JSON.generate({ "include" => platforms })
           current_sort_key = version_sort_key(version)
           tags, status = Open3.capture2("git", "tag", "--list", "#{tag_prefix}*", "--merged", "HEAD")
           fail("failed to list git tags") unless status.success?
@@ -178,9 +168,7 @@ jobs:
           puts "docker_version=#{version.tr("+", "-")}"
           puts "build_time=#{Time.now.utc.iso8601}"
           puts "git_sha=#{git_sha.strip}"
-          puts "platform_matrix=#{matrix}"
           puts "docker_matrix=#{docker_matrix}"
-          puts "non_docker_matrix=#{non_docker_matrix}"
           puts "docker_platforms=#{docker_platforms.join(",")}"
           puts "previous_tag=#{previous_tag}"
           puts "prerelease=#{version.split("+", 2).first.include?("-")}"
@@ -270,70 +258,6 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  build-binary:
-    name: build-binary (${{ matrix.os }}-${{ matrix.arch }})
-    needs: release-info
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJson(needs.release-info.outputs.non_docker_matrix) }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.release-info.outputs.git_sha }}
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@1a3a6d54512beeaffd394f8d516ca16f2c506a20 # 1.97
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: Cache Cargo
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            backend/target
-          key: cargo-v2-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('backend/Cargo.lock', 'backend/rust-toolchain.toml', 'backend/**/Cargo.toml', 'backend/.cargo/config.toml') }}-${{ needs.release-info.outputs.git_sha }}
-          restore-keys: |
-            cargo-v2-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('backend/Cargo.lock', 'backend/rust-toolchain.toml', 'backend/**/Cargo.toml', 'backend/.cargo/config.toml') }}
-            cargo-v2-${{ runner.os }}-${{ matrix.target }}-
-
-      - name: Build binary
-        shell: bash
-        run: |
-          cargo build --release --locked --target "${{ matrix.target }}" --bin codex-proxy-rs --bin cpr-plugin --bin cpr-shared-budget-plugin
-          mkdir -p "../dist/binaries/${{ matrix.os }}-${{ matrix.arch }}"
-          cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" "../dist/binaries/${{ matrix.os }}-${{ matrix.arch }}/${{ matrix.binary }}"
-          cp "target/${{ matrix.target }}/release/cpr-plugin" "../dist/binaries/${{ matrix.os }}-${{ matrix.arch }}/cpr-plugin"
-          "target/${{ matrix.target }}/release/cpr-plugin" package \
-            --manifest apps/shared-budget-plugin/plugin.json \
-            --binary "target/${{ matrix.target }}/release/cpr-shared-budget-plugin" \
-            --target "${{ matrix.target }}" \
-            --output-dir "../dist/binaries/${{ matrix.os }}-${{ matrix.arch }}/plugins" \
-            --resource-map web=web
-        working-directory: backend
-        env:
-          CPR_VERSION: ${{ needs.release-info.outputs.version }}
-          CPR_GIT_SHA: ${{ needs.release-info.outputs.git_sha }}
-          CPR_BUILD_TIME: ${{ needs.release-info.outputs.build_time }}
-          CPR_BUILD_TYPE: release
-          CPR_BUILD_ANTIGRAVITY_OAUTH_CLIENT_ID: ${{ vars.CPR_BUILD_ANTIGRAVITY_OAUTH_CLIENT_ID }}
-          CPR_BUILD_ANTIGRAVITY_OAUTH_CLIENT_SECRET: ${{ vars.CPR_BUILD_ANTIGRAVITY_OAUTH_CLIENT_SECRET }}
-          CPR_BUILD_ANTIGRAVITY_OAUTH_REDIRECT_URI: ${{ vars.CPR_BUILD_ANTIGRAVITY_OAUTH_REDIRECT_URI }}
-          CPR_BUILD_ANTIGRAVITY_OAUTH_SCOPES: ${{ vars.CPR_BUILD_ANTIGRAVITY_OAUTH_SCOPES }}
-
-      - name: Upload binary artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: codex-proxy-rs-${{ matrix.os }}-${{ matrix.arch }}
-          path: dist/binaries/${{ matrix.os }}-${{ matrix.arch }}/
-          if-no-files-found: error
-          retention-days: 1
-
   package-assets:
     needs: [release-info, quality, build-docker-binary]
     runs-on: ubuntu-latest
@@ -381,57 +305,6 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: release-assets
-          path: dist/release
-          if-no-files-found: error
-          retention-days: 1
-
-  package-non-docker-assets:
-    needs: [release-info, quality, build-binary]
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.release-info.outputs.git_sha }}
-
-      - name: Download frontend artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: frontend-dist
-          path: dist/frontend
-
-      - name: Download binary artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: codex-proxy-rs-darwin-*
-          path: dist/binaries
-
-      - name: Package release assets
-        shell: bash
-        env:
-          PLATFORM_MATRIX: ${{ needs.release-info.outputs.non_docker_matrix }}
-          IMAGE_NAME: ${{ needs.release-info.outputs.image_name }}
-          VERSION: ${{ needs.release-info.outputs.version }}
-          DOCKER_VERSION: ${{ needs.release-info.outputs.docker_version }}
-        run: |
-          python3 .github/scripts/package-release.py
-
-      - name: Generate release asset provenance
-        if: ${{ !github.event.repository.private }}
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-path: dist/release/*
-
-      - name: Upload release assets
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: release-non-docker-assets
           path: dist/release
           if-no-files-found: error
           retention-days: 1
@@ -786,36 +659,9 @@ jobs:
           REPLACEMENT_DIGEST: ${{ steps.manifest.outputs.digest }}
         run: python3 release/withdraw_v4.py apply "${RUNNER_TEMP}/v4-withdrawal.json"
 
-  publish-non-docker:
-    needs: [release-info, package-non-docker-assets]
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    concurrency:
-      group: release-publication-${{ github.repository }}
-      cancel-in-progress: false
-    permissions:
-      contents: write
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.release-info.outputs.git_sha }}
-      - name: Download independently packaged assets
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: release-non-docker-assets
-          path: dist/release
-      - name: Publish platform assets without waiting for Docker
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ needs.release-info.outputs.tag }}
-          PRERELEASE: ${{ needs.release-info.outputs.prerelease }}
-        run: python3 .github/scripts/release-assets.py publish
-
   publish-channel-index:
-    # Auto-update discovery requires the complete supported platform set.
-    # Release archives and Docker tags above are published independently of this step.
-    needs: [release-info, publish, publish-non-docker]
+    # Publish the update index only after the Linux archives and Docker image.
+    needs: [release-info, publish]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
