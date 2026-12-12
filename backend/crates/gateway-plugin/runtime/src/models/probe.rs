@@ -17,6 +17,9 @@ use std::{
     time::Duration,
 };
 
+// Shared across plugin instances. A single account still has an exclusive guard.
+const MAX_CONCURRENT_ACCOUNTS: usize = 16;
+
 pub(crate) struct AccountProbes {
     native: Arc<dyn AccountProbe>,
     capacity: tokio::sync::Semaphore,
@@ -60,14 +63,17 @@ impl AccountProbes {
                 "account diagnostics are not authorized",
             ));
         }
-        super::encode(
-            json!({"scheduled_detection":true,"maximum_output_tokens":4096,"timeout_seconds":90,"maximum_concurrent_accounts":3}),
-        )
+        super::encode(json!({
+            "scheduled_detection": true,
+            "maximum_output_tokens": 4096,
+            "timeout_seconds": 90,
+            "maximum_concurrent_accounts": MAX_CONCURRENT_ACCOUNTS,
+        }))
     }
     pub(crate) fn new(native: Arc<dyn AccountProbe>) -> Arc<Self> {
         Arc::new(Self {
             native,
-            capacity: tokio::sync::Semaphore::new(3),
+            capacity: tokio::sync::Semaphore::new(MAX_CONCURRENT_ACCOUNTS),
             accounts: Mutex::new(BTreeSet::new()),
         })
     }

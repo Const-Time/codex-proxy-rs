@@ -34,6 +34,7 @@ use std::{
 
 #[derive(Default)]
 pub struct Core {
+    fixture_accounts: Vec<String>,
     pub catalogs: AtomicUsize,
     pub catalog_gate: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     pub active: AtomicUsize,
@@ -307,6 +308,7 @@ impl Provider for Core {
 
         use gateway_core::account::*;
         let now = SystemTime::now();
+        let mut seen = BTreeSet::new();
         let candidates = [
             "acct_allowed",
             "acct_alternative",
@@ -315,6 +317,8 @@ impl Provider for Core {
             "acct_forbidden",
         ]
         .into_iter()
+        .chain(self.fixture_accounts.iter().map(String::as_str))
+        .filter(|id| seen.insert(*id))
         .filter(|id| (*id == "acct_fallback") == (request.candidate().provider().as_str() == "xai"))
         .map(|id| AccountCandidate {
             account: ProviderAccount::new(
@@ -926,7 +930,10 @@ impl Fixture {
         accounts: &[&str],
         affinity: Option<Arc<dyn gateway_core::provider_ports::ProviderSessionAffinityPort>>,
     ) -> Self {
-        let core = Arc::new(Core::default());
+        let core = Arc::new(Core {
+            fixture_accounts: accounts.iter().map(|id| (*id).to_owned()).collect(),
+            ..Core::default()
+        });
         let mut providers: Vec<Arc<dyn Provider>> = vec![core.clone()];
         if accounts.contains(&"acct_fallback") {
             providers.push(Arc::new(FallbackProvider(core.clone())));

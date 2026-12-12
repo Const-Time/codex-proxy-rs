@@ -10,15 +10,18 @@ use serde_json::json;
 use std::{sync::atomic::Ordering, time::Duration};
 
 #[tokio::test]
-async fn account_probe_allows_three_distinct_accounts_and_releases_per_account_guards() {
+async fn account_probe_enforces_advertised_limit_and_releases_per_account_guards() {
     use gateway_core::lifecycle::CancellationToken;
-    let fixture = Fixture::with_accounts(&[
-        "acct_allowed",
-        "acct_alternative",
-        "acct_third",
-        "acct_forbidden",
-    ])
-    .await;
+    let accounts: Vec<_> = (0..=16).map(|i| format!("acct_{i}")).collect();
+    let ids: Vec<_> = accounts.iter().map(String::as_str).collect();
+    let fixture = Fixture::with_accounts(&ids).await;
+    let capabilities = fixture
+        .call(json!({"mode":"raw","method":"host.account.probe.capabilities","params":{}}))
+        .await;
+    let maximum = capabilities["result"]["maximum_concurrent_accounts"]
+        .as_u64()
+        .unwrap() as usize;
+    assert_eq!(maximum, 16);
     let make_request = |account: &str, cancellation: CancellationToken, stall: bool| {
         let mut request = crate::support::request("models");
         request.actor.actor = gateway_admin::model::MutationActor::AdminSession {
@@ -41,27 +44,17 @@ async fn account_probe_allows_three_distinct_accounts_and_releases_per_account_g
         request
     };
     let stop = CancellationToken::new();
-    let first = fixture.manager.handle(
-        &fixture.id,
-        1,
-        make_request("acct_allowed", stop.clone(), true),
-    );
-    let second = fixture.manager.handle(
-        &fixture.id,
-        1,
-        make_request("acct_alternative", stop.clone(), true),
-    );
-    let third = fixture.manager.handle(
-        &fixture.id,
-        1,
-        make_request("acct_third", stop.clone(), true),
-    );
+    let probes = futures::future::join_all(ids[..maximum].iter().map(|id| {
+        fixture
+            .manager
+            .handle(&fixture.id, 1, make_request(id, stop.clone(), true))
+    }));
     tokio::time::timeout(Duration::from_secs(10), async {
-        let (_, _, _, ()) = tokio::join!(first, second, third, async {
-            while fixture.core.starts.load(Ordering::SeqCst) < 3 {
+        tokio::join!(probes, async {
+            while fixture.core.starts.load(Ordering::SeqCst) < maximum {
                 tokio::task::yield_now().await;
             }
-            for id in ["acct_allowed", "acct_forbidden"] {
+            for id in [ids[0], ids[maximum]] {
                 let reply = fixture
                     .manager
                     .handle(&fixture.id, 1, make_request(id, Default::default(), false))
@@ -70,7 +63,7 @@ async fn account_probe_allows_three_distinct_accounts_and_releases_per_account_g
                 let value: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
                 assert_eq!(value["error"]["code"], "capacity", "{value}");
             }
-            assert_eq!(fixture.core.starts.load(Ordering::SeqCst), 3);
+            assert_eq!(fixture.core.starts.load(Ordering::SeqCst), maximum);
             stop.cancel();
         });
     })
@@ -81,7 +74,7 @@ async fn account_probe_allows_three_distinct_accounts_and_releases_per_account_g
         .handle(
             &fixture.id,
             1,
-            make_request("acct_allowed", Default::default(), false),
+            make_request(ids[0], Default::default(), false),
         )
         .await
         .unwrap();
@@ -99,7 +92,7 @@ async fn account_probe_requires_admin_and_bounds_native_diagnostics_without_key_
     let input = json!({"mode":"raw","method":"host.account.probe","params":{"account_id":"acct_allowed","model":"gpt-native"},"body":{"model":"gpt-native","input":"diagnostic","max_output_tokens":90000}});
     let capabilities = json!({"mode":"raw","method":"host.account.probe.capabilities","params":{}});
     let supported = fixture.call(capabilities.clone()).await;
-    assert_eq!(supported["result"]["maximum_concurrent_accounts"], 3);
+    assert_eq!(supported["result"]["maximum_concurrent_accounts"], 16);
     assert_eq!(
         supported["result"]["scheduled_detection"], true,
         "{supported}"
