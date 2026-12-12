@@ -1080,9 +1080,9 @@ CLIProxyAPI 的 Codex 额度子集默认接受网关客户端 API 密钥（`Auth
 ## 传输恢复与活动响应控制
 
 - Responses WS 支持 `{"type":"response.interrupt","response_id":"当前响应 ID","mode":"discard_partial_items"}`。
-  只允许中断当前执行的活动上游 WS 响应；ID 不匹配、模式无效或当前没有可中断响应时返回 400。
-  中断不创建新执行、不重放请求；后续 response.create 继续串行，断连仍走正常取消与结算。
-  空闲或响应结束后到达的中断同样按控制消息处理：无活动目标时指向 `response_id`，不误报 `type` 无效。
+  只允许中断当前执行的活动上游 WS 响应。中断不创建新执行、不重放请求。后续 `response.create` 继续串行，断连仍走正常取消与结算。
+  在同一连接成功写出 `response.completed` 后、下一轮请求或后继响应开始前，如果中断目标正是刚完成的响应，网关直接忽略该指令。即使结算仍在进行，网关也不会向上游发送中断或向客户端追加错误帧。
+  ID 不匹配、模式无效或其他没有可中断目标的情况仍返回 400。目标无效时错误字段为 `response_id`。
 - Responses WS 支持向当前活动的原生上游 WS 响应发送 `response.steer`，只使用该响应的原连接。
   `response.steer.accepted`、`pending`、`failed` 均由上游决定并原样转发；网关入队成功不等于上游接受。
   接受后持续转发原响应及自动 successor，无需客户端额外发送 `response.create`；各段独立计价后累加，

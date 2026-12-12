@@ -181,6 +181,7 @@ async fn forward_execution_inner(
                 &request_id,
                 &mut first_frame_written,
                 true,
+                encoder.completed_response_id(),
             )
             .await;
         if !writes_succeeded {
@@ -203,6 +204,7 @@ async fn forward_execution_inner(
             &request_id,
             &mut first_frame_written,
             encoder.has_wire_failure(),
+            encoder.completed_response_id(),
         )
         .await
     {
@@ -242,6 +244,7 @@ async fn forward_execution_inner(
                         &request_id,
                         &mut first_frame_written,
                         true,
+                        encoder.completed_response_id(),
                     )
                     .await
                     {
@@ -267,6 +270,7 @@ async fn forward_execution_inner(
                     &request_id,
                     &mut first_frame_written,
                     terminal_batch,
+                    encoder.completed_response_id(),
                 )
                 .await
                 {
@@ -544,6 +548,15 @@ pub(super) async fn handle_control(
             );
         }
         Ok(ResponseControlFrame::Interrupt(response_id)) => {
+            // The terminal frame and the client's interrupt may cross in flight.
+            // A second error frame would be consumed as the next turn's result.
+            if connection.completed_response_id.as_deref() == Some(response_id.as_str()) {
+                trace.record(
+                    "client.control.already_completed",
+                    serde_json::json!({"type":"response.interrupt"}),
+                );
+                return Some(ForwardOutcome::Continue);
+            }
             let result = control
                 .as_ref()
                 .ok_or(gateway_core::engine::response_control::ResponseInterruptError::Unavailable)
@@ -644,6 +657,7 @@ pub(in crate::openai) async fn send_messages(
     request_id: &Arc<str>,
     first_frame_written: &mut bool,
     terminal_batch: bool,
+    completed_response_id: Option<&str>,
 ) -> bool {
     let message_count = messages.len();
     for (index, message) in messages.into_iter().enumerate() {
@@ -662,6 +676,11 @@ pub(in crate::openai) async fn send_messages(
             return false;
         }
         *first_frame_written = true;
+    }
+    // A response boundary can be delivered in a non-terminal execution batch.
+    // Empty follow-up batches carry accounting facts, not new client frames.
+    if message_count != 0 {
+        connection.completed_response_id = completed_response_id.map(str::to_owned);
     }
     true
 }

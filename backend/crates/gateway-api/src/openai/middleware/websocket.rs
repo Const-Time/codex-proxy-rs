@@ -277,6 +277,7 @@ pub(in crate::openai) async fn respond(
                     &request_id,
                     &mut first_written,
                     terminal,
+                    delivery.completed_response_id(),
                 )
                 .await;
             if !success {

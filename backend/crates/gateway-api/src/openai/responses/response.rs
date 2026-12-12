@@ -123,6 +123,14 @@ impl OpenAiResponsesEncoder {
         self.wire_terminal.is_some() && !self.execution_pending
     }
 
+    pub(super) fn completed_response_id(&self) -> Option<&str> {
+        let response = self.wire_terminal.as_ref()?;
+        if self.wire_failure || response["status"] != "completed" {
+            return None;
+        }
+        response["id"].as_str()
+    }
+
     /// 返回是否已把 Provider 原生失败 event 交付给客户端。
     #[must_use]
     pub const fn has_wire_failure(&self) -> bool {

@@ -231,6 +231,9 @@ impl ConnectionStats {
 pub struct ResponsesWebSocketConnection {
     cancellation: CancellationToken,
     connection_id: Arc<str>,
+    // The client can see response.completed before the execution finishes
+    // settlement. This marker belongs to the socket, not the replay cache.
+    pub(super) completed_response_id: Option<String>,
     opened_at: Instant,
     expired: Arc<AtomicBool>,
     commands: Option<mpsc::Sender<ConnectionCommand>>,
@@ -597,6 +600,7 @@ where
     ResponsesWebSocketConnection {
         cancellation,
         connection_id,
+        completed_response_id: None,
         opened_at,
         expired,
         commands: Some(command_tx),

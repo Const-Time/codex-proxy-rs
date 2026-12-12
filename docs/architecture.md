@@ -535,6 +535,8 @@ OpenAI 在允许 HTTP 的请求上发送前估算 WS create 大小，过大时�
 
 每次执行持有自己的 ResponseControl。Provider 在确认 response ID 后注册目标，并在终态/退出时释放；
 API 的 response.interrupt 只引用该目标，Provider 向原有活动 WS 发送中断。后续 response.create 仍有界串行排队。
+成功写出 `response.completed` 后，API 在当前连接上记录已交付的响应 ID。结算期间和连接空闲时，忽略对该 ID 的迟到中断。
+新的创建请求或后继响应开始后清除这项匹配，保留原有续接状态。其他连接、仍在生成和未成功完成的响应不适用。
 控制帧处理期间保留同一个执行读取 future，不取消正在进行的结算与正文处理。
 
 ## 插件生命周期

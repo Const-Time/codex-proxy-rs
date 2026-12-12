@@ -307,6 +307,35 @@ async fn ws_layers_short_circuit_returns_consumable_error_without_provider_call(
     }
 }
 #[tokio::test]
+async fn ws_layers_late_interrupt_after_completion_does_not_trigger_execution_or_billing() {
+    for mounts in mount_combinations() {
+        let f = Fixture::with_mounts(Mode::Rewrite, mounts).await;
+        let (_server, mut socket) = connect(&f).await;
+        send(&mut socket, create()).await;
+        assert_eq!(event(&mut socket).await["type"], "response.created");
+        let terminal = event(&mut socket).await;
+        assert_eq!(terminal["type"], "response.completed");
+        send(
+            &mut socket,
+            json!({
+                "type":"response.interrupt", "mode":"discard_partial_items",
+                "response_id":terminal["response"]["id"]
+            }),
+        )
+        .await;
+        send(&mut socket, create()).await;
+        assert_eq!(event(&mut socket).await["type"], "response.created");
+        assert_eq!(event(&mut socket).await["type"], "response.completed");
+        socket.close(None).await.unwrap();
+        released(&f).await;
+        assert_eq!(f.effects.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(f.effects.finalizations.lock().unwrap().len(), 2);
+        assert_eq!(f.effects.charges.lock().unwrap().len(), 2);
+        f.manager.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn ws_layers_keeps_control_future_alive_and_queues_creates_serially() {
     for mounts in mount_combinations() {
         let f = Fixture::with_mounts(Mode::Rewrite, mounts.clone()).await;

@@ -51,6 +51,7 @@ pub(super) struct Delivery {
     pending: VecDeque<Bytes>,
     response_id: Option<String>,
     wire_terminal: bool,
+    websocket_completed: bool,
     messages: Option<MessagesSse>,
     messages_terminal: MessagesTerminalDelivery,
     response_chain: bool,
@@ -83,6 +84,7 @@ impl Delivery {
             pending: VecDeque::new(),
             response_id: None,
             wire_terminal: false,
+            websocket_completed: false,
             messages: (protocol == ANTHROPIC_PROTOCOL).then(MessagesSse::default),
             messages_terminal: MessagesTerminalDelivery::Absent,
             response_chain: false,
@@ -113,6 +115,11 @@ impl Delivery {
         self.original_response_id
             .as_ref()
             .map(|id| (id.clone(), self.provider_state.clone()))
+    }
+    pub(super) fn completed_response_id(&self) -> Option<&str> {
+        self.original_response_id
+            .as_deref()
+            .filter(|_| self.websocket_completed)
     }
     pub(super) async fn document(&mut self) -> Result<Vec<u8>, MiddlewareError> {
         let mut bytes = Vec::new();
@@ -281,6 +288,9 @@ impl Delivery {
         if kind == "response.created" && self.response_chain {
             self.wire_terminal = false;
         }
+        self.websocket_completed = kind == "response.completed"
+            && value["response"]["status"] == "completed"
+            && value["response"]["id"].is_string();
         self.wire_terminal |= matches!(
             kind,
             "response.completed" | "response.incomplete" | "response.failed" | "error"

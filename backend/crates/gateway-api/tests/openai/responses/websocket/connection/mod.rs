@@ -46,6 +46,8 @@ use crate::openai::{api_router, authenticated_client};
 #[derive(Default)]
 struct CrossingLimitTrace {
     release_terminal: tokio::sync::Notify,
+    defer_completion: AtomicBool,
+    release_completion: tokio::sync::Notify,
     starts: AtomicUsize,
     inputs: Mutex<Vec<Value>>,
     cancelled: AtomicBool,
@@ -70,7 +72,24 @@ impl ExecutionSession for CrossingLimitSession {
             if !self.terminal_emitted {
                 self.trace.release_terminal.notified().await;
                 self.terminal_emitted = true;
-                return Ok(Some(crossing_limit_terminal_batch()));
+                return Ok(Some(crossing_limit_terminal_batch(
+                    self.trace.defer_completion.load(Ordering::Acquire),
+                )));
+            }
+            // Native WS can deliver a response boundary before the final
+            // accounting event. Keep this interval open until the test releases it.
+            if self.trace.defer_completion.swap(false, Ordering::AcqRel) {
+                self.trace.release_completion.notified().await;
+                let completed = ProviderEvent::canonical(GatewayEvent::Completed(
+                    ResponseMeta::new("resp_ws_crossing_limit", "model-a"),
+                ));
+                return Ok(Some(
+                    CoordinatedEvent::try_batch(
+                        vec![completed],
+                        CommitRequirement::AlreadyCommitted,
+                    )
+                    .unwrap(),
+                ));
             }
             self.finalized = true;
             self.trace.finalized.store(true, Ordering::Release);
@@ -193,7 +212,7 @@ fn crossing_limit_started_batch() -> CoordinatedEvent {
         .expect("started WebSocket batch")
 }
 
-fn crossing_limit_terminal_batch() -> CoordinatedEvent {
+fn crossing_limit_terminal_batch(boundary: bool) -> CoordinatedEvent {
     let completed = ProviderEvent::wire(
         ProtocolWireEvent::json(
             "openai",
@@ -209,6 +228,11 @@ fn crossing_limit_terminal_batch() -> CoordinatedEvent {
         )
         .expect("completed wire"),
     );
+    let completed = if boundary {
+        completed.with_response_boundary()
+    } else {
+        completed
+    };
     CoordinatedEvent::try_batch(vec![completed], CommitRequirement::AlreadyCommitted)
         .expect("terminal WebSocket batch")
 }
@@ -848,6 +872,93 @@ async fn requests_received_during_an_active_response_should_execute_in_order() {
     );
     assert!(!trace.cancelled.load(Ordering::Acquire));
     socket.close(None).await.expect("close WebSocket");
+    server.abort();
+}
+
+#[tokio::test]
+async fn late_interrupt_after_completion_does_not_poison_the_next_turn() {
+    verify_late_interrupt(false).await;
+}
+
+#[tokio::test]
+async fn late_interrupt_after_completion_during_settlement_is_also_idempotent() {
+    verify_late_interrupt(true).await;
+}
+
+async fn verify_late_interrupt(defer_completion: bool) {
+    async fn read(socket: &mut TestClientSocket) -> Value {
+        let message = tokio::time::timeout(Duration::from_secs(2), socket.next())
+            .await
+            .expect("frame deadline")
+            .unwrap()
+            .unwrap();
+        let ClientMessage::Text(text) = message else {
+            panic!("expected text frame")
+        };
+        serde_json::from_str(&text).unwrap()
+    }
+
+    let (trace, mut socket, server) = start_active_response().await;
+    trace
+        .defer_completion
+        .store(defer_completion, Ordering::Release);
+    trace.release_terminal.notify_one();
+    let completed = read(&mut socket).await;
+    assert_eq!(completed["type"], "response.completed");
+    let id = &completed["response"]["id"];
+    let interrupt = |target: &Value, mode: &str| {
+        json!({
+            "type":"response.interrupt", "response_id":target, "mode":mode
+        })
+    };
+    for (target, mode, param) in [
+        (json!("resp_other"), "discard_partial_items", "response_id"),
+        (id.clone(), "unexpected", "mode"),
+        (json!(""), "discard_partial_items", "response_id"),
+    ] {
+        socket
+            .send(ClientMessage::Text(
+                interrupt(&target, mode).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        let error = read(&mut socket).await;
+        assert_eq!(error["status"], 400);
+        assert_eq!(error["error"]["param"], param);
+    }
+    // Terminal was already delivered. A racing cancel must not produce an error
+    // that the client could mistake for the result of its following create.
+    for payload in [
+        interrupt(id, "discard_partial_items"),
+        interrupt(id, "discard_partial_items"),
+        interrupt(id, "unexpected"),
+        json!({"type":"response.create","model":"model-a","input":"next"}),
+    ] {
+        socket
+            .send(ClientMessage::Text(payload.to_string().into()))
+            .await
+            .unwrap();
+    }
+    // The invalid mode acts as a barrier, without relying on scheduler timing.
+    assert_eq!(read(&mut socket).await["error"]["param"], "mode");
+    if defer_completion {
+        assert!(!trace.finalized.load(Ordering::Acquire));
+        assert_eq!(trace.starts.load(Ordering::Acquire), 1);
+        trace.release_completion.notify_one();
+    }
+    assert_eq!(read(&mut socket).await["type"], "response.metadata");
+    assert_eq!(read(&mut socket).await["type"], "response.created");
+    // This fixture reuses the same ID on the next turn, with no control owner.
+    // The previous completion must no longer be accepted here.
+    socket
+        .send(ClientMessage::Text(
+            interrupt(id, "discard_partial_items").to_string().into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(read(&mut socket).await["error"]["param"], "response_id");
+    assert_eq!(trace.starts.load(Ordering::Acquire), 2);
+    socket.close(None).await.unwrap();
     server.abort();
 }
 
