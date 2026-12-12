@@ -793,6 +793,139 @@ fn committed_scope_change_preempts_slow_catalog_and_reconciles_later() {
 }
 
 #[test]
+fn account_membership_edits_only_revoke_keys_whose_grants_change() {
+    let group = |i: u32| AccountGroupId::new(format!("grp_{i:032x}")).unwrap();
+    let account = |name: &str| ProviderAccountId::new(name).unwrap();
+    let compile = |version, moved_to| {
+        let policies = [
+            ("key_all", vec![]),
+            ("key_one", vec![group(1)]),
+            ("key_two", vec![group(2)]),
+            ("key_three", vec![group(3)]),
+        ]
+        .into_iter()
+        .map(|(id, groups)| {
+            SnapshotClientPolicyFacts::new(
+                ClientApiKeyId::new(id).unwrap(),
+                PlaintextClientApiKey::new(format!("sk_{id}")).unwrap(),
+                groups,
+                RateLimits::unlimited(),
+            )
+        })
+        .collect();
+        let facts = SnapshotFacts::new(
+            revision(version),
+            revision(version),
+            SettingsValues::new(3, 0, "smart", BTreeMap::new(), None, None),
+            policies,
+            (1..=3)
+                .map(|i| SnapshotAccountGroupFacts::new(group(i), format!("Group {i}"), true))
+                .collect(),
+            ["acct_1", "acct_2", "acct_3", "acct_moving"]
+                .map(|id| SnapshotProviderAccountFacts::new(account(id), "audit"))
+                .into(),
+            vec![
+                SnapshotAccountGroupMemberFacts::new(group(1), account("acct_1")),
+                SnapshotAccountGroupMemberFacts::new(group(2), account("acct_2")),
+                SnapshotAccountGroupMemberFacts::new(group(3), account("acct_3")),
+                // This account remains accessible to group 3 throughout the edit.
+                SnapshotAccountGroupMemberFacts::new(group(3), account("acct_moving")),
+                SnapshotAccountGroupMemberFacts::new(group(moved_to), account("acct_moving")),
+            ],
+        );
+        block_on(compiler(Arc::new(TestSnapshotStore::new(Ok(facts)))).compile()).unwrap()
+    };
+    let before = compile(1, 1);
+    let snapshots = RuntimeSnapshotHandle::new(before.clone());
+    let clients = before
+        .client_policies()
+        .map(|policy| (policy, snapshots.client_access(policy).unwrap()))
+        .collect::<Vec<_>>();
+    snapshots.publish(compile(2, 2));
+    for (policy, access) in &clients {
+        let id = policy.key_id().as_str();
+        let unchanged = matches!(id, "key_all" | "key_three");
+        assert_eq!(!access.cancellation().is_cancelled(), unchanged, "{id}");
+        assert_eq!(snapshots.client_access(policy).is_ok(), unchanged, "{id}");
+    }
+    snapshots.publish(compile(3, 1));
+    for (policy, access) in clients {
+        let id = policy.key_id().as_str();
+        assert_eq!(
+            access.cancellation().is_cancelled(),
+            matches!(id, "key_one" | "key_two"),
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn account_and_group_policy_changes_still_revoke_the_affected_grants() {
+    use gateway_core::account::{AccountModelAccess, AccountModelAccessMode, FastMode};
+
+    let group_id = AccountGroupId::new(format!("grp_{:032x}", 1)).unwrap();
+    let account_id = ProviderAccountId::new("acct_audit").unwrap();
+    let group = SnapshotAccountGroupFacts::new(group_id.clone(), "Team".to_owned(), true);
+    let account = SnapshotProviderAccountFacts::new(account_id.clone(), "audit");
+    let compile = |version, group, account| {
+        let facts = SnapshotFacts::new(
+            revision(version),
+            revision(version),
+            SettingsValues::new(3, 0, "smart", BTreeMap::new(), None, None),
+            [("all", vec![]), ("team", vec![group_id.clone()])]
+                .map(|(id, groups)| {
+                    SnapshotClientPolicyFacts::new(
+                        ClientApiKeyId::new(id).unwrap(),
+                        PlaintextClientApiKey::new(format!("sk_{id}")).unwrap(),
+                        groups,
+                        RateLimits::unlimited(),
+                    )
+                })
+                .into(),
+            vec![group],
+            vec![account],
+            vec![SnapshotAccountGroupMemberFacts::new(
+                group_id.clone(),
+                account_id.clone(),
+            )],
+        );
+        block_on(compiler(Arc::new(TestSnapshotStore::new(Ok(facts)))).compile()).unwrap()
+    };
+    let before = compile(1, group.clone(), account.clone());
+    let check = |changed, affects_all| {
+        let snapshots = RuntimeSnapshotHandle::new(before.clone());
+        let guards = before
+            .client_policies()
+            .map(|policy| (policy, snapshots.client_access(policy).unwrap()))
+            .collect::<Vec<_>>();
+        snapshots.publish(changed);
+        for (policy, guard) in guards {
+            let revoked = affects_all || policy.key_id().as_str() == "team";
+            assert_eq!(guard.cancellation().is_cancelled(), revoked);
+            assert_eq!(snapshots.client_access(policy).is_err(), revoked);
+        }
+    };
+    let denied =
+        AccountModelAccess::new(AccountModelAccessMode::Denylist, vec!["private".to_owned()])
+            .unwrap();
+    let hours = serde_json::from_value(serde_json::json!({
+        "enabled": true, "timeZone": "Asia/Shanghai", "windows": [{"start":"08:00","end":"18:00"}]
+    }))
+    .unwrap();
+    for changed in [
+        group.clone().with_model_access(denied.clone()),
+        group.clone().with_dispatch_hours(hours),
+        group.clone().with_image_generation(false),
+        group.clone().with_subagents(false),
+        group.clone().with_fast_mode(FastMode::Disabled),
+        SnapshotAccountGroupFacts::new(group_id.clone(), "Team".to_owned(), false),
+    ] {
+        check(compile(2, changed, account.clone()), false);
+    }
+    check(compile(2, group, account.with_model_access(denied)), true);
+}
+
+#[test]
 fn delegated_access_is_revoked_at_publication_without_waiting_for_the_consumer() {
     let store = Arc::new(TestSnapshotStore::new(Ok(facts(1, 1))));
     let original = block_on(compiler(store).compile()).unwrap();

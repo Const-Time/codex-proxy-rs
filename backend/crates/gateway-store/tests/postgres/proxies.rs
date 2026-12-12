@@ -779,6 +779,31 @@ async fn managed_proxies_persist_bind_update_all_accounts_and_protect_stale_test
             .await
             .unwrap();
     }
+    // A single-account group edit omits the proxy field. Both accounts must
+    // keep their shared proxy, including its authentication and revision.
+    let group = gateway_core::routing::AccountGroupId::new(format!("grp_{:032x}", 1)).unwrap();
+    sqlx::query(
+        "insert into account_groups (id, name, color, created_at, updated_at)
+         values ($1, 'Group edit', '#123456FF', now(), now())",
+    )
+    .bind(group.as_str())
+    .execute(&database.pool)
+    .await
+    .unwrap();
+    let edit = UpdateAccount {
+        outbound_proxy: None,
+        group_ids: vec![group.clone()],
+        ..update("acct_one", selection)
+    };
+    admin.update_account(edit, &context).await.unwrap();
+    let members: Vec<String> = sqlx::query_scalar(
+        "select provider_account_id from account_group_accounts where account_group_id = $1",
+    )
+    .bind(group.as_str())
+    .fetch_all(&database.pool)
+    .await
+    .unwrap();
+    assert_eq!(members, ["acct_one"]);
     assert_eq!(store.get(&created.id).await.unwrap().account_count, 2);
     assert_eq!(
         store

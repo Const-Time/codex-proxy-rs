@@ -11,7 +11,7 @@ pub use client_version::{
 use std::fmt;
 use std::sync::Arc;
 
-use crate::account::scope::FrozenAccountScope;
+use crate::account::scope::{AccountGrantChanges, FrozenAccountScope};
 use crate::validation::{IdentifierError, PolicyError, validate_text};
 
 /// `client_api_keys.id` 的核心值对象。
@@ -113,6 +113,18 @@ pub struct ClientPolicy {
 }
 
 impl ClientPolicy {
+    pub(crate) fn same_access(&self, other: &Self, changes: &AccountGrantChanges) -> bool {
+        self.key_id == other.key_id
+            && self.enabled == other.enabled
+            && self.plaintext_key == other.plaintext_key
+            && self.limits == other.limits
+            && self.user_admission == other.user_admission
+            && (Arc::ptr_eq(&self.account_scope, &other.account_scope)
+                || self
+                    .account_scope
+                    .same_access(&other.account_scope, changes))
+    }
+
     #[must_use]
     pub const fn new(
         key_id: ClientApiKeyId,

@@ -1159,9 +1159,46 @@ impl RuntimeSnapshot {
         self.client_policies.values()
     }
 
-    /// Match the complete frozen policy, including grants and limits, by its indexed ID.
+    /// Match the key, limits and all its grants, excluding unrelated directory entries.
     pub fn contains_client_policy(&self, policy: &ClientPolicy) -> bool {
-        self.client_policies.get(policy.key_id()) == Some(policy)
+        self.client_policies
+            .get(policy.key_id())
+            .is_some_and(|current| {
+                let changes = current
+                    .account_scope()
+                    .directory()
+                    .grant_changes(policy.account_scope().directory());
+                current.same_access(policy, &changes)
+            })
+    }
+
+    /// Compare the two published directories at most once across all live connections.
+    pub(crate) fn retained_access<'a>(
+        &'a self,
+        previous: &'a Self,
+    ) -> impl Fn(&ClientApiKeyId) -> bool + 'a {
+        let changes = std::cell::OnceCell::new();
+        move |key| {
+            let (Some(current), Some(old)) = (
+                self.client_policies.get(key),
+                previous.client_policies.get(key),
+            ) else {
+                return false;
+            };
+            // Manually assembled snapshots may use per-key directories.
+            if !Arc::ptr_eq(current.account_scope().directory(), &self.account_directory)
+                || !Arc::ptr_eq(old.account_scope().directory(), &previous.account_directory)
+            {
+                return self.contains_client_policy(old);
+            }
+            current.same_access(
+                old,
+                changes.get_or_init(|| {
+                    self.account_directory
+                        .grant_changes(&previous.account_directory)
+                }),
+            )
+        }
     }
 
     pub fn providers_for_scope(&self, scope: &FrozenAccountScope) -> BTreeSet<ProviderKind> {

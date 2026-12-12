@@ -118,6 +118,30 @@ async fn group_permissions_run_before_websocket_request_middleware() {
 }
 
 #[tokio::test]
+async fn unrelated_group_edit_preserves_active_response_and_next_websocket_turn() {
+    let f = Fixture::with_restricted_group(Mode::Rewrite).await;
+    let finish = Arc::new(tokio::sync::Notify::new());
+    *f.effects.completion.lock().unwrap() = Some(finish.clone());
+    let (_server, mut socket) = connect(&f).await;
+    send(&mut socket, create()).await;
+    assert_eq!(event(&mut socket).await["type"], "response.created");
+
+    f.publish_restricted_group(3, true).await;
+    *f.effects.completion.lock().unwrap() = None;
+    finish.notify_one();
+    assert_eq!(event(&mut socket).await["type"], "response.completed");
+    f.settled().await;
+
+    send(&mut socket, create()).await;
+    assert_eq!(event(&mut socket).await["type"], "response.created");
+    assert_eq!(event(&mut socket).await["type"], "response.completed");
+    released(&f).await;
+    assert_eq!(f.effects.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(f.effects.charges.lock().unwrap().len(), 2);
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
 async fn catalog_alias_websocket_uses_the_target_and_original_charge() {
     let f = Fixture::new(Mode::Catalog, false).await;
     let (_server, mut socket) = connect(&f).await;

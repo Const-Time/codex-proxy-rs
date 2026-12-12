@@ -94,6 +94,14 @@ pub struct RuntimeAccountDirectory {
     group_dispatch_hours: Arc<BTreeMap<AccountGroupId, super::AccountDispatchHours>>,
 }
 
+/// Account grants affected by one directory publication. Group membership alone
+/// does not affect keys that can use all accounts.
+#[derive(Default)]
+pub(crate) struct AccountGrantChanges {
+    all_accounts: bool,
+    groups: BTreeSet<AccountGroupId>,
+}
+
 impl RuntimeAccountDirectory {
     #[must_use]
     pub fn new(accounts: BTreeMap<ProviderAccountId, RuntimeAccount>) -> Self {
@@ -179,6 +187,41 @@ impl RuntimeAccountDirectory {
             .flatten()
             .cloned()
             .collect()
+    }
+
+    pub(crate) fn grant_changes(&self, previous: &Self) -> AccountGrantChanges {
+        let mut changes = AccountGrantChanges::default();
+        if std::ptr::eq(self, previous) {
+            return changes;
+        }
+        for (id, account) in &self.accounts {
+            let Some(old) = previous.accounts.get(id) else {
+                changes.all_accounts = true;
+                changes.groups.extend(account.group_ids().iter().cloned());
+                continue;
+            };
+            if old.provider_kind() != account.provider_kind()
+                || old.model_access() != account.model_access()
+            {
+                changes.all_accounts = true;
+                changes
+                    .groups
+                    .extend(old.group_ids().union(account.group_ids()).cloned());
+            } else if old.group_ids() != account.group_ids() {
+                changes.groups.extend(
+                    old.group_ids()
+                        .symmetric_difference(account.group_ids())
+                        .cloned(),
+                );
+            }
+        }
+        for (id, removed) in &previous.accounts {
+            if !self.accounts.contains_key(id) {
+                changes.all_accounts = true;
+                changes.groups.extend(removed.group_ids().iter().cloned());
+            }
+        }
+        changes
     }
 }
 
@@ -303,6 +346,38 @@ pub struct FrozenAccountScope {
 }
 
 impl FrozenAccountScope {
+    /// The directory is shared by every key. Only the grants used by this key
+    /// determine whether an existing authorization can survive a publication.
+    pub(crate) fn same_access(&self, other: &Self, changes: &AccountGrantChanges) -> bool {
+        if self.client_scope != other.client_scope
+            || self.fast_mode != other.fast_mode
+            || self.fast_mode_override != other.fast_mode_override
+            || self.allow_image_generation != other.allow_image_generation
+            || self.allow_subagents != other.allow_subagents
+        {
+            return false;
+        }
+        let (left, right) = (&self.directory, &other.directory);
+        if Arc::ptr_eq(left, right) {
+            return true;
+        }
+        match &self.client_scope {
+            ClientRoutingScope::AllAccounts => !changes.all_accounts,
+            ClientRoutingScope::Restricted {
+                enabled_group_ids, ..
+            } => {
+                // Compare configured policies even for groups outside their dispatch hours.
+                changes.groups.is_disjoint(enabled_group_ids)
+                    && enabled_group_ids.iter().all(|id| {
+                        left.group_model_access(id) == right.group_model_access(id)
+                            && left.group_fast_mode(id) == right.group_fast_mode(id)
+                            && left.group_dispatch_hours.get(id)
+                                == right.group_dispatch_hours.get(id)
+                    })
+            }
+        }
+    }
+
     #[must_use]
     pub const fn new(
         directory: Arc<RuntimeAccountDirectory>,

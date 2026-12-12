@@ -399,6 +399,32 @@ async fn empty_registry_preserves_original_request_and_response_path() {
 }
 
 #[tokio::test]
+async fn unrelated_group_edit_preserves_live_sse_and_settles_once() {
+    let f = Fixture::with_restricted_group(Mode::Rewrite).await;
+    let finish = Arc::new(tokio::sync::Notify::new());
+    *f.effects.completion.lock().unwrap() = Some(finish.clone());
+    let response = f.request(true).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response.into_body().into_data_stream();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let first = stream.next().await.unwrap().unwrap();
+        assert!(!first.is_empty());
+        assert_eq!(f.effects.active.load(Ordering::SeqCst), 1);
+        f.publish_restricted_group(3, true).await;
+        finish.notify_one();
+        let mut output = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            output.extend_from_slice(&chunk.unwrap());
+        }
+        assert!(String::from_utf8_lossy(&output).contains("response.completed"));
+    })
+    .await
+    .expect("unrelated membership must not interrupt streaming");
+    f.settled().await;
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
 async fn revoking_plugin_interrupts_live_sse_and_releases_core_admission() {
     for mount in [
         PluginMiddlewareMount::Request,

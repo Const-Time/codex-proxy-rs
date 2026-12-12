@@ -859,7 +859,18 @@ impl Provider for Effects {
     async fn query_model_capabilities(
         &self,
     ) -> Result<Vec<ProviderModelCapabilities>, ProviderError> {
-        Ok(vec![])
+        use gateway_core::{
+            operation::OperationKind,
+            routing::{ModelCapabilities, UpstreamModelId},
+        };
+        Ok(["model-a", "model-b"]
+            .map(|model| {
+                ProviderModelCapabilities::new(
+                    UpstreamModelId::new(model).unwrap(),
+                    ModelCapabilities::new([OperationKind::Generate].into(), Some(16000)),
+                )
+            })
+            .into())
     }
     async fn query_client_model_catalog(
         &self,
@@ -1231,6 +1242,12 @@ impl Fixture {
     }
 
     pub(crate) async fn with_restricted_group(mode: Mode) -> Self {
+        let fixture = Self::new(mode, true).await;
+        fixture.publish_restricted_group(2, false).await;
+        fixture
+    }
+
+    pub(crate) async fn publish_restricted_group(&self, version: u64, assign_other: bool) {
         use gateway_core::{
             policy::{PlaintextClientApiKey, RateLimits},
             routing::{ConfigRevision, snapshot::*},
@@ -1252,10 +1269,21 @@ impl Fixture {
             }
         }
 
-        let fixture = Self::new(mode, true).await;
-        let revision = ConfigRevision::new(2).unwrap();
+        let revision = ConfigRevision::new(version).unwrap();
         let group = AccountGroupId::new("grp_00000000000000000000000000000001").unwrap();
+        let other_group = AccountGroupId::new("grp_00000000000000000000000000000002").unwrap();
         let account = ProviderAccountId::new("acct_api_test").unwrap();
+        let other = ProviderAccountId::new("acct_api_other").unwrap();
+        let mut memberships = vec![SnapshotAccountGroupMemberFacts::new(
+            group.clone(),
+            account.clone(),
+        )];
+        if assign_other {
+            memberships.push(SnapshotAccountGroupMemberFacts::new(
+                other_group.clone(),
+                other.clone(),
+            ));
+        }
         let facts = SnapshotFacts::new(
             revision,
             revision,
@@ -1267,22 +1295,24 @@ impl Fixture {
                 RateLimits::unlimited(),
             )],
             vec![
-                SnapshotAccountGroupFacts::new(group.clone(), "Restricted".into(), true)
+                SnapshotAccountGroupFacts::new(group, "Restricted".into(), true)
                     .with_image_generation(false)
                     .with_subagents(false),
+                SnapshotAccountGroupFacts::new(other_group, "Other".into(), true),
             ],
-            vec![SnapshotProviderAccountFacts::new(account.clone(), "openai")],
-            vec![SnapshotAccountGroupMemberFacts::new(group, account)],
+            vec![
+                SnapshotProviderAccountFacts::new(account, "openai"),
+                SnapshotProviderAccountFacts::new(other, "openai"),
+            ],
+            memberships,
         );
-        let providers =
-            ProviderRegistry::new([fixture.effects.clone() as Arc<dyn Provider>]).unwrap();
+        let providers = ProviderRegistry::new([self.effects.clone() as Arc<dyn Provider>]).unwrap();
         let snapshot =
             RuntimeSnapshotCompiler::new(Arc::new(GroupFacts(facts)), Arc::new(providers))
                 .compile()
                 .await
                 .unwrap();
-        fixture.snapshots.publish(snapshot);
-        fixture
+        self.snapshots.publish(snapshot);
     }
 
     pub(crate) async fn with_mounts(mode: Mode, mounts: Vec<PluginMiddlewareMount>) -> Self {

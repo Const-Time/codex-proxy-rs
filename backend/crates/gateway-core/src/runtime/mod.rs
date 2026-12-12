@@ -141,7 +141,7 @@ impl SnapshotPublications {
     }
 }
 struct ClientAccess {
-    policy: crate::policy::ClientPolicy,
+    key_id: crate::policy::ClientApiKeyId,
     cancellation: CancellationToken,
 }
 /// Live authorization for delegated calls; it never changes the execution's frozen billing facts.
@@ -188,15 +188,28 @@ impl RuntimeSnapshotHandle {
 
     pub fn publish(&self, snapshot: RuntimeSnapshot) {
         let mut current = write_unpoisoned(&self.current);
-        current.access.retain(|weak| {
-            let Some(access) = weak.upgrade() else {
-                return false;
-            };
-            if !snapshot.contains_client_policy(&access.policy) {
-                access.cancellation.cancel();
-            }
-            !access.cancellation.is_cancelled()
-        });
+        {
+            // Registration verifies the full policy under this lock. Each surviving
+            // guard therefore matches the previous publication, even after many edits.
+            let PublishedSnapshot {
+                snapshot: previous,
+                access,
+                ..
+            } = &mut *current;
+            let retained = previous.as_ref().map(|old| snapshot.retained_access(old));
+            access.retain(|weak| {
+                let Some(access) = weak.upgrade() else {
+                    return false;
+                };
+                if !retained
+                    .as_ref()
+                    .is_some_and(|matches| matches(&access.key_id))
+                {
+                    access.cancellation.cancel();
+                }
+                !access.cancellation.is_cancelled()
+            });
+        }
         current.next_access_cleanup = current.access.len().saturating_mul(2).max(64);
         if current.snapshot.is_none() {
             current.availability = CancellationToken::new();
@@ -254,7 +267,7 @@ impl RuntimeSnapshotHandle {
             current.next_access_cleanup = current.access.len().saturating_mul(2).max(64);
         }
         let access = Arc::new(ClientAccess {
-            policy: policy.clone(),
+            key_id: policy.key_id().clone(),
             cancellation: CancellationToken::new(),
         });
         current.access.push(Arc::downgrade(&access));
