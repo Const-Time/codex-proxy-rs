@@ -503,10 +503,22 @@ impl AccountStore for UnavailableStore {
         Err(unavailable("credential"))
     }
 
+    async fn credential_export_scopes(
+        &self,
+        _: &[ProviderAccountId],
+    ) -> AdminStoreResult<
+        std::collections::BTreeMap<
+            String,
+            gateway_admin::model::provider_credentials::CredentialExportScope,
+        >,
+    > {
+        Err(unavailable("credential export"))
+    }
+
     async fn load_credentials_for_export(
         &self,
         _: &ProviderKind,
-        _: &[ProviderAccountId],
+        _: &[(ProviderAccountId, String)],
     ) -> AdminStoreResult<Vec<ProviderExportCredentialInput>> {
         Err(unavailable("credential export"))
     }

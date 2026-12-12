@@ -15,13 +15,13 @@ import { usageAccountText } from '../utils/account'
 import { displayValue, fieldLabelClass, fieldValueBaseClass, fieldValueClass } from '../utils/detail'
 import { formatDuration } from '../utils/format'
 import { deliveryStateText, usageDisplayOutcome } from '../utils/opsErrorPresentation'
+import { usageReasoningEffort } from '../utils/reasoning'
 import {
   usageBilling,
   usageBillingText,
   usageClientIp,
   usageLatencyDetails,
   usageModelDisplay,
-  usageReasoningEffort,
   usageTokenDetails,
   usageTransportType,
   usageUserAgent,

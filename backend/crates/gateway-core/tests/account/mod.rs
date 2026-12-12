@@ -46,6 +46,7 @@ fn candidate(id: &str, in_flight: u32, remaining: Option<u64>) -> AccountCandida
     AccountCandidate {
         account: account(id),
         signals: AccountRuntimeSignals {
+            recent_requests: 0,
             in_flight,
             last_started_at: None,
             quota_reset_at: None,
@@ -219,6 +220,7 @@ fn diagnostic_selection_bypasses_all_local_account_eligibility() {
             None,
         ),
         signals: AccountRuntimeSignals {
+            recent_requests: 0,
             in_flight: 0,
             last_started_at: None,
             quota_reset_at: None,
@@ -237,6 +239,7 @@ fn diagnostic_selection_bypasses_all_local_account_eligibility() {
             None,
         ),
         signals: AccountRuntimeSignals {
+            recent_requests: 0,
             in_flight: 0,
             last_started_at: None,
             quota_reset_at: None,
@@ -640,6 +643,7 @@ fn provider_quota_overlay_should_preserve_store_concurrency_facts() {
     let reset_at = SystemTime::now() + Duration::from_secs(60);
     let last_started_at = SystemTime::now();
     let signals = AccountRuntimeSignals {
+        recent_requests: 0,
         in_flight: 2,
         last_started_at: Some(last_started_at),
         quota_reset_at: None,
@@ -1156,4 +1160,29 @@ fn fast_mode_is_scoped_to_the_account_bound_group() {
         scope.fast_mode_for_account(&enabled, "gpt-5.4"),
         Some(FastMode::Disabled)
     );
+}
+
+mod recent_requests;
+
+#[test]
+fn smart_selector_accounts_for_recent_same_model_traffic_independently_of_concurrency() {
+    let mut candidates = [
+        candidate_with_concurrency("acct_hot", 0, 10),
+        candidate_with_concurrency("acct_warm", 1, 10),
+    ];
+    let choose = |pool: &[AccountCandidate]| {
+        AccountSelector
+            .select(pool, &context(RotationStrategy::Smart))
+            .unwrap()
+            .candidate()
+            .account
+            .id()
+            .as_str()
+            .to_owned()
+    };
+    assert_eq!(choose(&candidates), "acct_hot");
+    candidates[0].signals.recent_requests = 10;
+    assert_eq!(choose(&candidates), "acct_warm");
+    candidates[1].signals.recent_requests = 10;
+    assert_eq!(choose(&candidates), "acct_hot");
 }

@@ -581,7 +581,52 @@ async fn plugin_state_is_cas_scoped_bounded_and_revoked_on_disable_without_touch
     );
     record.id = "plugin-b".into();
     record.enabled = true;
-    store.save(&record, 1, &actor, None).await.unwrap();
+    // Exercise both sides of the SQL chunk boundary, including an unmodified row.
+    sqlx::query(
+        "insert into plugin_private_state(instance_id,namespace,key,schema_version,value)
+         select 'plugin-b','private','k' || n,1,to_jsonb(n) from generate_series(0, 1026) n",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let expected = store.state_snapshot("plugin-b", 1).await.unwrap();
+    let mut target = expected.clone();
+    target.namespaces.push(PluginStateSchema {
+        namespace: "private".into(),
+        schema_version: 1,
+        schema: json!({}),
+        maximum_records: 513,
+        maximum_bytes: 65536,
+        maximum_value_bytes: 1024,
+        migrates_from: Vec::new(),
+    });
+    target.records.truncate(514);
+    let preserved = target.records[0].clone();
+    for row in &mut target.records[1..] {
+        row.value = json!({"migrated":true, "key":row.key});
+    }
+    let mut commit = PluginStateCommit { expected, target };
+    let failure = store
+        .save(&record, 1, &actor, Some(&commit))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(failure.kind(), AdminErrorKind::Invalid);
+    assert!(store.state_snapshot("plugin-b", 1).await.unwrap() == commit.expected);
+    commit.target.namespaces[0].maximum_records = 514;
+    store.save(&record, 1, &actor, Some(&commit)).await.unwrap();
+    let migrated = store.state_snapshot("plugin-b", 2).await.unwrap();
+    assert!(migrated.namespaces == commit.target.namespaces);
+    assert_eq!(migrated.records.len(), 514);
+    assert!(migrated.records[0] == preserved);
+    for (loaded, target) in migrated.records[1..]
+        .iter()
+        .zip(&commit.target.records[1..])
+    {
+        assert_eq!(loaded.key, target.key);
+        assert_eq!(loaded.value, target.value);
+        assert!(loaded.version > target.version);
+    }
     store.delete("plugin-b", 2, &actor).await.unwrap();
     store.delete_artifact(&info.sha256, &actor).await.unwrap();
     store.delete_artifact(&info.sha256, &actor).await.unwrap();

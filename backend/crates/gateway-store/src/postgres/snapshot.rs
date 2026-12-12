@@ -172,6 +172,7 @@ impl SnapshotStorePort for PgRuntimeSnapshotRepository {
                 .into_iter()
                 .map(|group| {
                     SnapshotAccountGroupFacts::new(group.id, group.name, group.enabled)
+                        .with_dispatch_hours(group.policy.dispatch_hours)
                         .with_model_access(group.policy.model_access)
                         .with_fast_mode(group.policy.fast_mode)
                         .with_image_generation(group.policy.allow_image_generation)
@@ -332,7 +333,7 @@ async fn load_account_groups(
     transaction: &mut Transaction<'_, Postgres>,
 ) -> StoreResult<Vec<SnapshotAccountGroupData>> {
     let rows = sqlx::query(
-        "select id, name, enabled, model_access_json, fast_mode, allow_image_generation, allow_subagents
+        "select id, name, enabled, model_access_json, fast_mode, allow_image_generation, allow_subagents, dispatch_hours
          from account_groups order by id",
     )
     .fetch_all(&mut **transaction)

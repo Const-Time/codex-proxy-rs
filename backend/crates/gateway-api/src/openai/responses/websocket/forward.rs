@@ -368,17 +368,7 @@ pub(in crate::openai) async fn send_engine_error(
     let status = StatusCode::from_u16(engine_error_status(error))
         .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let error = gateway_error_from_engine(error);
-    let (_, default_type, default_code) = gateway_error_contract(error.kind());
-    send_error(
-        connection,
-        status,
-        error.client_error_type().unwrap_or(default_type),
-        error.client_error_code().unwrap_or(default_code),
-        error.client_message(),
-        None,
-        request_id,
-    )
-    .await
+    send_gateway_error_with_status(connection, status, &error, request_id).await
 }
 
 fn commit_connection_replay(
@@ -576,17 +566,27 @@ pub(in crate::openai) async fn send_gateway_error(
     error: &GatewayError,
     request_id: &Arc<str>,
 ) -> ForwardOutcome {
-    let (status, default_type, default_code) = gateway_error_contract(error.kind());
-    send_error(
-        connection,
+    let (status, _, _) = gateway_error_contract(error.kind());
+    send_gateway_error_with_status(connection, status, error, request_id).await
+}
+
+async fn send_gateway_error_with_status(
+    connection: &mut ResponsesWebSocketConnection,
+    status: StatusCode,
+    error: &GatewayError,
+    request_id: &Arc<str>,
+) -> ForwardOutcome {
+    let (_, default_type, default_code) = gateway_error_contract(error.kind());
+    let event = error_event(
         status,
         error.client_error_type().unwrap_or(default_type),
         error.client_error_code().unwrap_or(default_code),
         error.client_message(),
         None,
-        request_id,
-    )
-    .await
+        Some(request_id),
+        crate::openai::error::retry_after_seconds(error),
+    );
+    send_error(connection, event, request_id).await
 }
 
 pub(in crate::openai) async fn send_protocol_error(
@@ -596,32 +596,25 @@ pub(in crate::openai) async fn send_protocol_error(
     request_id: &Arc<str>,
 ) -> ForwardOutcome {
     let error = body.error;
-    send_error(
-        connection,
+    let event = error_event(
         status,
         error.kind,
         error.code,
         &error.message,
         error.param.as_deref(),
-        request_id,
-    )
-    .await
+        Some(request_id),
+        None,
+    );
+    send_error(connection, event, request_id).await
 }
 
 async fn send_error(
     connection: &mut ResponsesWebSocketConnection,
-    status: StatusCode,
-    error_type: &str,
-    code: &str,
-    message: &str,
-    param: Option<&str>,
+    event: String,
     request_id: &Arc<str>,
 ) -> ForwardOutcome {
     if connection
-        .send_text(
-            error_event(status, error_type, code, message, param, Some(request_id)),
-            WriteContext::request(request_id, FramePhase::Error),
-        )
+        .send_text(event, WriteContext::request(request_id, FramePhase::Error))
         .await
         .is_ok()
     {

@@ -544,36 +544,35 @@ fn encoder_should_extract_subagent_kind_from_wire_or_turn_metadata() {
 
 #[test]
 fn observability_semantics_should_use_the_transparent_openai_payload() {
-    let payload = ProtocolPayload::json_object(
-        "openai",
-        json!({
-            "model": "gpt-test",
-            "reasoning": {"effort": "max"},
-            "input": [
-                {
-                    "type": "message",
-                    "role": "developer",
-                    "content": [{
-                        "type": "input_text",
-                        "text": "<multi_agent_mode>Proactive multi-agent delegation is active.</multi_agent_mode>"
-                    }]
-                },
-                {"type": "compaction_trigger"}
-            ]
-        })
-        .as_object()
-        .expect("request object")
-        .clone(),
-    )
-    .expect("OpenAI payload");
-    let request = GenerateRequest::from_protocol_payload(payload);
+    for (preset, effort) in [
+        ("persistent", "disabled"),
+        ("ultra", "xhigh"),
+        ("ultra", "max"),
+    ] {
+        let reasoning = json!({"effort": effort, "context": "all_turns"});
+        let payload = ProtocolPayload::json_object(
+            "openai",
+            Map::from_iter([
+                ("model".to_owned(), json!("gpt-6.3-astra")),
+                ("reasoning".to_owned(), reasoning.clone()),
+                ("input".to_owned(), json!([{"type": "compaction_trigger"}])),
+            ]),
+        )
+        .expect("OpenAI payload")
+        .with_context(Map::from_iter([(
+            "turn_metadata".to_owned(),
+            Value::String(json!({"reasoning_effort": preset}).to_string()),
+        )]));
+        let request = GenerateRequest::from_protocol_payload(payload);
+        let encoded = encode_generate_request(&request, "observability")
+            .expect("transparent OpenAI request should encode");
+        let semantics = encoded.semantics(None);
 
-    let semantics = encode_generate_request(&request, "observability")
-        .expect("transparent OpenAI request should encode")
-        .semantics(None);
-
-    assert_eq!(semantics.reasoning_preset, Some("ultra"));
-    assert!(semantics.compact);
+        assert_eq!(encoded.body()["reasoning"], reasoning);
+        assert_eq!(semantics.reasoning_effort.as_deref(), Some(effort));
+        assert_eq!(semantics.reasoning_preset, Some(preset));
+        assert!(semantics.compact);
+    }
 }
 
 #[test]

@@ -25,6 +25,7 @@ pub struct OpenAiBillingUsage {
     output_tokens: u64,
     cached_tokens: u64,
     cache_write_tokens: u64,
+    cache_write_12h_tokens: u64,
     image_input_tokens: u64,
     image_output_tokens: u64,
     web_search_calls: u64,
@@ -46,12 +47,26 @@ impl OpenAiBillingUsage {
             output_tokens,
             cached_tokens,
             cache_write_tokens,
+            cache_write_12h_tokens: 0,
             image_input_tokens: 0,
             image_output_tokens: 0,
             web_search_calls: 0,
             file_search_calls: 0,
             web_search_pricing: None,
         }
+    }
+
+    /// 只有汇总用量时沿用默认写入价，有时长明细时必须能与汇总对账
+    pub(crate) fn with_cache_write_details(mut self, details: Option<&Value>) -> Option<Self> {
+        if let Some(details) = details {
+            let short = details.get("ttl_30m_tokens")?.as_u64()?;
+            let long = details.get("ttl_12h_tokens")?.as_u64()?;
+            if short.checked_add(long)? != self.cache_write_tokens {
+                return None;
+            }
+            self.cache_write_12h_tokens = long;
+        }
+        Some(self)
     }
 
     pub(crate) const fn with_web_search_calls(
@@ -73,15 +88,14 @@ impl OpenAiBillingUsage {
 impl From<TokenUsage> for OpenAiBillingUsage {
     fn from(usage: TokenUsage) -> Self {
         Self {
-            input_tokens: usage.input_tokens,
-            output_tokens: usage.output_tokens,
-            cached_tokens: usage.cached_tokens,
-            cache_write_tokens: usage.cache_write_tokens,
             image_input_tokens: usage.image_input_tokens,
             image_output_tokens: usage.image_output_tokens,
-            web_search_calls: 0,
-            file_search_calls: 0,
-            web_search_pricing: None,
+            ..Self::new(
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.cached_tokens,
+                usage.cache_write_tokens,
+            )
         }
     }
 }
@@ -142,6 +156,7 @@ struct ModelPricing {
     long_fast: TokenRates,
     cache_write_percent: u32,
     unpriced_long_context: bool,
+    supports_ultrafast: bool,
 }
 
 impl ModelPricing {
@@ -155,6 +170,7 @@ impl ModelPricing {
             long_fast: TokenRates::ZERO,
             cache_write_percent: 0,
             unpriced_long_context: false,
+            supports_ultrafast: true,
         }
     }
 
@@ -185,6 +201,11 @@ impl ModelPricing {
 
     const fn with_cache_write(mut self, percent: u32) -> Self {
         self.cache_write_percent = percent;
+        self
+    }
+
+    const fn without_ultrafast(mut self) -> Self {
+        self.supports_ultrafast = false;
         self
     }
 
@@ -233,6 +254,16 @@ struct PricingRule {
 // 使用常规价，不采用 GPT-5.6 Sol 的临时 $4/$20 优惠；缓存、Flex、Fast 和长上下文
 // 档位也统一按常规价计算。
 const PRICING_RULES: &[PricingRule] = &[
+    // GPT-6.3 Astra（上游 #879）只有 Standard 和 Fast，不把 Batch 视作 Flex。
+    PricingRule {
+        model: "gpt-6.3-astra",
+        pricing: ModelPricing::new(80_000, 400_000, 4_000)
+            .with_cache_write(125)
+            .with_fast(160_000, 800_000, 8_000)
+            .with_long(160_000, 600_000, 8_000)
+            .with_long_fast(320_000, 1_200_000, 16_000)
+            .without_ultrafast(),
+    },
     // https://developers.openai.com/api/docs/models/gpt-6.1-terra，核验日期 2026-10-27
     PricingRule {
         model: "gpt-6.1-terra",
@@ -578,10 +609,7 @@ fn openai_billing_breakdown_with_context(
     long_context: bool,
     custom: Option<&gateway_core::metering::ModelPriceOverride>,
 ) -> Option<CalculatedCostBreakdown> {
-    if usage.cached_tokens.checked_add(usage.cache_write_tokens)? > usage.input_tokens
-        || usage.image_input_tokens > 0
-        || usage.image_output_tokens > 0
-    {
+    if usage.image_input_tokens > 0 || usage.image_output_tokens > 0 {
         return None;
     }
     let tool_ticks = web_search_amount_ticks(usage)?
@@ -591,27 +619,23 @@ fn openai_billing_breakdown_with_context(
     let standard_rates = effective_rates(pricing, custom, PricingTier::Standard, long_context)?;
     let selected_rates = effective_rates(pricing, custom, tier, long_context)?;
     let cache_write_percent = pricing.map_or(0, |pricing| pricing.cache_write_percent);
-    let mut standard = token_amounts(
-        standard_rates,
-        cache_write_percent,
-        usage.input_tokens,
-        usage.output_tokens,
-        usage.cached_tokens,
-        usage.cache_write_tokens,
-    )?;
-    let mut selected = token_amounts(
-        selected_rates,
-        cache_write_percent,
-        usage.input_tokens,
-        usage.output_tokens,
-        usage.cached_tokens,
-        usage.cache_write_tokens,
-    )?;
+    let mut standard = token_amounts(standard_rates, cache_write_percent, usage)?;
+    let mut selected = token_amounts(selected_rates, cache_write_percent, usage)?;
     standard.total_ticks = standard.total_ticks.checked_add(tool_ticks)?;
     selected.total_ticks = selected.total_ticks.checked_add(tool_ticks)?;
     let multiplier_percent =
         effective_multiplier_percent(selected.total_ticks, standard.total_ticks)?;
-    let cache_write_rate = cache_write_rate(selected_rates, cache_write_percent)?;
+    // 混合时长只在明细展示加权单价，实际费用按各时长的整数 Token 计算
+    let write_price = if usage.cache_write_tokens == 0 {
+        usd_price_per_million(cache_write_rate(selected_rates, cache_write_percent)?)?
+    } else {
+        usd_money(
+            selected
+                .cache_write_ticks
+                .checked_mul(1_000_000)?
+                .checked_div(u128::from(usage.cache_write_tokens))?,
+        )?
+    };
 
     CalculatedCostBreakdown::new(
         CalculatedCostAmounts::new(
@@ -626,7 +650,7 @@ fn openai_billing_breakdown_with_context(
             usd_price_per_million(selected_rates.input_ticks)?,
             usd_price_per_million(selected_rates.output_ticks)?,
             usd_price_per_million(selected_rates.cache_read_ticks)?,
-            usd_price_per_million(cache_write_rate)?,
+            write_price,
         ),
         Some(normalized_tier.unwrap_or_else(|| "default".to_owned())),
         multiplier_percent,
@@ -656,6 +680,18 @@ fn effective_rates(
     // old per-speed overrides cannot silently change the agreed 2x/6x policy.
     let speed_multiplier = match tier {
         PricingTier::Fast => Some(2),
+        PricingTier::Ultrafast
+            if default.is_some_and(|p| !p.supports_ultrafast)
+                && !custom.is_some_and(|p| {
+                    p.bands.contains_key(if long_context {
+                        "long_standard"
+                    } else {
+                        "standard"
+                    })
+                }) =>
+        {
+            return None;
+        }
         PricingTier::Ultrafast => Some(6),
         _ => None,
     };
@@ -866,8 +902,16 @@ pub(crate) fn image_calculated_cost(
     // 价格来源：https://developers.openai.com/api/docs/pricing，核验日期 2026-09-09。
     // GPT Image 2 和两个 2.5 型号按相同的 token 单价计费，不使用按张估价。
     // 每百万 token 的美元单价：文本 5 / 缓存 1.25；图片 8 / 缓存 2 / 输出 30。
-    let text = token_amounts(text_rates, 0, text_input, 0, cached_text, 0)?;
-    let image = token_amounts(image_rates, 0, image_input, output, cached_image, 0)?;
+    let text = token_amounts(
+        text_rates,
+        0,
+        OpenAiBillingUsage::new(text_input, 0, cached_text, 0),
+    )?;
+    let image = token_amounts(
+        image_rates,
+        0,
+        OpenAiBillingUsage::new(image_input, output, cached_image, 0),
+    )?;
     let total = usd_money(text.total_ticks.checked_add(image.total_ticks)?)?;
     let breakdown = CalculatedCostBreakdown::new(
         CalculatedCostAmounts::new(
@@ -950,6 +994,7 @@ fn reasoning_model(model: &str) -> bool {
     let normalized = normalize_model_name(model);
     let model = pricing_model_name(&normalized);
     model.starts_with("gpt-5")
+        || model == "gpt-6.3-astra"
         || model == "gpt-6-astra"
         || model == "gpt-6.1-terra"
         || model.starts_with("o1")
@@ -977,32 +1022,38 @@ fn web_search_amount_ticks(usage: OpenAiBillingUsage) -> Option<u128> {
 fn token_amounts(
     rates: TokenRates,
     cache_write_percent: u32,
-    input_tokens: u64,
-    output_tokens: u64,
-    cached_tokens: u64,
-    cache_write_tokens: u64,
+    usage: OpenAiBillingUsage,
 ) -> Option<TokenAmounts> {
-    if cached_tokens.checked_add(cache_write_tokens)? > input_tokens {
+    if usage.cached_tokens.checked_add(usage.cache_write_tokens)? > usage.input_tokens {
         return None;
     }
     let billed_cache_read = if rates.explicit_cache || rates.cache_read_ticks > 0 {
-        cached_tokens
+        usage.cached_tokens
     } else {
         0
     };
     let cache_write_rate = cache_write_rate(rates, cache_write_percent)?;
     let billed_cache_write = if rates.explicit_cache || cache_write_rate > 0 {
-        cache_write_tokens
+        usage.cache_write_tokens
     } else {
         0
     };
-    let uncached_input = input_tokens
+    let uncached_input = usage
+        .input_tokens
         .checked_sub(billed_cache_read)?
         .checked_sub(billed_cache_write)?;
     let input_ticks = u128::from(uncached_input).checked_mul(rates.input_ticks)?;
-    let output_ticks = u128::from(output_tokens).checked_mul(rates.output_ticks)?;
+    let output_ticks = u128::from(usage.output_tokens).checked_mul(rates.output_ticks)?;
     let cache_read_ticks = u128::from(billed_cache_read).checked_mul(rates.cache_read_ticks)?;
-    let cache_write_ticks = u128::from(billed_cache_write).checked_mul(cache_write_rate)?;
+    // https://developers.openai.com/api/docs/guides/prompt-caching
+    // 有独立写入费的 GPT-5.6 及后续型号按 30 分钟单价的两倍计 12 小时写入
+    // 增量只影响费用，不能从输入总数再扣一次，也不扩展到仅有自定义价的模型
+    let write_units = if cache_write_percent > 0 {
+        u128::from(billed_cache_write).checked_add(u128::from(usage.cache_write_12h_tokens))?
+    } else {
+        u128::from(billed_cache_write)
+    };
+    let cache_write_ticks = write_units.checked_mul(cache_write_rate)?;
     let total_ticks = input_ticks
         .checked_add(output_ticks)?
         .checked_add(cache_read_ticks)?

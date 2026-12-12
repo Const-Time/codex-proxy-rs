@@ -1,9 +1,5 @@
 use serde_json::{Map, Value};
 
-const MULTI_AGENT_MODE_OPEN_TAG: &str = "<multi_agent_mode>";
-const MULTI_AGENT_MODE_CLOSE_TAG: &str = "</multi_agent_mode>";
-const PROACTIVE_MULTI_AGENT_MODE_PREFIX: &str = "Proactive multi-agent delegation is active.";
-
 /// 各 Codex 端点共用的显式根会话身份。连接边界的 session_id 优先，
 /// 正文及官方 metadata 只做回退；不从 turn、window 或请求内容猜测归属。
 #[must_use]
@@ -50,7 +46,7 @@ pub struct CodexResponsesRequestSemantics {
     pub request_kind: Option<String>,
     /// Codex turn metadata 中的子代理类型。
     pub subagent_kind: Option<String>,
-    /// 网关侧派生出的推理预设。
+    /// Codex 主线程本轮选择的推理预设，独立于实际请求强度。
     pub reasoning_preset: Option<&'static str>,
     /// 请求是否为 Codex 压缩请求。
     pub compact: bool,
@@ -91,23 +87,23 @@ pub fn codex_responses_request_semantics_with_turn_metadata(
         .clone()
         .or_else(|| reasoning_effort(body.get("reasoning")));
     let parsed_turn_metadata = parsed_turn_metadata(body, turn_metadata);
-    let request_kind = parsed_turn_metadata
-        .as_ref()
-        .and_then(|metadata| non_empty_string(metadata.get("request_kind")))
-        .map(ToOwned::to_owned);
-    let subagent_kind = parsed_turn_metadata
-        .as_ref()
-        .and_then(|metadata| non_empty_string(metadata.get("subagent_kind")))
-        .map(ToOwned::to_owned);
-    let proactive_multi_agent = latest_multi_agent_mode(input_items(body).iter())
-        .is_some_and(|mode| mode.starts_with(PROACTIVE_MULTI_AGENT_MODE_PREFIX));
+    let turn_field = |key: &str| non_empty_string(parsed_turn_metadata.as_ref()?.get(key));
+    let request_kind = turn_field("request_kind").map(ToOwned::to_owned);
+    let subagent_kind = turn_field("subagent_kind").map(ToOwned::to_owned);
+    // Codex 的 persistent 可发送 disabled，ultra 可发送 xhigh 或 max。只认本轮明确选择的预设。
+    let reasoning_preset = match (
+        subagent_kind
+            .as_deref()
+            .or_else(|| client_metadata_string(body, "x-openai-subagent")),
+        turn_field("reasoning_effort"),
+    ) {
+        (None, Some("persistent")) => Some("persistent"),
+        (None, Some("ultra")) => Some("ultra"),
+        _ => None,
+    };
     let compact_trigger = input_items(body)
         .iter()
         .any(|item| non_empty_string(item.get("type")) == Some("compaction_trigger"));
-    let reasoning_preset = (subagent_kind.is_none()
-        && reasoning_effort.as_deref() == Some("max")
-        && proactive_multi_agent)
-        .then_some("ultra");
     let compact = request_kind.as_deref() == Some("compaction") || compact_trigger;
 
     CodexResponsesRequestSemantics {
@@ -167,30 +163,6 @@ fn input_items(body: &Map<String, Value>) -> &[Value] {
     body.get("input")
         .and_then(Value::as_array)
         .map_or(&[], Vec::as_slice)
-}
-
-fn latest_multi_agent_mode<'a>(
-    input: impl DoubleEndedIterator<Item = &'a Value>,
-) -> Option<&'a str> {
-    input.rev().find_map(|item| {
-        if non_empty_string(item.get("role")) != Some("developer") {
-            return None;
-        }
-        item.get("content")?
-            .as_array()?
-            .iter()
-            .rev()
-            .filter_map(|content| non_empty_string(content.get("text")))
-            .find_map(multi_agent_mode_from_text)
-    })
-}
-
-fn multi_agent_mode_from_text(text: &str) -> Option<&str> {
-    let close = text.rfind(MULTI_AGENT_MODE_CLOSE_TAG)?;
-    let before_close = &text[..close];
-    let open = before_close.rfind(MULTI_AGENT_MODE_OPEN_TAG)?;
-    let body = &before_close[open + MULTI_AGENT_MODE_OPEN_TAG.len()..];
-    Some(body.trim())
 }
 
 fn non_empty_string(value: Option<&Value>) -> Option<&str> {

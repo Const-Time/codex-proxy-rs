@@ -926,3 +926,81 @@ fn multiplier_only_preserves_builtin_tiers_and_unknown_models_remain_unknown() {
         .is_none()
     );
 }
+
+#[test]
+fn astra_63_prices_switch_at_272k_and_do_not_invent_unpublished_bands() {
+    for (tier, input, expected) in [
+        (None, 272_000, ["8", "0.4", "10", "40"]),
+        (None, 272_001, ["16", "0.8", "20", "60"]),
+        (Some("fast"), 272_000, ["16", "0.8", "20", "80"]),
+        (Some("fast"), 272_001, ["32", "1.6", "40", "120"]),
+        (Some("priority"), 272_000, ["16", "0.8", "20", "80"]),
+        (Some("priority"), 272_001, ["32", "1.6", "40", "120"]),
+    ] {
+        let bill = openai_billing_breakdown("gpt-6.3-astra", billing_usage(input, 5, 20, 10), tier)
+            .unwrap();
+        let rates = [
+            bill.input_price_per_million(),
+            bill.cache_read_price_per_million(),
+            bill.cache_write_price_per_million(),
+            bill.output_price_per_million(),
+        ]
+        .map(|price| price.amount().canonical());
+        assert_eq!(rates, expected);
+        for other in ["flex", "ultrafast"] {
+            assert!(
+                openai_billing_breakdown(
+                    "gpt-6.3-astra",
+                    billing_usage(input, 5, 20, 10),
+                    Some(other)
+                )
+                .is_none()
+            );
+        }
+    }
+}
+
+#[test]
+fn astra_63_speed_derivation_requires_the_matching_external_standard_band() {
+    let mut pricing: ModelPriceOverride = serde_json::from_value(json!({
+        "multiplierBps": 11000, "bands": {}
+    }))
+    .unwrap();
+    let cost = |input, pricing: &ModelPriceOverride| {
+        openai_billing_breakdown_with_override(
+            "gpt-6.3-astra",
+            billing_usage(input, 5, 0, 0),
+            Some("ultrafast"),
+            Some(pricing),
+        )
+    };
+    assert!(cost(272_000, &pricing).is_none());
+    pricing.bands.insert(
+        "standard".into(),
+        serde_json::from_value(json!({
+            "input":"2", "output":"10", "cacheRead":"0.1", "cacheWrite":"2.5"
+        }))
+        .unwrap(),
+    );
+    let price = |input, pricing: &ModelPriceOverride| {
+        cost(input, pricing)
+            .unwrap()
+            .input_price_per_million()
+            .amount()
+            .canonical()
+    };
+    // The configured 110% multiplier applies once on top of the requested 6x tier.
+    assert_eq!(price(272_000, &pricing), "13.2");
+    assert!(cost(272_001, &pricing).is_none());
+    pricing.bands.insert(
+        "long_standard".into(),
+        serde_json::from_value(json!({
+            "input":"4", "output":"15", "cacheRead":"0.2", "cacheWrite":"5"
+        }))
+        .unwrap(),
+    );
+    assert_eq!(price(272_001, &pricing), "26.4");
+    pricing.multiplier_bps = 10_000;
+    assert_eq!(price(272_000, &pricing), "12");
+    assert_eq!(price(272_001, &pricing), "24");
+}

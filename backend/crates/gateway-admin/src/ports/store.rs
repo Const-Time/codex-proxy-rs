@@ -198,10 +198,22 @@ pub trait AccountStore:
         account_id: &gateway_core::account::ProviderAccountId,
     ) -> AdminStoreResult<Option<CredentialDetails>>;
 
+    /// Only fetch public scope facts before the administrator's full selection passes validation.
+    async fn credential_export_scopes(
+        &self,
+        account_ids: &[gateway_core::account::ProviderAccountId],
+    ) -> AdminStoreResult<
+        std::collections::BTreeMap<
+            String,
+            crate::model::provider_credentials::CredentialExportScope,
+        >,
+    >;
+
+    /// Read in selection order and recheck the approved provider and authentication method in SQL.
     async fn load_credentials_for_export(
         &self,
         provider_kind: &gateway_core::routing::ProviderKind,
-        account_ids: &[gateway_core::account::ProviderAccountId],
+        accounts: &[(gateway_core::account::ProviderAccountId, String)],
     ) -> AdminStoreResult<Vec<ProviderExportCredentialInput>>;
 
     async fn commit_credential_import(

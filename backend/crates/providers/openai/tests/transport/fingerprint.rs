@@ -84,7 +84,7 @@ fn convergence_preserves_uuid7_time_and_window_and_cache_relationships() {
 }
 
 #[test]
-fn convergence_is_stable_per_account_and_client_and_preserves_explicit_cache_shape() {
+fn convergence_is_stable_across_accounts_and_keeps_per_key_cache_isolation() {
     let cache = format!("custom_namespace:{SESSION}");
     let mut a = request(&cache);
     let mut same = a.clone();
@@ -95,7 +95,10 @@ fn convergence_is_stable_per_account_and_client_and_preserves_explicit_cache_sha
     converge_request(&mut other_account, &[1; 32], "account-b", "client-a");
     converge_request(&mut other_client, &[1; 32], "account-a", "client-b");
     assert_eq!(a.body(), same.body());
-    assert_ne!(a.client_session_id, other_account.client_session_id);
+    assert_eq!(a.client_session_id, other_account.client_session_id);
+    assert_eq!(a.prompt_cache_key(), other_account.prompt_cache_key());
+    assert_ne!(a.prompt_cache_key(), other_client.prompt_cache_key());
+    assert_ne!(a.client_turn_id, other_account.client_turn_id);
     assert_ne!(a.client_session_id, other_client.client_session_id);
     let (prefix, id) = a.prompt_cache_key().unwrap().split_once(':').unwrap();
     assert_eq!(prefix, "custom_namespace");

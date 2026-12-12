@@ -528,6 +528,7 @@ mod provider {
             last_error_message: None,
         };
         AccountPageItem {
+            model_cooldowns: Default::default(),
             account: AccountRecord {
                 dispatch_hours: Default::default(),
                 quota_usage_limits: Default::default(),

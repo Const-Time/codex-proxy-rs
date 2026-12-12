@@ -285,6 +285,7 @@ impl AccountRuntimeStore for FakeRuntimeStore {
     ) -> AdminStoreResult<AccountRuntimeSnapshot> {
         *self.requested_accounts.lock().expect("requested accounts") = account_ids.to_vec();
         Ok(AccountRuntimeSnapshot {
+            model_cooldowns: Default::default(),
             rate_limited_until: BTreeMap::from([(
                 "acct_limited".to_owned(),
                 Utc::now() + Duration::minutes(5),

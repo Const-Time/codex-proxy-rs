@@ -906,6 +906,14 @@ impl ProviderAdmin for OpenAiAdminProvider {
         })
     }
 
+    fn supports_credential_export(&self, authentication_kind: &str) -> bool {
+        matches!(
+            authentication_kind,
+            crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH
+                | crate::credential::CODEX_AUTHENTICATION_KIND_API_KEY
+        )
+    }
+
     async fn export_credentials(
         &self,
         credentials: Vec<ProviderExportCredentialInput>,

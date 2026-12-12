@@ -84,6 +84,8 @@ impl AccountSelectionPolicy {
 /// Store 提供并发事实，Provider 叠加自己解释的额度事实；全部信号均可重建。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountRuntimeSignals {
+    /// 在当前物理模型上，最近 60 秒已确认发送的尝试次数。
+    pub recent_requests: u64,
     pub in_flight: u32,
     pub last_started_at: Option<SystemTime>,
     pub quota_reset_at: Option<SystemTime>,
@@ -186,10 +188,83 @@ impl AccountFeedback {
 /// 所有 Provider 共享、按 Provider 和账号隔离的进程内 Smart 健康反馈。
 #[derive(Debug, Default)]
 pub struct AccountFeedbackStats {
+    requests: Mutex<super::recent_requests::RecentRequests>,
     accounts: RwLock<HashMap<AccountFeedbackKey, AccountFeedback>>,
 }
 
 impl AccountFeedbackStats {
+    /// 后台导出当前窗口，序列化与存储在释放锁后执行
+    #[must_use]
+    pub fn snapshot_recent_requests_at(
+        &self,
+        now: Instant,
+        wall_now: SystemTime,
+    ) -> super::RecentRequestSnapshot {
+        self.requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot(now, wall_now)
+    }
+
+    /// 仅在数据面启动前恢复窗口，按实际停机时长淘汰过期请求
+    pub fn restore_recent_requests_at(
+        &self,
+        snapshot: super::RecentRequestSnapshot,
+        now: Instant,
+        wall_now: SystemTime,
+    ) -> Result<(), super::InvalidRecentRequestSnapshot> {
+        let restored = super::recent_requests::RecentRequests::restore(snapshot, now, wall_now)?;
+        *self
+            .requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = restored;
+        Ok(())
+    }
+
+    /// 记录已确认发送的请求；同一 attempt 由 stream 边界保证只记录一次
+    pub fn record_request_at(
+        &self,
+        provider: &ProviderKind,
+        account: &ProviderAccountId,
+        model: &str,
+        started_at: Instant,
+        now: Instant,
+    ) {
+        self.requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record(provider, account, model, started_at, now);
+    }
+
+    /// 读取指定模型的近期负载，未知模型不参与比较
+    #[must_use]
+    pub fn recent_requests(
+        &self,
+        provider: &ProviderKind,
+        account: &ProviderAccountId,
+        model: Option<&str>,
+    ) -> u64 {
+        self.recent_requests_at(provider, account, model, Instant::now())
+    }
+
+    /// 在指定单调时刻读取秒级滚动窗口
+    #[doc(hidden)]
+    #[must_use]
+    pub fn recent_requests_at(
+        &self,
+        provider: &ProviderKind,
+        account: &ProviderAccountId,
+        model: Option<&str>,
+        now: Instant,
+    ) -> u64 {
+        model.map_or(0, |model| {
+            self.requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .count(provider, account, model, now)
+        })
+    }
+
     /// 读取账号当前的错误率与首个有效输出延迟 EWMA。
     #[must_use]
     pub fn scheduling_signals(
@@ -289,6 +364,12 @@ fn update_feedback_ewma(target: &AtomicU64, sample: f64) {
 }
 
 impl AccountRuntimeSignals {
+    #[must_use]
+    pub const fn with_recent_requests(mut self, recent: u64) -> Self {
+        self.recent_requests = recent;
+        self
+    }
+
     #[must_use]
     pub fn with_provider_quota(mut self, quota: Option<AccountQuotaSignals>) -> Self {
         if let Some(quota) = quota {
@@ -676,7 +757,7 @@ impl AccountSelector {
         if context
             .account_scope
             .as_ref()
-            .is_some_and(|scope| !scope.allows(candidate.account.id()))
+            .is_some_and(|scope| !scope.allows_at(candidate.account.id(), context.now))
         {
             return Some(AccountSchedulingBlocker::OutsideClientScope);
         }
@@ -727,6 +808,8 @@ const SMART_LATENCY_WEIGHT: f64 = 0.5;
 pub(crate) const SMART_SCORE_TOLERANCE: f64 = 0.05;
 // 首输出 10 秒时延迟得分减半；固定尺度不随其他候选账号变化。
 const SMART_LATENCY_HALF_SCORE_MS: f64 = 10_000.0;
+// 每分钟 10 次请求产生 0.5 的压力，与 RPM 硬限额独立。
+const SMART_RECENT_REQUEST_HALF_LOAD: f64 = 10.0;
 
 fn capacity_utilization(candidate: &AccountCandidate, default_concurrency: NonZeroU32) -> f64 {
     f64::from(candidate.signals.in_flight)
@@ -759,7 +842,10 @@ fn select_smart_candidate<'a>(
 }
 
 pub(crate) fn smart_score(candidate: &AccountCandidate, default_concurrency: NonZeroU32) -> f64 {
-    let load = 1.0 - capacity_utilization(candidate, default_concurrency).clamp(0.0, 1.0);
+    let recent = candidate.signals.recent_requests as f64;
+    let recent_load = recent / (SMART_RECENT_REQUEST_HALF_LOAD + recent);
+    let load =
+        1.0 - capacity_utilization(candidate, default_concurrency).clamp(0.0, 1.0) - recent_load;
     let quota = candidate
         .signals
         .quota_remaining_rank

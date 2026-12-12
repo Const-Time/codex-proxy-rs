@@ -1251,6 +1251,13 @@ pub struct ProviderExport {
     pub document: ProviderDocument,
 }
 
+/// 判断账号能否导出凭据所需的公开事实。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialExportScope {
+    pub provider_kind: ProviderKind,
+    pub authentication_kind: String,
+}
+
 /// Store 为 Provider 导出序列化准备的最小输入；material 对公共层保持不透明。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProviderExportCredentialInput {
@@ -1272,6 +1279,7 @@ impl fmt::Debug for ProviderExport {
 /// 统一账号目录的一行完整结果。
 #[derive(Debug, Clone, PartialEq)]
 pub struct AccountDirectoryItem {
+    pub model_cooldowns: Vec<gateway_core::provider_ports::ProviderScopedCooldown>,
     pub account: AccountRecord,
     pub used_slots: Option<u64>,
     pub total_slots: u32,

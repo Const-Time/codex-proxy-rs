@@ -70,6 +70,7 @@ pub(crate) struct AntigravityProvider {
     session_affinity: Arc<dyn ProviderSessionAffinityPort>,
     feedback: Arc<AccountFeedbackStats>,
     profile: Option<Arc<ProfileService>>,
+    replay: Arc<crate::chat::ReplayCache>,
 }
 
 struct SelectedAccount {
@@ -87,9 +88,14 @@ enum RequestKind {
     Generate(GenerateMode),
 }
 
+enum PreparedBody {
+    Encoded(Bytes),
+    Chat(serde_json::Map<String, Value>),
+}
+
 struct PreparedRequest {
     kind: RequestKind,
-    body: Bytes,
+    body: PreparedBody,
     max_output_tokens: Option<u64>,
     pricing: Option<ModelPriceOverride>,
     projection: Option<ChatProjection>,
@@ -121,6 +127,7 @@ impl AntigravityProvider {
             session_affinity: ports.session_affinity(),
             feedback: ports.account_feedback(),
             profile: None,
+            replay: Arc::default(),
         }
     }
 
@@ -145,7 +152,7 @@ impl AntigravityProvider {
             Operation::CountTokens(count) if count.payload().protocol() == GENAI_PROTOCOL => {
                 return Ok(PreparedRequest {
                     kind: RequestKind::CountTokens,
-                    body: count.payload().body().clone(),
+                    body: PreparedBody::Encoded(count.payload().body().clone()),
                     max_output_tokens: None,
                     pricing: None,
                     projection: None,
@@ -191,7 +198,15 @@ impl AntigravityProvider {
                 )
             })
             .flatten();
-        let body = serde_json::to_vec(body.as_ref()).map_err(|_| unsent(Kind::InvalidRequest))?;
+        let body = if projection.is_some() {
+            PreparedBody::Chat(body.into_owned())
+        } else {
+            PreparedBody::Encoded(
+                serde_json::to_vec(body.as_ref())
+                    .map_err(|_| unsent(Kind::InvalidRequest))?
+                    .into(),
+            )
+        };
         let mode = if search {
             GenerateMode::WebSearch
         } else if projection.is_some() {
@@ -201,7 +216,7 @@ impl AntigravityProvider {
         };
         Ok(PreparedRequest {
             kind: RequestKind::Generate(mode),
-            body: body.into(),
+            body,
             max_output_tokens: generate.max_output_tokens(),
             pricing,
             projection,
@@ -337,6 +352,11 @@ impl AntigravityProvider {
             let signals = signals
                 .with_provider_quota(quota)
                 .with_rate_limit(rate_limit)
+                .with_recent_requests(self.feedback.recent_requests(
+                    &self.kind,
+                    account.id(),
+                    Some(model.as_str()),
+                ))
                 .with_runtime_health(health.0, health.1);
             candidates.push(AccountCandidate { account, signals });
         }
@@ -416,7 +436,11 @@ impl AntigravityProvider {
                     && !ctx.excludes_proxy(account.outbound_proxy())
                     && account.dispatch_hours().allows_at(now)
                     && (diagnostic
-                        || (account.model_access().allows(model.as_str())
+                        || (scope.allows_models_at(&id, &[model.as_str()], now)
+                            && ctx.account_scope().is_none_or(|other| {
+                                other.allows_models_at(&id, &[model.as_str()], now)
+                            })
+                            && account.model_access().allows(model.as_str())
                             && account.status_projection(now, None).status
                                 == AccountStatus::Normal))
                 {
@@ -439,6 +463,7 @@ impl AntigravityProvider {
                                 || !candidates.iter().any(|candidate| {
                                     candidate.account.id() == bound
                                         && candidate.account.dispatch_hours().allows_at(now)
+                                        && scope.allows_models_at(bound, &[model.as_str()], now)
                                         && candidate
                                             .account
                                             .status_projection(
@@ -658,7 +683,7 @@ impl Provider for AntigravityProvider {
                 error
             }
         };
-        let mut prepared = self
+        let prepared = self
             .prepare_request(
                 request.operation(),
                 &model,
@@ -677,7 +702,7 @@ impl Provider for AntigravityProvider {
             None => None,
         };
         let started = Instant::now();
-        let mut affinity = match prepared.affinity_key.take().filter(|_| pin.is_none()) {
+        let mut affinity = match prepared.affinity_key.clone().filter(|_| pin.is_none()) {
             Some(key) => {
                 SessionAffinity::load(self.session_affinity.as_ref(), &self.kind, key).await
             }
@@ -721,8 +746,28 @@ impl Provider for AntigravityProvider {
             body,
             pricing,
             mut projection,
+            affinity_key,
             ..
         } = prepared;
+        let body = match body {
+            PreparedBody::Encoded(bytes) => bytes,
+            PreparedBody::Chat(mut body) => {
+                if matches!(kind, RequestKind::Generate(GenerateMode::Chat { .. }))
+                    && model.as_str().starts_with("gemini-")
+                    && !ctx.is_diagnostic_required_account()
+                    && let (Some(key), Some(chat)) = (affinity_key.as_ref(), projection.as_mut())
+                {
+                    chat.restore_signed_history(
+                        &mut body,
+                        self.replay.clone(),
+                        key,
+                        &account,
+                        &selected.project,
+                    );
+                }
+                Bytes::from(serde_json::to_vec(&body).map_err(|_| unsent(Kind::InvalidRequest))?)
+            }
+        };
         // 原生 GenAI 交付 Google RPC 错误封套；Chat 转换交付 Chat 错误封套
         let native_error = !matches!(kind, RequestKind::Generate(GenerateMode::Chat { .. }));
         let diagnostic = ctx.is_diagnostic_required_account();

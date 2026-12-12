@@ -18,6 +18,7 @@ import { usageUserDisplay } from '../utils/user'
 import OpsErrorDetailModal from './OpsErrorDetailModal.vue'
 import UsageClientIpCell from './UsageClientIpCell.vue'
 import UsageErrorCell from './UsageErrorCell.vue'
+import UsageReasoningEffortCell from './UsageReasoningEffortCell.vue'
 import UsageRecordTimeCell from './UsageRecordTimeCell.vue'
 
 const props = defineProps<{
@@ -145,6 +146,9 @@ function upstreamSendStateText(value: string | null | undefined) {
           >
             {{ modelText(row) }}
           </span>
+        </template>
+        <template #reasoningEffort="{ row }">
+          <UsageReasoningEffortCell :record="row" />
         </template>
         <template #clientIp="{ row }">
           <UsageClientIpCell :record="row" />

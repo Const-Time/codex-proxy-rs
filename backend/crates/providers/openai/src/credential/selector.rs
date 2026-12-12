@@ -302,6 +302,18 @@ enum ModelCatalogEligibility<'a> {
     Endpoint { model: Option<&'a str>, image: bool },
 }
 
+impl ModelCatalogEligibility<'_> {
+    fn in_scope(self, attempt: &AttemptContext, account: &ProviderAccountId) -> bool {
+        attempt.account_scope().is_some_and(|scope| match self {
+            Self::Required(model)
+            | Self::Endpoint {
+                model: Some(model), ..
+            } => scope.allows_model(account, model),
+            Self::Endpoint { model: None, .. } => scope.allows_unidentified_model(account),
+        })
+    }
+}
+
 impl CodexCredentialSelector {
     #[must_use]
     // 选择器显式持有各能力边界，避免把 Provider 私有服务重新包装成通用容器。
@@ -511,6 +523,10 @@ impl CodexCredentialSelector {
         {
             accounts.push(account);
         }
+        self.catalog
+            .wait_for_cookies(&accounts)
+            .await
+            .map_err(|_| CredentialSelectionError::Store)?;
         let listed_count = accounts.len();
         let mut image_ineligible = BTreeSet::new();
         let image_request = matches!(
@@ -542,21 +558,11 @@ impl CodexCredentialSelector {
                     Some("outside_scope")
                 } else {
                     match model_catalog_eligibility {
-                        ModelCatalogEligibility::Endpoint { model, .. } => {
-                            let allowed = request.attempt.account_scope().is_some_and(|scope| {
-                                model.map_or_else(
-                                    || scope.allows_unidentified_model(account.id()),
-                                    |model| scope.allows_model(account.id(), model),
-                                )
-                            });
-                            (!allowed).then_some("model_policy")
-                        }
+                        ModelCatalogEligibility::Endpoint { .. } => (!model_catalog_eligibility
+                            .in_scope(request.attempt, account.id()))
+                        .then_some("model_policy"),
                         ModelCatalogEligibility::Required(model) => {
-                            if !request
-                                .attempt
-                                .account_scope()
-                                .is_some_and(|scope| scope.allows_model(account.id(), model))
-                            {
+                            if !model_catalog_eligibility.in_scope(request.attempt, account.id()) {
                                 Some("model_policy")
                             } else {
                                 match self.catalog.observed_model_support_for_protocol(
@@ -638,11 +644,26 @@ impl CodexCredentialSelector {
                 }
             }
         }
-        let rate_limits = if diagnostic {
+        let (mut rate_limits, model_limits) = if diagnostic {
             Default::default()
         } else {
-            self.quota.rate_limits(&accounts).await
+            let model = match model_catalog_eligibility {
+                ModelCatalogEligibility::Required(model)
+                    if request.protocol == CredentialProtocol::Responses =>
+                {
+                    Some(model)
+                }
+                _ => None,
+            };
+            tokio::join!(
+                self.quota.rate_limits(&accounts),
+                self.quota.model_limits(&accounts, model)
+            )
         };
+        for (id, until) in &model_limits {
+            let account = rate_limits.entry(id.clone()).or_default();
+            *account = Some(account.map_or(*until, |value| value.max(*until)));
+        }
         let account_ids = accounts
             .iter()
             .map(|account| account.id().clone())
@@ -667,6 +688,7 @@ impl CodexCredentialSelector {
                     .get(account.id())
                     .cloned()
                     .unwrap_or(AccountRuntimeSignals {
+                        recent_requests: 0,
                         in_flight: 0,
                         last_started_at: None,
                         quota_reset_at: None,
@@ -677,6 +699,14 @@ impl CodexCredentialSelector {
                     })
                     .with_provider_quota(self.quota.scheduling_signals(&account))
                     .with_rate_limit(rate_limits.get(account.id()).copied().flatten())
+                    .with_recent_requests(self.account_feedback.recent_requests(
+                        &self.provider_kind,
+                        account.id(),
+                        match model_catalog_eligibility {
+                            ModelCatalogEligibility::Required(model) => Some(model),
+                            ModelCatalogEligibility::Endpoint { model, .. } => model,
+                        },
+                    ))
                     .with_runtime_health(health.0, health.1);
                 AccountCandidate { account, signals }
             })
@@ -838,6 +868,31 @@ impl CodexCredentialSelector {
                         },
                     )
                     .is_some();
+                let model_retry = candidates
+                    .iter()
+                    .filter(|candidate| model_limits.contains_key(candidate.account.id()))
+                    .filter(|candidate| !context.excluded_accounts.contains(candidate.account.id()))
+                    .filter(|candidate| {
+                        context.account_scope.as_ref().is_none_or(|scope| {
+                            scope.allows_at(candidate.account.id(), context.now)
+                        }) && candidate.account.dispatch_hours().allows_at(context.now)
+                    })
+                    .filter(|candidate| {
+                        candidate
+                            .account
+                            .status_projection(context.now, candidate.signals.rate_limited_until)
+                            .status
+                            == AccountStatus::RateLimited
+                    })
+                    .filter_map(|candidate| {
+                        candidate
+                            .signals
+                            .rate_limited_until?
+                            .duration_since(context.now)
+                            .ok()
+                    })
+                    .min();
+                shortest_retry = minimum_duration(shortest_retry, model_retry);
                 return if eligible_capacity || shortest_retry.is_some() {
                     Err(CredentialSelectionError::CapacityUnavailable {
                         retry_after: minimum_duration(
@@ -884,7 +939,10 @@ impl CodexCredentialSelector {
                 excluded.insert(account.id().clone());
                 continue;
             }
-            if !account.dispatch_hours().allows_at(SystemTime::now()) {
+            if !account.dispatch_hours().allows_at(SystemTime::now())
+                || (!diagnostic
+                    && !model_catalog_eligibility.in_scope(request.attempt, account.id()))
+            {
                 excluded.insert(account.id().clone());
                 continue;
             }
@@ -910,7 +968,10 @@ impl CodexCredentialSelector {
                     excluded.insert(account.id().clone());
                 }
                 ProviderLeaseAcquisition::Acquired(guard) => {
-                    if !account.dispatch_hours().allows_at(SystemTime::now()) {
+                    if !account.dispatch_hours().allows_at(SystemTime::now())
+                        || (!diagnostic
+                            && !model_catalog_eligibility.in_scope(request.attempt, account.id()))
+                    {
                         excluded.insert(account.id().clone());
                         continue;
                     }
@@ -1642,7 +1703,7 @@ impl CodexCredentialSelector {
                 });
             }
         }
-        let revision = self.repository.compare_and_swap_data(account, data).await?;
+        let revision = self.catalog.save_cookies(account, data).await?;
         Ok(CodexCookieCaptureOutcome {
             credential_revision: Some(revision.get()),
             rejected: parsed.rejected,
@@ -1706,7 +1767,7 @@ impl CodexCredentialSelector {
             }
             CookieRecovery::Clear => cookies.clear(),
         }
-        self.repository.compare_and_swap_data(account, data).await?;
+        self.catalog.save_cookies(account, data).await?;
         Ok(())
     }
 }

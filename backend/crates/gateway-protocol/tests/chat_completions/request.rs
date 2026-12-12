@@ -1,10 +1,11 @@
 //! Chat 原文解析与选路事实不依赖任何目标转换
 
+use gateway_protocol::chat_completions::{genai, messages, responses};
 use gateway_protocol::{
     chat_completions::{CHAT_PROTOCOL, ChatError, parse_request},
     request::{request_facts, request_observation},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 #[test]
 fn parsing_retains_original_protocol_and_usage_preference() {
@@ -174,5 +175,54 @@ fn unsupported_content_is_rejected_before_any_target_is_selected() {
             .unwrap();
         assert_eq!(error.parameter(), Some("messages[0].content[0].type"));
         assert!(!error.to_string().contains("SENSITIVE_CONTENT"));
+    }
+}
+
+#[test]
+fn serialized_inline_tool_images_match_typed_parts_in_routing_and_conversion() {
+    let target_requests = |body: &serde_json::Map<String, Value>| {
+        [
+            responses::convert_request(body),
+            genai::convert_request(body),
+            messages::convert_request(body, &Default::default()),
+        ]
+    };
+    let request = |content: Value| {
+        json!({"model":"m","messages":[
+            {"role":"assistant","tool_calls":[{"type":"function","id":"call_a","function":{"name":"capture","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"call_a","content":content}
+        ]})
+    };
+    let url = "data:image/png;base64,AA==";
+    for image in [
+        json!({"type":"image_url","image_url":{"url":url,"detail":"high"}}),
+        json!({"type":"input_image","image_url":url,"detail":"original"}),
+    ] {
+        let parts = json!([{"type":"text","text":"capture"},image]);
+        let encoded = request(parts.to_string().into());
+        let typed = request(parts);
+        let body = encoded.as_object().unwrap();
+        assert!(request_facts(CHAT_PROTOCOL, body).vision);
+        for (actual, expected) in target_requests(body)
+            .into_iter()
+            .zip(target_requests(typed.as_object().unwrap()))
+        {
+            assert_eq!(actual.unwrap(), expected.unwrap());
+        }
+    }
+    for text in [
+        "[broken",
+        r#"[{"type":"text","text":"example"}]"#,
+        r#"[{"type":"input_image","image_url":"https://example.com/img.png"}]"#,
+        r#"[{"type":"input_image","image_url":"data:image/png;base64,AA==","status":"example"}]"#,
+        r#"[{"type":"input_image","image_url":"data:image/png;base64,AA=="},{"type":"other"}]"#,
+    ] {
+        let encoded = request(text.into());
+        let body = encoded.as_object().unwrap();
+        assert!(!request_facts(CHAT_PROTOCOL, body).vision);
+        assert_eq!(
+            responses::convert_request(body).unwrap()["input"][1]["output"],
+            text
+        );
     }
 }

@@ -11,6 +11,28 @@ use gateway_api::openai::error::{
     gateway_error_response, openai_error_response,
 };
 
+#[test]
+fn model_cooldown_wait_is_rounded_up_only_when_present() {
+    for (delay, expected) in [(None, None), (Some(1), Some("1")), (Some(1001), Some("2"))] {
+        let mut error = ProviderError::new(
+            ProviderErrorKind::AccountCapacityUnavailable,
+            UpstreamSendState::NotSent,
+        );
+        if let Some(ms) = delay {
+            error = error.with_retry_after(std::time::Duration::from_millis(ms));
+        }
+        let response = engine_error_response(&EngineError::Provider(error));
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response
+                .headers()
+                .get("retry-after")
+                .map(|h| h.to_str().unwrap()),
+            expected
+        );
+    }
+}
+
 #[tokio::test]
 async fn capacity_errors_offer_client_retry_without_changing_upstream_facts() {
     use bytes::Bytes;

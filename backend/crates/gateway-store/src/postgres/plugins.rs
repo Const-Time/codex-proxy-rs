@@ -4,7 +4,7 @@ use gateway_admin::{
     model::{AdminError, MutationContext, plugins::*},
     ports::plugins::PluginStore,
 };
-use sqlx::{Connection as _, PgPool, Postgres, Row, Transaction};
+use sqlx::{Connection as _, PgPool, Postgres, QueryBuilder, Row, Transaction};
 use std::sync::Arc;
 
 pub struct PgPluginStore {
@@ -622,20 +622,6 @@ async fn commit_state(
     {
         return Err(AdminError::invalid("invalid state commit boundary"));
     }
-    for (key, old) in &before {
-        match after.get(key) {
-            None => {
-                sqlx::query("delete from plugin_private_state where instance_id=$1 and namespace=$2 and key=$3")
-                .bind(id).bind(key.0).bind(key.1).execute(&mut **tx).await.map_err(|_| unavailable())?;
-            }
-            Some(new) if new.value != old.value || new.schema_version != old.schema_version => {
-                sqlx::query("update plugin_private_state set value=$4,schema_version=$5,version=nextval('plugin_state_version') where instance_id=$1 and namespace=$2 and key=$3")
-                    .bind(id).bind(key.0).bind(key.1).bind(&new.value).bind(i32::try_from(new.schema_version).map_err(|_| conflict())?)
-                    .execute(&mut **tx).await.map_err(|_| unavailable())?;
-            }
-            _ => {}
-        }
-    }
     for ns in namespaces.values() {
         if ns.maximum_records == 0
             || ns.maximum_records > 4096
@@ -655,8 +641,73 @@ async fn commit_state(
         {
             return Err(AdminError::invalid("invalid state commit quota"));
         }
-        let (count, bytes): (i64,i64) = sqlx::query_as("select count(*),coalesce(sum(octet_length(value::text)),0)::bigint from plugin_private_state where instance_id=$1 and namespace=$2")
-            .bind(id).bind(&ns.namespace).fetch_one(&mut **tx).await.map_err(|_| unavailable())?;
+    }
+
+    // Instance revision and the complete source snapshot were checked while locked.
+    // Increment only changed rows, never rows that merely share a namespace.
+    let mut removed = Vec::new();
+    let mut updated = Vec::new();
+    for (key, old) in &before {
+        match after.get(key) {
+            None => removed.push(*key),
+            Some(new) if new.value != old.value || new.schema_version != old.schema_version => {
+                updated.push((
+                    key.0,
+                    key.1,
+                    &new.value,
+                    i32::try_from(new.schema_version).map_err(|_| conflict())?,
+                ));
+            }
+            _ => {}
+        }
+    }
+    for rows in removed.chunks(512) {
+        let mut query = QueryBuilder::<Postgres>::new("delete from plugin_private_state s using (");
+        query.push_values(rows, |mut row, (namespace, key)| {
+            row.push_bind(*namespace).push_bind(*key);
+        });
+        query.push(") d(namespace,key) where s.namespace=d.namespace and s.key=d.key and s.instance_id=").push_bind(id);
+        let result = query
+            .build()
+            .persistent(false)
+            .execute(&mut **tx)
+            .await
+            .map_err(|_| unavailable())?;
+        if result.rows_affected() != rows.len() as u64 {
+            return Err(conflict());
+        }
+    }
+    for rows in updated.chunks(512) {
+        let mut query = QueryBuilder::<Postgres>::new(
+            "update plugin_private_state s set value=d.value,schema_version=d.schema_version,version=nextval('plugin_state_version') from (",
+        );
+        query.push_values(rows, |mut row, (namespace, key, value, schema_version)| {
+            row.push_bind(*namespace)
+                .push_bind(*key)
+                .push_bind(*value)
+                .push_bind(*schema_version);
+        });
+        query.push(") d(namespace,key,value,schema_version) where s.namespace=d.namespace and s.key=d.key and s.instance_id=").push_bind(id);
+        let result = query
+            .build()
+            .persistent(false)
+            .execute(&mut **tx)
+            .await
+            .map_err(|_| unavailable())?;
+        if result.rows_affected() != rows.len() as u64 {
+            return Err(conflict());
+        }
+    }
+    let totals: Vec<(String, i64, i64)> = sqlx::query_as(
+        "select namespace,count(*),sum(octet_length(value::text))::bigint
+         from plugin_private_state where instance_id=$1 group by namespace",
+    )
+    .bind(id)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|_| unavailable())?;
+    for (namespace, count, bytes) in totals {
+        let ns = namespaces.get(namespace.as_str()).ok_or_else(conflict)?;
         if count > i64::from(ns.maximum_records) || bytes as u64 > ns.maximum_bytes {
             return Err(AdminError::invalid("plugin state quota exceeded"));
         }
@@ -667,9 +718,32 @@ async fn commit_state(
             .execute(&mut **tx)
             .await
             .map_err(|_| unavailable())?;
-        for ns in &state.target.namespaces {
-            sqlx::query("insert into plugin_state_schemas(instance_id,namespace,declaration) values($1,$2,$3)")
-                .bind(id).bind(&ns.namespace).bind(serde_json::to_value(ns).map_err(|_| unavailable())?).execute(&mut **tx).await.map_err(|_| unavailable())?;
+        if !namespaces.is_empty() {
+            let declarations = state
+                .target
+                .namespaces
+                .iter()
+                .map(|ns| {
+                    Ok((
+                        &ns.namespace,
+                        serde_json::to_value(ns).map_err(|_| unavailable())?,
+                    ))
+                })
+                .collect::<Result<Vec<_>, AdminError>>()?;
+            let mut insert = QueryBuilder::<Postgres>::new(
+                "insert into plugin_state_schemas(instance_id,namespace,declaration) ",
+            );
+            insert.push_values(declarations, |mut row, (namespace, declaration)| {
+                row.push_bind(id)
+                    .push_bind(namespace)
+                    .push_bind(declaration);
+            });
+            insert
+                .build()
+                .persistent(false)
+                .execute(&mut **tx)
+                .await
+                .map_err(|_| unavailable())?;
         }
     }
     Ok(())

@@ -1,5 +1,6 @@
 mod account_isolation;
 mod chat_affinity;
+mod chat_tools;
 mod cookies;
 mod fast_mode;
 mod messages;
@@ -1919,7 +1920,6 @@ async fn standalone_search_preserves_wire_and_scopes_turn_metadata_to_the_select
         .and(header("originator", "codex_cli_rs"))
         .and(header("version", "0.144.0"))
         .and(header("accept", "*/*"))
-        .and(body_bytes(request_body.to_vec()))
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("content-type", "application/json")
@@ -1930,7 +1930,7 @@ async fn standalone_search_preserves_wire_and_scopes_turn_metadata_to_the_select
         .mount(&server)
         .await;
 
-    let turn_metadata = r#"{"session_id":"session","thread_id":"thread","turn_id":"turn","installation_id":"client-installation","account_id":"client-account","future":true}"#;
+    let turn_metadata = r#"{"session_id":"search-session","thread_id":"thread","turn_id":"turn","installation_id":"client-installation","account_id":"client-account","future":true}"#;
     let payload = RawJsonPayload::new("openai", Bytes::from_static(request_body))
         .expect("search payload")
         .with_context(Map::from_iter([(
@@ -1972,12 +1972,18 @@ async fn standalone_search_preserves_wire_and_scopes_turn_metadata_to_the_select
     assert_eq!(raw_response.as_deref(), Some(response_body.as_slice()));
     let requests = server.received_requests().await.expect("received requests");
     let request = requests.first().expect("single search request");
-    assert_eq!(request.body.as_slice(), request_body);
+    let raw: Value = request.body_json().unwrap();
+    let mapped = raw["id"].as_str().unwrap();
+    assert!(uuid::Uuid::parse_str(mapped).is_ok());
+    assert_eq!(
+        String::from_utf8_lossy(&request.body),
+        String::from_utf8_lossy(request_body).replace("search-session", mapped)
+    );
     let metadata_values = captured_header_values(request, "x-codex-turn-metadata");
     assert_eq!(metadata_values.len(), 1);
     let metadata: Value = serde_json::from_slice(&metadata_values[0]).expect("turn metadata JSON");
-    assert_eq!(metadata.get("session_id"), Some(&json!("session")));
-    assert_eq!(metadata.get("thread_id"), Some(&json!("thread")));
+    assert_eq!(metadata["session_id"], mapped);
+    assert_ne!(metadata["thread_id"], "thread");
     assert_eq!(metadata.get("turn_id"), Some(&json!("turn")));
     assert_eq!(metadata.get("future"), Some(&json!(true)));
     assert!(metadata.get("account_id").is_none());
@@ -1998,7 +2004,6 @@ async fn standalone_search_returns_the_exact_upstream_error_response() {
     let response_body = br#"{ "error":{"message":"future search validation","type":"search_error","code":"future_code"}, "future":9007199254740993 }"#;
     Mock::given(method("POST"))
         .and(path("/codex/alpha/search"))
-        .and(body_bytes(request_body.to_vec()))
         .respond_with(
             ResponseTemplate::new(422)
                 .insert_header("content-type", "application/problem+json")
@@ -4515,10 +4520,7 @@ async fn cross_account_scope_removes_only_account_bound_body_fields() {
 
     assert!(body.get("authorization").is_none());
     assert!(body.get("conversation").is_none());
-    assert_eq!(
-        body.get("conversation_id"),
-        Some(&json!("client-correlation"))
-    );
+    assert!(uuid::Uuid::parse_str(body["conversation_id"].as_str().unwrap()).is_ok());
     assert_eq!(
         body.get("client_metadata"),
         Some(&json!(["future", "shape"]))
@@ -9435,6 +9437,43 @@ async fn request_rejections_should_not_retry_or_cool_down_accounts() {
             assert_eq!(account.quota().access(), QuotaAccessState::Unknown);
         }
         assert!(cooldowns.read(account.id()).await.unwrap().is_none());
+        let scope = gateway_core::provider_ports::ProviderCooldownScope::upstream_model(
+            UpstreamModelId::new("gpt-5.4").unwrap(),
+        );
+        let limited = cooldowns.read_scoped(account.id(), &scope).await.unwrap();
+        assert_eq!(limited.is_some(), code == "turn_rate_limit_exceeded");
+        if let Some(limited) = limited {
+            assert_eq!(limited.rate_limited_until(), Some(limited.until()));
+            let untouched = gateway_core::provider_ports::ProviderCooldownScope::upstream_model(
+                UpstreamModelId::new("gpt-6.3-astra").unwrap(),
+            );
+            assert!(
+                cooldowns
+                    .read_scoped(account.id(), &untouched)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let blocked = provider
+                .execute(
+                    planned_request("openai", http_generate_operation()),
+                    context("req_turn_limit_again", CancellationToken::new()),
+                )
+                .await
+                .err()
+                .expect("must block before upstream");
+            assert_eq!(
+                blocked.kind(),
+                ProviderErrorKind::AccountCapacityUnavailable
+            );
+            assert!(
+                blocked
+                    .retry_after()
+                    .is_some_and(|duration| duration > Duration::from_secs(250))
+            );
+            let public = gateway_core::error::GatewayError::from_provider(&blocked);
+            assert_eq!(public.retry_after(), blocked.retry_after());
+        }
     }
 }
 

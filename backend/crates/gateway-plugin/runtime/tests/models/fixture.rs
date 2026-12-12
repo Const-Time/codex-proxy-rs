@@ -339,6 +339,7 @@ impl Provider for Core {
                 None,
             ),
             signals: AccountRuntimeSignals {
+                recent_requests: 0,
                 in_flight: self
                     .leases
                     .lock()

@@ -41,6 +41,7 @@ impl TraceContext {
                     "blocker": AccountSelector.scheduling_blocker(candidate, context)
                         .map(|blocker| format!("{blocker:?}")),
                     "inFlight": signals.in_flight,
+                    "recentRequests": signals.recent_requests,
                     "concurrencyLimit": candidate.account
                         .effective_concurrency(context.policy.max_concurrent_per_account()).get(),
                     "quotaRemainingBasisPoints": signals.quota_remaining_rank,

@@ -28,8 +28,16 @@ const validation = ref('')
 const helpOpen = shallowRef(false)
 const helpId = useId()
 const speedMultiplier = computed(() => fixedSpeedMultiplier(props.provider, selectedBand.value))
+const projectedBands = computed(() => {
+  const inherited = props.row?.base.bands
+  return billingBands(props.provider, { ...inherited, ...draft.value }, model.value, {
+    standard: inherited?.ultrafast ? inherited.standard : undefined,
+    long_standard: inherited?.long_ultrafast ? inherited.long_standard : undefined,
+    ...draft.value,
+  })
+})
 const base = computed(() => speedMultiplier.value
-  ? billingBands(props.provider, { ...props.row?.base.bands, ...draft.value })[selectedBand.value]
+  ? projectedBands.value[selectedBand.value]
   : props.row?.base.bands[selectedBand.value])
 const current = computed(() => speedMultiplier.value ? undefined : draft.value[selectedBand.value])
 const bps = computed(() => parseMultiplier(multiplier.value))
@@ -45,6 +53,8 @@ const bandOptions = computed(() => bands
   .filter((band) => {
     if (props.row?.base.bands.image)
       return ['standard', 'image'].includes(band.value)
+    if (props.provider === 'openai' && model.value === 'gpt-6.3-astra' && band.value.endsWith('ultrafast'))
+      return !!projectedBands.value[band.value]
     if (props.provider === 'xai')
       return !['flex', 'long_flex', 'ultrafast', 'long_ultrafast', 'image'].includes(band.value)
     if (props.provider === 'antigravity')

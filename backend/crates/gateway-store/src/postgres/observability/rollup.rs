@@ -42,16 +42,22 @@ impl PgUsageRollupRepository {
             else {
                 break;
             };
-            let dirty: Option<DateTime<Utc>> = sqlx::query_scalar("select bucket_start from usage_hourly_dirty where bucket_start < $1 order by bucket_start limit 1 for update skip locked")
-                .bind(cutoff).fetch_optional(&mut *tx).await.map_err(|_| postgres_unavailable("lock dirty usage hour"))?;
+            // Consume only the exact marker we could lock. When the initial
+            // backfill cursor meets a busy marker, the writer keeps its replay.
+            let dirty: Option<DateTime<Utc>> = sqlx::query_scalar(
+                "delete from usage_hourly_dirty
+                  where bucket_start = (select bucket_start from usage_hourly_dirty
+                                        where bucket_start < $1 order by bucket_start
+                                        limit 1 for update skip locked)
+                  returning bucket_start",
+            )
+            .bind(cutoff)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|_| postgres_unavailable("consume dirty usage hour"))?;
             let Some(hour) = dirty.or((cursor < cutoff).then_some(cursor)) else {
                 break;
             };
-            sqlx::query("delete from usage_hourly_dirty where bucket_start = $1")
-                .bind(hour)
-                .execute(&mut *tx)
-                .await
-                .map_err(|_| postgres_unavailable("consume dirty usage hour"))?;
             sqlx::query(
                 "insert into usage_hourly_covered(bucket_start) values ($1) on conflict do nothing",
             )

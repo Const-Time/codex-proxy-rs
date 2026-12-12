@@ -123,6 +123,7 @@ pub struct AccountGroupListQuery {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountGroupPolicy {
+    pub dispatch_hours: gateway_core::account::AccountDispatchHours,
     pub model_access: AccountModelAccess,
     pub fast_mode: FastMode,
     pub allow_image_generation: bool,
@@ -132,6 +133,7 @@ pub struct AccountGroupPolicy {
 impl Default for AccountGroupPolicy {
     fn default() -> Self {
         Self {
+            dispatch_hours: Default::default(),
             model_access: AccountModelAccess::default(),
             fast_mode: FastMode::Default,
             allow_image_generation: true,
@@ -142,6 +144,7 @@ impl Default for AccountGroupPolicy {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AccountGroupPolicyPatch {
+    pub dispatch_hours: Option<gateway_core::account::AccountDispatchHours>,
     pub model_access: Option<AccountModelAccess>,
     pub fast_mode: Option<FastMode>,
     pub allow_image_generation: Option<bool>,

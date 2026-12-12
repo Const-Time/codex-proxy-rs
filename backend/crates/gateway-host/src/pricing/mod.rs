@@ -168,6 +168,16 @@ fn model_price(provider: &str, model: &Value) -> Option<ModelPriceOverride> {
         {
             continue;
         }
+        // LiteLLM 只在同一档位音频输入与文本同价时才能复用文本价格。
+        // 缺失或无法解析的费率不能视作相同。
+        if provider == "openai"
+            && let Some(suffix) = key.strip_prefix("input_cost_per_audio_token")
+            && known_extra_suffix(suffix, threshold)
+            && per_token_price(fields.get(key)?)?
+                == per_token_price(model.get(format!("input_cost_per_token{suffix}"))?)?
+        {
+            continue;
+        }
         if key.contains("cost")
             && (key.contains("audio") || key.contains("reasoning") || key.contains("image"))
         {

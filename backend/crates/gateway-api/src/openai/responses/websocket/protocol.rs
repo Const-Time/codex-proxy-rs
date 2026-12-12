@@ -214,6 +214,7 @@ pub(super) fn error_event(
     message: &str,
     param: Option<&str>,
     request_id: Option<&str>,
+    retry_after: Option<u64>,
 ) -> String {
     let mut error = Map::new();
     error.insert("type".to_owned(), Value::String(error_type.to_owned()));
@@ -232,6 +233,12 @@ pub(super) fn error_event(
             Value::String(request_id.to_owned()),
         );
     }
+    if let Some(delay) = retry_after {
+        event.insert(
+            "headers".to_owned(),
+            serde_json::json!({"retry-after":delay.to_string()}),
+        );
+    }
     let event = Value::Object(event);
     crate::openai::error::capacity_error_for_client(&event)
         .unwrap_or(event)
@@ -244,6 +251,7 @@ pub(super) fn connection_limit_event() -> String {
         "invalid_request_error",
         "websocket_connection_limit_reached",
         "Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue.",
+        None,
         None,
         None,
     )

@@ -51,6 +51,7 @@ pub(super) struct MappedProviderFailure {
     pub(super) error: ProviderError,
     pub(super) websocket_transport_retryable: bool,
     pub(super) account_failure: Option<CodexAccountFailure>,
+    model_rate_limit: Option<std::time::SystemTime>,
     /// 原始上游错误描述，仅在凭据错误状态下持久化。
     pub(super) error_message: Option<String>,
     pub(super) cyber_policy_failure: bool,
@@ -66,6 +67,7 @@ impl MappedProviderFailure {
             error,
             websocket_transport_retryable: false,
             account_failure: None,
+            model_rate_limit: None,
             error_message: None,
             cyber_policy_failure: false,
             set_cookie_headers: Vec::new(),
@@ -182,6 +184,7 @@ impl ReplayBoundary {
 }
 
 pub(super) struct OpenAiFailureContext<'a> {
+    pub(super) upstream_model: Option<&'a UpstreamModelId>,
     pub(super) client: &'a CodexBackendClient,
     pub(super) selector: &'a CodexCredentialSelector,
     pub(super) quota: &'a Arc<CodexCredentialQuotaService>,
@@ -381,9 +384,9 @@ pub(super) async fn apply_failure(
     if needs_authoritative_quota_refresh {
         schedule_authoritative_quota_refresh_after_failure(context.quota, account);
     }
-    if failure.capture_response_cookies
-        && !failure.set_cookie_headers.is_empty()
-        && let Err(error) = context
+    let mut revision = account.revision();
+    if failure.capture_response_cookies && !failure.set_cookie_headers.is_empty() {
+        match context
             .selector
             .capture_response_cookies(
                 account,
@@ -391,13 +394,29 @@ pub(super) async fn apply_failure(
                 &failure.set_cookie_headers,
             )
             .await
+        {
+            Ok(outcome) => {
+                if let Some(next) = outcome
+                    .credential_revision
+                    .and_then(|next| gateway_core::account::CredentialRevision::new(next).ok())
+                {
+                    revision = next;
+                }
+            }
+            Err(error) => {
+                tracing::warn!(account_id=%account.id(),credential_revision=revision.get(),error=%error,"Failed to persist OpenAI response cookies")
+            }
+        }
+    }
+    // A turn rejection stays terminal for this request. Only later requests for
+    // the same physical model should skip the affected account.
+    if let (Some(until), Some(model)) = (failure.model_rate_limit, context.upstream_model)
+        && let Err(error) = context
+            .quota
+            .record_turn_limit(account, revision, model, until)
+            .await
     {
-        tracing::warn!(
-            account_id = %account.id(),
-            credential_revision = account.revision().get(),
-            error = %error,
-            "Failed to persist OpenAI response cookies"
-        );
+        tracing::warn!(account_id=%account.id(),error=%error,"Failed to persist OpenAI turn cooldown");
     }
 }
 
@@ -1398,6 +1417,16 @@ pub(super) fn map_upstream_failure(
     MappedProviderFailure {
         error,
         websocket_transport_retryable: false,
+        model_rate_limit: (category == CodexFailureCategory::TurnRateLimited).then(|| {
+            let now = std::time::SystemTime::now();
+            now.checked_add(
+                failure
+                    .retry_after_seconds
+                    .map(Duration::from_secs)
+                    .unwrap_or(crate::credential::DEFAULT_RATE_LIMIT_COOLDOWN),
+            )
+            .unwrap_or(now)
+        }),
         account_failure: account_failure(
             category,
             failure.retry_after_seconds,

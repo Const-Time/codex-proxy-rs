@@ -1,4 +1,4 @@
-import type { AccountModelAccess } from './accounts'
+import type { AccountDispatchHours, AccountModelAccess } from './accounts'
 import type { MultiplierScope } from './pricing'
 import request from '../request'
 
@@ -28,6 +28,7 @@ export interface AccountGroupUsage {
 export type GroupFastMode = 'default' | 'disabled' | 'enabled' | 'ultrafast'
 
 export interface AccountGroupPolicy {
+  dispatchHours: AccountDispatchHours
   modelAccess: AccountModelAccess
   fastMode: GroupFastMode
   allowImageGeneration: boolean

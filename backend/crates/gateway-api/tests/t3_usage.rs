@@ -435,6 +435,7 @@ async fn fixture() -> AdminTestFixture {
         last_error_message: None,
     };
     *fixture.account.lock().unwrap() = Some(AccountPageItem {
+        model_cooldowns: Default::default(),
         account: AccountRecord {
             dispatch_hours: Default::default(),
             quota_usage_limits: Default::default(),

@@ -238,6 +238,19 @@ impl CodexCredentialRepository {
         CodexCredentialCodec::decode_complete(&loaded.credential).map_err(Into::into)
     }
 
+    /// Only for mutations of the Cookie jar on the loaded credential.
+    pub(super) async fn compare_and_swap_cookies(
+        &self,
+        account: &ProviderAccount,
+        data: CodexCredentialData,
+    ) -> Result<gateway_core::account::SessionDataRevision, CredentialRepositoryError> {
+        let credential = CodexCredentialCodec::encode_complete(data)?;
+        self.store
+            .compare_and_swap_session_data(account, credential)
+            .await?
+            .ok_or(CredentialRepositoryError::RevisionConflict)
+    }
+
     pub async fn compare_and_swap_data(
         &self,
         account: &ProviderAccount,

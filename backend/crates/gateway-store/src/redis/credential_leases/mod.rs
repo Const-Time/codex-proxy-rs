@@ -604,6 +604,7 @@ impl RedisProviderLeaseCoordinator {
                 Ok((
                     account,
                     AccountRuntimeSignals {
+                        recent_requests: 0,
                         in_flight: signal.in_flight,
                         last_started_at: signal.last_started_at.map(Into::into),
                         quota_reset_at: None,

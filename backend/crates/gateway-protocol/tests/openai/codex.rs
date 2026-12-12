@@ -182,7 +182,9 @@ fn codex_semantics_should_use_protocol_context_before_body_metadata() {
     let body = object(body);
     let context = Map::from_iter([(
         "turn_metadata".to_owned(),
-        json!("{\"request_kind\":\"compaction\",\"subagent_kind\":\"compact\"}"),
+        json!(
+            r#"{"request_kind":"compaction","subagent_kind":"compact","reasoning_effort":"persistent"}"#
+        ),
     )]);
 
     let semantics = codex_responses_request_semantics(&body, &context);
@@ -195,36 +197,52 @@ fn codex_semantics_should_use_protocol_context_before_body_metadata() {
 }
 
 #[test]
-fn codex_semantics_should_detect_ultra_preset_from_proactive_multi_agent() {
-    let mut body = object(json!({
-        "model": "gpt-test",
-        "reasoning": {"effort": "max"},
-        "input": [
-            {
-                "type": "message",
+fn codex_preset_is_independent_of_the_wire_effort_and_previous_turn() {
+    for (selected, update, expected_effort, preset) in [
+        (
+            "persistent",
+            Some("disabled"),
+            "disabled",
+            Some("persistent"),
+        ),
+        ("ultra", Some("xhigh"), "xhigh", Some("ultra")),
+        ("ultra", None, "max", Some("ultra")),
+        ("high", Some("high"), "high", None),
+        ("future", None, "max", None),
+    ] {
+        let input = update
+            .map(|effort| json!({"type":"configuration_update","reasoning":{"effort":effort}}));
+        let body = object(json!({
+            "previous_response_id": "resp_previous",
+            "reasoning": {"effort": "medium"},
+            "input": input.as_slice(),
+            "client_metadata": {
+                "x-codex-turn-metadata": json!({"reasoning_effort": selected}).to_string()
+            }
+        }));
+        let semantics =
+            codex_responses_request_semantics_with_turn_metadata(&body, None, Some("max"));
+        assert_eq!(semantics.reasoning_effort.as_deref(), Some(expected_effort));
+        assert_eq!(semantics.reasoning_preset, preset, "{selected}");
+    }
+}
+
+#[test]
+fn wire_effort_and_old_instructions_do_not_imply_a_preset() {
+    for effort in ["disabled", "xhigh", "max"] {
+        let body = object(json!({
+            "reasoning": {"effort": effort},
+            "input": [{
                 "role": "developer",
                 "content": [{
                     "type": "input_text",
                     "text": "<multi_agent_mode>Proactive multi-agent delegation is active.</multi_agent_mode>"
                 }]
-            }
-        ]
-    }));
-
-    let semantics = codex_responses_request_semantics(&body, &Map::new());
-
-    assert_eq!(semantics.reasoning_effort.as_deref(), Some("max"));
-    assert_eq!(semantics.reasoning_preset, Some("ultra"));
-    assert!(!semantics.compact);
-
-    for (effort, expected_preset) in [("high", None), ("max", Some("ultra"))] {
-        body["input"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"type":"configuration_update","reasoning":{"effort":effort}}));
+            }]
+        }));
         let semantics = codex_responses_request_semantics(&body, &Map::new());
         assert_eq!(semantics.reasoning_effort.as_deref(), Some(effort));
-        assert_eq!(semantics.reasoning_preset, expected_preset);
+        assert_eq!(semantics.reasoning_preset, None);
     }
 }
 

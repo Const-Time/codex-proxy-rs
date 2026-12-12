@@ -1,12 +1,12 @@
 //! Chat 请求到 Responses 的直接字段与内容映射
 
-use std::collections::{HashSet, VecDeque};
+use std::{collections::HashMap, ops::Range};
 
 use serde_json::{Map, Value, json};
 
 use crate::chat_completions::{
     ChatError as RequestDecodeError,
-    request::{block_text, empty_history_content, empty_history_part},
+    request::{block_text, empty_history_content, empty_history_part, serialized_tool_images},
 };
 
 /// 将已验证的 Chat 正文直接转换为 Responses 请求
@@ -217,8 +217,9 @@ fn messages(value: Value) -> Result<Vec<Value>, RequestDecodeError> {
         });
     }
     let mut input = Vec::with_capacity(messages.len());
-    let mut pending_calls = VecDeque::new();
-    let mut custom_calls = HashSet::new();
+    let mut pending_calls = HashMap::new();
+    let mut completed_calls = std::collections::HashSet::new();
+    let mut current_batch = 0..0;
     for (index, value) in messages.into_iter().enumerate() {
         let path = format!("messages[{index}]");
         let mut message = object(value, &path)?;
@@ -249,13 +250,18 @@ fn messages(value: Value) -> Result<Vec<Value>, RequestDecodeError> {
             }
         }
         if role == "tool" {
-            let mut item =
-                tool_output_identity(&message, &mut pending_calls, &input, &custom_calls)
-                    .ok_or_else(|| RequestDecodeError::MissingField {
-                        field: format!("{path}.tool_call_id"),
-                    })?;
+            let Some(mut item) = tool_output_identity(
+                &message,
+                &mut pending_calls,
+                &mut current_batch,
+                &input,
+                &mut completed_calls,
+            ) else {
+                continue;
+            };
             let content_path = format!("{path}.content");
             let content = required(&mut message, "content", &content_path)?;
+            let content = serialized_tool_images(&content).unwrap_or(content);
             item["output"] = if content.is_string() {
                 content
             } else {
@@ -276,8 +282,9 @@ fn messages(value: Value) -> Result<Vec<Value>, RequestDecodeError> {
         let refusal = optional(&mut message, "refusal").filter(|v| v != "");
         let content =
             optional(&mut message, "content").filter(|v| !empty_history_content(&role, v));
-        if content.is_some() || refusal.is_some() || !calls.is_empty() {
-            pending_calls.clear();
+        if content.is_none() && refusal.is_none() && calls.is_empty() {
+            // 空占位不结束当前匿名结果批次。
+            continue;
         }
         let is_assistant = role == "assistant";
         let mut parts = content
@@ -297,14 +304,16 @@ fn messages(value: Value) -> Result<Vec<Value>, RequestDecodeError> {
             }
             input.push(item);
         }
+        current_batch = input.len()..input.len() + calls.len();
         for call in calls {
-            let id = string(&call["call_id"], &format!("{path}.tool_calls.id"), false)?;
-            if call["type"] == "custom_tool_call" {
-                custom_calls.insert(id.to_owned());
-            } else {
-                custom_calls.remove(id);
+            if let Some(id) = call["call_id"].as_str() {
+                completed_calls.remove(id);
+                // 同一个 ID 同时有多个未完成调用时，结果无法安全归属
+                pending_calls
+                    .entry(id.to_owned())
+                    .and_modify(|index| *index = None)
+                    .or_insert(Some(input.len()));
             }
-            pending_calls.push_back(input.len());
             input.push(call);
         }
     }
@@ -318,33 +327,38 @@ fn messages(value: Value) -> Result<Vec<Value>, RequestDecodeError> {
 
 fn tool_output_identity(
     message: &Map<String, Value>,
-    pending_calls: &mut VecDeque<usize>,
+    pending_calls: &mut HashMap<String, Option<usize>>,
+    current_batch: &mut Range<usize>,
     input: &[Value],
-    custom_calls: &HashSet<String>,
+    completed_calls: &mut std::collections::HashSet<String>,
 ) -> Option<Value> {
     let call_id = message.get("tool_call_id").and_then(Value::as_str);
     // 具名独立输出有自己的身份，不占用当前批次的调用
     if call_id.is_none() && message.get("name").is_some_and(Value::is_string) {
         return Some(json!({"type": "function_call_output"}));
     }
-    let id = match call_id {
-        Some(id) => {
-            if let Some(position) = pending_calls
-                .iter()
-                .position(|&i| input[i]["call_id"] == id)
-            {
-                pending_calls.remove(position);
-            }
-            id
-        }
-        None => input[pending_calls.pop_front()?]["call_id"].as_str()?,
+    // 显式 ID 可以跨消息配对，匿名结果只消费紧邻批次中尚未配对的调用
+    let id = call_id.or_else(|| {
+        current_batch.find_map(|index| {
+            let id = input[index]["call_id"].as_str()?;
+            (pending_calls.get(id) == Some(&Some(index))).then_some(id)
+        })
+    })?;
+    // 本地支持只携带显式结果的续接历史。已消费或重复的调用不能再配对。
+    if !completed_calls.insert(id.to_owned()) {
+        return None;
+    }
+    let Some(pending) = pending_calls.remove(id) else {
+        return Some(json!({"type":"function_call_output","call_id":id}));
     };
-    let kind = if custom_calls.contains(id) {
+    let index = pending?;
+    let call = &input[index];
+    let kind = if call["type"] == "custom_tool_call" {
         "custom_tool_call_output"
     } else {
         "function_call_output"
     };
-    Some(json!({"type": kind, "call_id": id}))
+    Some(json!({"type": kind, "call_id": call["call_id"]}))
 }
 
 fn content_parts(

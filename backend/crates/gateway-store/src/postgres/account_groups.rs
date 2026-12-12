@@ -516,6 +516,7 @@ impl AccountGroupStore for PgAccountGroupRepository {
                 "fast_mode".to_owned(),
                 "allow_image_generation".to_owned(),
                 "allow_subagents".to_owned(),
+                "dispatch_hours".to_owned(),
             ],
         );
         let revision = self
@@ -565,6 +566,7 @@ impl AccountGroupStore for PgAccountGroupRepository {
                     "allow_image_generation",
                 ),
                 (command.policy.allow_subagents.is_some(), "allow_subagents"),
+                (command.policy.dispatch_hours.is_some(), "dispatch_hours"),
             ]
             .into_iter()
             .filter(|(changed, _)| *changed)
@@ -580,7 +582,8 @@ impl AccountGroupStore for PgAccountGroupRepository {
                      model_access_json = coalesce($8, model_access_json),
                      fast_mode = coalesce($9, fast_mode),
                      allow_image_generation = coalesce($10, allow_image_generation),
-                     allow_subagents = coalesce($11, allow_subagents)
+                     allow_subagents = coalesce($11, allow_subagents),
+                     dispatch_hours = coalesce($12, dispatch_hours)
                  where id = $1",
                     )
                     .bind(command.id.as_str())
@@ -594,6 +597,7 @@ impl AccountGroupStore for PgAccountGroupRepository {
                     .bind(command.policy.fast_mode.map(FastMode::as_str))
                     .bind(command.policy.allow_image_generation)
                     .bind(command.policy.allow_subagents)
+                    .bind(command.policy.dispatch_hours.as_ref().map(sqlx::types::Json))
                     .execute(&mut **transaction)
                     .await
                     .map_err(|error| map_group_write_error(error, command.id.as_str()))?;
@@ -675,20 +679,20 @@ impl AccountGroupStore for PgAccountGroupRepository {
                     .fetch_all(&mut **transaction)
                     .await
                     .map_err(|_| unavailable("delete account group client keys"))?;
-                    for key_id in deleted_keys {
-                        append_admin_audit_event_in_transaction(
-                            transaction,
+                    let audits = deleted_keys
+                        .into_iter()
+                        .map(|key_id| {
                             mutation_audit(
                                 &context,
                                 "delete",
                                 "client_api_key",
                                 &key_id,
                                 Vec::new(),
-                            ),
-                            revision,
-                        )
+                            )
+                        })
+                        .collect();
+                    super::append_admin_audit_events_in_transaction(transaction, audits, revision)
                         .await?;
-                    }
 
                     let result = sqlx::query("delete from account_groups where id = $1")
                         .bind(group_id)
@@ -709,7 +713,7 @@ impl AccountGroupStore for PgAccountGroupRepository {
 
 fn group_select() -> QueryBuilder<Postgres> {
     QueryBuilder::new(
-        "select g.id, g.name, g.model_access_json, g.fast_mode, g.allow_image_generation, g.allow_subagents,
+        "select g.id, g.name, g.model_access_json, g.fast_mode, g.allow_image_generation, g.allow_subagents, g.dispatch_hours,
                 g.model_multipliers, g.daily_limit_usd::text, g.weekly_limit_usd::text, g.description, g.color, g.enabled, g.created_at, g.updated_at,
                 coalesce(members.member_count, 0)::bigint as member_count,
                 coalesce(keys.client_key_count, 0)::bigint as client_key_count,
@@ -794,6 +798,12 @@ pub(super) fn group_policy_from_row(
 ) -> StoreResult<AccountGroupPolicy> {
     let invalid_policy = || invalid("invalid stored account group policy");
     Ok(AccountGroupPolicy {
+        dispatch_hours: row
+            .try_get::<sqlx::types::Json<gateway_core::account::AccountDispatchHours>, _>(
+                "dispatch_hours",
+            )
+            .map_err(|_| invalid_policy())?
+            .0,
         model_access: row
             .try_get::<sqlx::types::Json<AccountModelAccess>, _>("model_access_json")
             .map_err(|_| invalid_policy())?
@@ -1058,9 +1068,9 @@ async fn insert_group(
     sqlx::query(
         "insert into account_groups
          (id, name, description, color, enabled, created_at, updated_at, daily_limit_usd, weekly_limit_usd, model_multipliers,
-          model_access_json, fast_mode, allow_image_generation, allow_subagents)
+          model_access_json, fast_mode, allow_image_generation, allow_subagents, dispatch_hours)
          values ($1, $2, $3, $4, true, now(), now(), $5::text::numeric, $6::text::numeric, $7,
-                 $8, $9, $10, $11)",
+                 $8, $9, $10, $11, $12)",
     )
     .bind(command.id.as_str())
     .bind(&command.name)
@@ -1073,6 +1083,7 @@ async fn insert_group(
     .bind(command.policy.fast_mode.as_str())
     .bind(command.policy.allow_image_generation)
     .bind(command.policy.allow_subagents)
+    .bind(sqlx::types::Json(&command.policy.dispatch_hours))
     .execute(&mut **transaction)
     .await
     .map_err(|error| map_group_write_error(error, command.id.as_str()))?;

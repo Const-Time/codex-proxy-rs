@@ -2,6 +2,24 @@
 
 use super::*;
 
+pub(crate) fn recent_request_worker(
+    recent_requests: gateway_core::engine::RecentRequestPersistence,
+) -> StoreResult<WorkerContribution> {
+    let id = WorkerId::try_new(WorkerKind::OpsFlush, "redis_account_load")
+        .map_err(worker_definition_error)?;
+    let restart = DaemonRestartPolicy::try_new(Duration::from_secs(1), Duration::from_secs(60))
+        .map_err(worker_definition_error)?;
+    let registration = WorkerRegistration::try_new(
+        id,
+        WorkerRunnable::Daemon {
+            restart,
+            task: Box::new(recent_requests),
+        },
+    )
+    .map_err(worker_definition_error)?;
+    Ok(WorkerContribution::Registration(registration))
+}
+
 pub(crate) fn store_worker_contributions(
     execution: Arc<postgres::PgExecutionStore>,
     execution_writer: postgres::ExecutionObservationWriter<postgres::PgExecutionStore>,

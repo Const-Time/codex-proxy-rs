@@ -322,6 +322,7 @@ impl Provider for SchedulingProvider {
                     None,
                 ),
                 signals: AccountRuntimeSignals {
+                    recent_requests: 0,
                     in_flight: u32::from(matches!(self.mode, "busy" | "busy_pick")),
                     last_started_at: None,
                     quota_reset_at: None,

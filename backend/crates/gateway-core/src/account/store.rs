@@ -1,15 +1,27 @@
 //! Provider 账号持久化端口。
 
+use super::RecentRequestSnapshot;
 use async_trait::async_trait;
+use futures::future::BoxFuture;
+
+/// 快照存储只供启动与后台任务使用，数据面不依赖此端口
+pub trait RecentRequestStore: Send + Sync {
+    fn load(&self) -> BoxFuture<'_, Result<Option<RecentRequestSnapshot>, StoreError>>;
+    fn save<'a>(
+        &'a self,
+        snapshot: &'a RecentRequestSnapshot,
+        ttl: std::time::Duration,
+    ) -> BoxFuture<'a, Result<(), StoreError>>;
+}
 
 use crate::error::StoreError;
 use crate::identity::ProviderKind;
 
 use super::{
     AccountStateChange, CredentialCasOutcome, CredentialCasUpdate, CredentialRevision,
-    LoadedCredential, NewProviderAccount, ProviderAccount, ProviderAccountId,
+    LoadedCredential, NewProviderAccount, PlaintextCredential, ProviderAccount, ProviderAccountId,
     ProviderAccountUpdate, ProviderRefreshQuery, QuotaAccessChange, QuotaObservation,
-    QuotaObservationTouch, QuotaWriteOutcome,
+    QuotaObservationTouch, QuotaObservationVersion, QuotaWriteOutcome,
 };
 
 /// 一个账号最后成功的目录观测；正文由 Provider 解释，归属不能按相同正文合并
@@ -20,6 +32,13 @@ pub struct AccountCatalogObservation {
     pub plan: Option<String>,
     pub etag: Option<String>,
     pub observed_at: std::time::SystemTime,
+}
+
+/// 存储提交会话数据后返回的真实版本与写回时的套餐匹配结果
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionDataRevision {
+    pub revision: CredentialRevision,
+    pub same_plan: bool,
 }
 
 /// 批量恢复时每份不同的正文只传输、解析一次
@@ -99,10 +118,36 @@ pub trait ProviderAccountStore: Send + Sync {
         update: CredentialCasUpdate,
     ) -> Result<CredentialCasOutcome, StoreError>;
 
+    /// 仅写回同一凭据的会话数据，不改账号资料和续期计划；同套餐的已确认目录随 CAS 结转
+    async fn compare_and_swap_session_data(
+        &self,
+        _account: &ProviderAccount,
+        _credential: PlaintextCredential,
+    ) -> Result<Option<SessionDataRevision>, StoreError> {
+        Err(StoreError::new(crate::error::StoreErrorKind::Unavailable))
+    }
+
     async fn get_quotas(
         &self,
         accounts: &[ProviderAccountId],
     ) -> Result<Vec<QuotaObservation>, StoreError>;
+
+    /// 读取当前额度版本，周期任务可复用未变更的窗口计划。
+    async fn get_quota_versions(
+        &self,
+        accounts: &[ProviderAccountId],
+    ) -> Result<Vec<QuotaObservationVersion>, StoreError> {
+        Ok(self
+            .get_quotas(accounts)
+            .await?
+            .into_iter()
+            .map(|quota| QuotaObservationVersion {
+                account_id: quota.account_id,
+                credential_revision: quota.expected_revision,
+                observed_at: quota.observed_at,
+            })
+            .collect())
+    }
 
     async fn compare_and_swap_quota(
         &self,

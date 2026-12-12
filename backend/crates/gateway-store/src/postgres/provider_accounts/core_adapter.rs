@@ -1,6 +1,30 @@
 //! Core `ProviderAccountStore` 端口适配与 core 投影映射。
 
 use super::*;
+use gateway_core::account::{QuotaObservationVersion, SessionDataRevision};
+
+fn quota_version_from_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<QuotaObservationVersion, CoreStoreError> {
+    let account_id = row
+        .try_get::<String, _>("id")
+        .map_err(|_| CoreStoreError::new(CoreStoreErrorKind::InvalidData))?;
+    let revision = row
+        .try_get::<i64, _>("credential_revision")
+        .ok()
+        .and_then(|value| u64::try_from(value).ok())
+        .and_then(|value| CoreCredentialRevision::new(value).ok())
+        .ok_or_else(|| CoreStoreError::new(CoreStoreErrorKind::InvalidData))?;
+    let observed_at = row
+        .try_get::<DateTime<Utc>, _>("quota_observed_at")
+        .map_err(|_| CoreStoreError::new(CoreStoreErrorKind::InvalidData))?;
+    Ok(QuotaObservationVersion {
+        account_id: CoreProviderAccountId::new(account_id)
+            .map_err(|_| CoreStoreError::new(CoreStoreErrorKind::InvalidData))?,
+        credential_revision: revision,
+        observed_at: observed_at.into(),
+    })
+}
 
 fn loaded_credential_from_record(
     record: ProviderAccountRecord,
@@ -275,6 +299,75 @@ impl ProviderAccountStore for PgProviderAccountRepository {
         }
     }
 
+    async fn compare_and_swap_session_data(
+        &self,
+        account: &CoreProviderAccount,
+        credential: PlaintextCredential,
+    ) -> Result<Option<SessionDataRevision>, CoreStoreError> {
+        let credential = JsonObject::try_from_value(
+            "provider_credentials_json",
+            serde_json::Value::Object(credential.into_inner()),
+            CREDENTIALS_MAX_BYTES,
+        )
+        .map_err(core_store_error)?;
+        let previous = to_i64(account.revision().get()).map_err(core_store_error)?;
+        let unavailable = |_| CoreStoreError::new(CoreStoreErrorKind::Unavailable);
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        let changed: Option<(i64, bool)> = sqlx::query_as(
+            "update provider_accounts set provider_credentials_json=$3,
+                 credential_revision=credential_revision+1,
+                 updated_at=greatest(now(),updated_at)
+             where id=$1 and credential_revision=$2 and provider_kind=$5
+             returning credential_revision, plan_type is not distinct from $4",
+        )
+        .bind(account.id().as_str())
+        .bind(previous)
+        .bind(credential.as_value())
+        .bind(account.plan_type())
+        .bind(account.provider().as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        let Some((next, same_plan)) = changed else {
+            tx.rollback().await.map_err(unavailable)?;
+            return Ok(None);
+        };
+        if same_plan {
+            // 先锁账号，再读取可能在等锁期间提交的目录，不重写正文、观测时间或 ETag
+            sqlx::query("update provider_account_model_catalogs set credential_revision=$3
+                where account_id=$1 and credential_revision=$2 and plan_type is not distinct from $4")
+                .bind(account.id().as_str()).bind(previous).bind(next).bind(account.plan_type()).execute(&mut *tx).await.map_err(unavailable)?;
+        }
+        tx.commit().await.map_err(unavailable)?;
+        Ok(Some(SessionDataRevision {
+            revision: CoreCredentialRevision::new(to_u64(next).map_err(core_store_error)?)
+                .map_err(|_| CoreStoreError::new(CoreStoreErrorKind::InvalidData))?,
+            same_plan,
+        }))
+    }
+
+    async fn get_quota_versions(
+        &self,
+        accounts: &[CoreProviderAccountId],
+    ) -> Result<Vec<QuotaObservationVersion>, CoreStoreError> {
+        if accounts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids = accounts
+            .iter()
+            .map(CoreProviderAccountId::as_str)
+            .collect::<Vec<_>>();
+        let rows = sqlx::query(
+            "select id, credential_revision, quota_observed_at from provider_accounts
+             where id = any($1) and quota_observed_at is not null",
+        )
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|_| CoreStoreError::new(CoreStoreErrorKind::Unavailable))?;
+        rows.iter().map(quota_version_from_row).collect()
+    }
+
     async fn get_quotas(
         &self,
         accounts: &[CoreProviderAccountId],
@@ -298,34 +391,22 @@ impl ProviderAccountStore for PgProviderAccountRepository {
         .map_err(|_| CoreStoreError::new(CoreStoreErrorKind::Unavailable))?;
         rows.into_iter()
             .map(|row| {
-                let account_id = row
-                    .try_get::<String, _>("id")
-                    .map_err(|_| CoreStoreError::new(CoreStoreErrorKind::InvalidData))?;
-                let revision = row
-                    .try_get::<i64, _>("credential_revision")
-                    .ok()
-                    .and_then(|value| u64::try_from(value).ok())
-                    .and_then(|value| CoreCredentialRevision::new(value).ok())
-                    .ok_or_else(|| CoreStoreError::new(CoreStoreErrorKind::InvalidData))?;
+                let version = quota_version_from_row(&row)?;
                 let quota = row
                     .try_get::<Option<serde_json::Value>, _>("provider_quota_json")
                     .map_err(|_| CoreStoreError::new(CoreStoreErrorKind::InvalidData))?
                     .and_then(|value| value.as_object().cloned())
                     .map(OpaqueProviderData::new)
                     .unwrap_or_else(|| OpaqueProviderData::new(serde_json::Map::new()));
-                let observed_at = row
-                    .try_get::<DateTime<Utc>, _>("quota_observed_at")
-                    .map_err(|_| CoreStoreError::new(CoreStoreErrorKind::InvalidData))?;
                 let state = quota_state_from_row(&row).map_err(core_store_error)?;
                 Ok(QuotaObservation {
                     plan_type: row
                         .try_get("plan_type")
                         .map_err(|_| CoreStoreError::new(CoreStoreErrorKind::InvalidData))?,
-                    account_id: CoreProviderAccountId::new(account_id)
-                        .map_err(|_| CoreStoreError::new(CoreStoreErrorKind::InvalidData))?,
-                    expected_revision: revision,
+                    account_id: version.account_id,
+                    expected_revision: version.credential_revision,
                     quota,
-                    observed_at: observed_at.into(),
+                    observed_at: version.observed_at,
                     state,
                 })
             })

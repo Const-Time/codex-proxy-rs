@@ -71,7 +71,24 @@ impl AccountRuntimeStore for RedisAdminAccountRuntimeStore {
                     .map(|signal| (signal.resource_id, u64::from(signal.in_flight)))
                     .collect()
             });
+        let mut model_cooldowns = BTreeMap::new();
+        for chunk in account_ids.chunks(32) {
+            let reads = join_all(
+                chunk
+                    .iter()
+                    .map(|id| self.cooldowns.read_model_cooldowns(id)),
+            )
+            .await;
+            for (id, models) in chunk.iter().zip(reads) {
+                let models =
+                    models.map_err(|error| crate::admin_store_error("account runtime", error))?;
+                if !models.is_empty() {
+                    model_cooldowns.insert(id.clone(), models);
+                }
+            }
+        }
         Ok(AccountRuntimeSnapshot {
+            model_cooldowns,
             rate_limited_until,
             in_flight,
         })

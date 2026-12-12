@@ -204,21 +204,6 @@ export function usageUserAgent(record: { userAgent?: string | null }) {
   return record.userAgent || '—'
 }
 
-export function usageReasoningEffort(record: UsageCommonRecord) {
-  const reasoningEffort = record.reasoningEffort || '—'
-  if (usageIsSubagent(record))
-    return reasoningEffort
-  return record.reasoningPreset || reasoningEffort
-}
-
-export function usageIsSubagent(record: UsageCommonRecord) {
-  return Boolean(record.subagentKind)
-}
-
-export function usageIsReview(record: UsageCommonRecord) {
-  return record.subagentKind === 'review'
-}
-
 export function usageIsCompact(record: UsageCommonRecord) {
   return record.compact === true
 }

@@ -54,7 +54,7 @@ use snapshot::{
     scheduling_signals_from_snapshot,
 };
 
-const DEFAULT_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(60);
+pub(crate) const DEFAULT_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(60);
 pub(crate) const QUOTA_SCHEDULING_TTL: Duration = Duration::from_secs(10 * 60);
 const QUOTA_HYDRATION_FAILURE_TTL: Duration = Duration::from_secs(5);
 const PERIODIC_QUOTA_REFRESH_RETRY_INTERVAL: Duration = Duration::from_secs(30 * 60);
@@ -1101,6 +1101,53 @@ impl CodexCredentialQuotaService {
                 detail: error.to_string(),
             })?;
         Ok(())
+    }
+
+    pub(crate) async fn record_turn_limit(
+        &self,
+        account: &ProviderAccount,
+        revision: CredentialRevision,
+        model: &gateway_core::routing::UpstreamModelId,
+        until: SystemTime,
+    ) -> Result<(), gateway_core::provider_ports::ProviderStoreError> {
+        use gateway_core::provider_ports::{ProviderCooldownScope, ProviderScopedCooldown};
+        let scoped = ProviderScopedCooldown::new(
+            account.id().clone(),
+            revision,
+            ProviderCooldownScope::upstream_model(model.clone()),
+            until,
+        )
+        .with_rate_limited_until(Some(until));
+        self.cooldowns.put_scoped_if_later(scoped).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn model_limits(
+        &self,
+        accounts: &[ProviderAccount],
+        model: Option<&str>,
+    ) -> BTreeMap<ProviderAccountId, SystemTime> {
+        let Some(model) = model.and_then(|id| gateway_core::routing::UpstreamModelId::new(id).ok())
+        else {
+            return BTreeMap::new();
+        };
+        let scope = gateway_core::provider_ports::ProviderCooldownScope::upstream_model(model);
+        let ids: Vec<_> = accounts.iter().map(|a| a.id().clone()).collect();
+        let results = self.cooldowns.read_scoped_many(&ids, &scope).await;
+        let now = SystemTime::now();
+        accounts
+            .iter()
+            .zip(results)
+            .filter_map(|(account, result)| {
+                let entry = result.ok()??;
+                let until = entry.rate_limited_until()?;
+                (entry.account_id() == account.id()
+                    && entry.scope() == &scope
+                    && entry.credential_revision() == account.revision()
+                    && until > now)
+                    .then(|| (account.id().clone(), until))
+            })
+            .collect()
     }
 
     pub(crate) async fn rate_limits(

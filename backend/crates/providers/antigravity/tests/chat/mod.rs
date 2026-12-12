@@ -1,3 +1,4 @@
+mod replay;
 use gateway_core::{
     account::{AccountSelectionPolicy, RotationStrategy},
     engine::{AccountAttemptContext, AttemptContext, ModelRequestId, RequestAttemptContext},

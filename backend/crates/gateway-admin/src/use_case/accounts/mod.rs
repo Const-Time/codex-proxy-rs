@@ -549,6 +549,7 @@ impl DefaultAccountsService {
                 Some(&quota),
             ),
             projection: stored.projection,
+            model_cooldowns: stored.model_cooldowns,
             usage,
             account: stored.account,
             quota,
@@ -639,6 +640,7 @@ impl AccountsService for DefaultAccountsService {
                     usage,
                     account: item.account,
                     projection: item.projection,
+                    model_cooldowns: item.model_cooldowns,
                     quota,
                 }
             })
@@ -659,27 +661,38 @@ impl AccountsService for DefaultAccountsService {
         if account_ids.is_empty() || account_ids.len() > 200 {
             return Err(AdminError::invalid("账号导出数量必须在 1 到 200 之间"));
         }
-        let exported_ids = account_ids.clone();
-        let mut grouped = BTreeMap::<ProviderKind, Vec<ProviderAccountId>>::new();
-        for account_id in account_ids {
-            let account = self.load_account(&account_id).await?;
-            grouped
-                .entry(account.account.provider_kind)
-                .or_default()
-                .push(account_id);
-        }
-        if grouped.values().any(|ids| {
-            let unique = ids.iter().collect::<std::collections::BTreeSet<_>>();
-            unique.len() != ids.len()
-        }) {
+        if account_ids
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            != account_ids.len()
+        {
             return Err(AdminError::invalid("账号导出列表包含重复 ID"));
         }
-        let mut documents = Vec::with_capacity(grouped.len());
-        for (provider_kind, ids) in grouped {
+        let mut scopes = self
+            .accounts
+            .credential_export_scopes(&account_ids)
+            .await
+            .map_err(|error| map_store_error(error, "provider account export"))?;
+        let mut grouped = BTreeMap::new();
+        for id in &account_ids {
+            let scope = scopes
+                .remove(id.as_str())
+                .ok_or_else(|| AdminError::not_found("服务商账号不存在"))?;
             let provider = self
                 .providers
-                .require(&provider_kind)
+                .require(&scope.provider_kind)
                 .map_err(|error| map_provider_error(error, "provider account export"))?;
+            if !provider.supports_credential_export(&scope.authentication_kind) {
+                return Err(AdminError::invalid("所选账号的认证方式不支持导出"));
+            }
+            let (_, accounts) = grouped
+                .entry(scope.provider_kind)
+                .or_insert_with(|| (provider, Vec::new()));
+            accounts.push((id.clone(), scope.authentication_kind));
+        }
+        let mut documents = Vec::with_capacity(grouped.len());
+        for (provider_kind, (provider, ids)) in grouped {
             let credentials = self
                 .accounts
                 .load_credentials_for_export(&provider_kind, &ids)
@@ -693,7 +706,7 @@ impl AccountsService for DefaultAccountsService {
             );
         }
         self.accounts
-            .record_credential_export(&exported_ids, context)
+            .record_credential_export(&account_ids, context)
             .await
             .map_err(|error| map_store_error(error, "provider account export audit"))?;
         Ok(AccountExportBundle {

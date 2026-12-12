@@ -227,16 +227,28 @@ impl Environment {
         assert!(self.store_writers.is_none());
         let cancellation = gateway_core::lifecycle::CancellationToken::new();
         let mut tasks = tokio::task::JoinSet::new();
+        let mut expected = std::collections::BTreeSet::from([
+            "postgres",
+            "postgres_client_key_usage",
+            "redis_admission",
+            "redis_account_leases",
+            "redis_account_load",
+        ]);
         for contribution in self.store.take_worker_contributions() {
             if let WorkerContribution::Registration(registration) = contribution
                 && let WorkerRunnable::Daemon { task, .. } = registration.runnable
             {
                 assert_eq!(registration.id.kind(), WorkerKind::OpsFlush);
+                assert!(
+                    expected.remove(registration.id.owner()),
+                    "duplicate or unexpected writer {}",
+                    registration.id
+                );
                 let cancellation = cancellation.clone();
                 tasks.spawn(async move { task.run(cancellation).await.unwrap() });
             }
         }
-        assert_eq!(tasks.len(), 4);
+        assert!(expected.is_empty(), "missing Store writers {expected:?}");
         self.store_writers = Some(StoreWriters {
             cancellation,
             tasks,

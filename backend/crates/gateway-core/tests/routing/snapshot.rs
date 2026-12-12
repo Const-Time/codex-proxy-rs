@@ -661,6 +661,17 @@ fn standalone_genai_group_search_requires_one_group_to_allow_variant_and_target(
             let grouped = plan("group", &operation).unwrap();
             assert!(grouped.candidates()[0].uses_dedicated_web_search());
             assert_eq!(grouped.candidates()[0].upstream_model(), Some(&search));
+            // Only the group covering both physical models can keep this route
+            // eligible at lease time or supply its Fast tier.
+            let routed = grouped.candidates()[0].account_scope();
+            assert_eq!(
+                routed.directory().account(&account).unwrap().group_ids(),
+                &BTreeSet::from([first.clone()])
+            );
+            assert_eq!(
+                routed.fast_mode_for_account(&account, "search"),
+                Some(FastMode::Ultrafast)
+            );
         } else {
             assert_eq!(
                 plan("group", &operation).unwrap_err(),

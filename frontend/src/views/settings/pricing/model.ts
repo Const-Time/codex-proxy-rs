@@ -37,13 +37,21 @@ export function fixedSpeedMultiplier(provider: string, band: PriceBand): number 
 }
 // Display projection of the OpenAI billing policy. Stored source prices remain
 // intact; only Standard prices determine our fixed speed premiums.
-export function billingBands(provider: string, source: ModelPricing['bands']): ModelPricing['bands'] {
+export function billingBands(
+  provider: string,
+  source: ModelPricing['bands'],
+  model = '',
+  external: ModelPricing['bands'] = {},
+): ModelPricing['bands'] {
   const result = { ...source }
   if (provider !== 'openai' || source.image)
     return result
   for (const band of ['fast', 'ultrafast', 'long_fast', 'long_ultrafast'] as const) {
-    const standard = source[band.startsWith('long_') ? 'long_standard' : 'standard']
+    const standardBand = band.startsWith('long_') ? 'long_standard' : 'standard'
+    const standard = source[standardBand]
     delete result[band]
+    if (model === 'gpt-6.3-astra' && band.endsWith('ultrafast') && !external[standardBand])
+      continue
     if (standard) {
       const bps = fixedSpeedMultiplier(provider, band)! * 10_000
       result[band] = {
@@ -61,7 +69,8 @@ export function pricingRows(catalog: PricingCatalog, provider: string): PricingR
   const synced = catalog.synced[provider] ?? {}
   const custom = catalog.overrides[provider] ?? {}
   return [...new Set([...Object.keys(defaults), ...Object.keys(synced), ...Object.keys(custom)])].sort().map((model) => {
-    const base: ModelPricing = { multiplierBps: 10_000, bands: billingBands(provider, { ...defaults[model]?.bands, ...synced[model]?.bands }) }
+    const syncedBands = synced[model]?.bands ?? {}
+    const base: ModelPricing = { multiplierBps: 10_000, bands: billingBands(provider, { ...defaults[model]?.bands, ...syncedBands }, model, syncedBands) }
     const override = custom[model]
     return {
       model,
@@ -69,7 +78,7 @@ export function pricingRows(catalog: PricingCatalog, provider: string): PricingR
       base,
       custom: override,
       source: override ? 'custom' : synced[model] ? 'synced' : 'builtin',
-      effective: { multiplierBps: override?.multiplierBps ?? 10_000, multiplierScope: override?.multiplierScope ?? 'all', bands: billingBands(provider, { ...base.bands, ...override?.bands }) },
+      effective: { multiplierBps: override?.multiplierBps ?? 10_000, multiplierScope: override?.multiplierScope ?? 'all', bands: billingBands(provider, { ...base.bands, ...override?.bands }, model, { ...syncedBands, ...override?.bands }) },
     }
   })
 }

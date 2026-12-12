@@ -311,6 +311,7 @@ watch(showBatchEditModal, (open) => {
                 :error-reason="row.errorReason"
                 :error-message="row.errorMessage"
                 :rate-limited-until="row.quota.rateLimitedUntil"
+                :model-rate-limits="row.quota.modelRateLimits"
                 :next-refresh-at="row.nextRefreshAt"
               />
             </template>

@@ -1206,6 +1206,7 @@ async fn group_policy_persists_and_partial_updates_preserve_omitted_fields() {
     let groups = PgAccountGroupRepository::new(db.pool.clone());
     let id = group_id(MIXED_GROUP);
     let policy = AccountGroupPolicy {
+        dispatch_hours:serde_json::from_value(serde_json::json!({"enabled":true,"timeZone":"Asia/Shanghai","windows":[{"start":"22:00","end":"04:00"}]})).unwrap(),
         model_access: AccountModelAccess::new(
             AccountModelAccessMode::Denylist,
             vec!["blocked-model".into()],

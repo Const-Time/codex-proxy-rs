@@ -337,3 +337,146 @@ async fn cooldown_batch_preserves_order_across_batch_boundaries() {
     }
     assert!(repository.read_many(&[]).await.is_empty());
 }
+
+fn runtime_store(
+    repository: &RedisCredentialCooldownRepository,
+    connection: ConnectionManager,
+    namespace: &str,
+) -> gateway_store::redis::RedisAdminAccountRuntimeStore {
+    gateway_store::redis::RedisAdminAccountRuntimeStore::new(
+        repository.clone(),
+        gateway_store::redis::RedisCredentialLeaseRepository::new(connection, namespace).unwrap(),
+    )
+}
+#[tokio::test]
+async fn model_cooldowns_are_visible_in_runtime_without_blocking_the_entire_account() {
+    use gateway_admin::ports::store::AccountRuntimeStore as _;
+    let Some((repository, connection, namespace)) = repository().await else {
+        return;
+    };
+    let runtime = runtime_store(&repository, connection, &namespace);
+    let id = ProviderAccountId::new("acct_model_limit").unwrap();
+    let revision = CredentialRevision::new(1).unwrap();
+    let models = ["gpt-5.4", "gpt-5.5"].map(|model| {
+        ProviderCooldownScope::upstream_model(
+            gateway_core::routing::UpstreamModelId::new(model).unwrap(),
+        )
+    });
+    let until: SystemTime = millisecond_precision(Utc::now() + Duration::seconds(60)).into();
+    // 不支持的模型仍影响选号，但不能让目录误报限流；两种期限可重叠
+    let unsupported_until = until + std::time::Duration::from_secs(1800);
+    repository
+        .put_scoped_if_later(ProviderScopedCooldown::new(
+            id.clone(),
+            revision,
+            models[0].clone(),
+            unsupported_until,
+        ))
+        .await
+        .unwrap();
+    assert!(
+        runtime
+            .active_rate_limits()
+            .await
+            .unwrap()
+            .model_cooldowns
+            .is_empty()
+    );
+    for scope in &models {
+        repository
+            .put_scoped_if_later(
+                ProviderScopedCooldown::new(id.clone(), revision, scope.clone(), until)
+                    .with_rate_limited_until(Some(until)),
+            )
+            .await
+            .unwrap();
+    }
+    repository.clear(&id, revision).await.unwrap();
+    let snapshot = runtime.active_rate_limits().await.unwrap();
+    assert!(snapshot.rate_limited_until.is_empty());
+    assert_eq!(snapshot.model_cooldowns[id.as_str()].len(), 2);
+    assert!(
+        snapshot.model_cooldowns[id.as_str()]
+            .iter()
+            .all(|model| model.until() == until)
+    );
+    assert_eq!(
+        repository
+            .read_scoped(&id, &models[0])
+            .await
+            .unwrap()
+            .unwrap()
+            .until(),
+        unsupported_until
+    );
+    let scoped = runtime.account_runtime(&[id.to_string()]).await.unwrap();
+    assert_eq!(scoped.model_cooldowns, snapshot.model_cooldowns);
+    repository
+        .clear_scoped(&id, &models[0], revision)
+        .await
+        .unwrap();
+    let snapshot = runtime.active_rate_limits().await.unwrap();
+    assert_eq!(snapshot.model_cooldowns[id.as_str()].len(), 1);
+    assert_eq!(snapshot.model_cooldowns[id.as_str()][0].scope(), &models[1]);
+    repository
+        .delete_account_cooldowns(id.as_str())
+        .await
+        .unwrap();
+    assert!(
+        runtime
+            .active_rate_limits()
+            .await
+            .unwrap()
+            .model_cooldowns
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn expired_model_cooldown_disappears_from_the_directory_even_during_redis_grace() {
+    use gateway_admin::ports::store::AccountRuntimeStore as _;
+    let Some((repository, mut connection, namespace)) = repository().await else {
+        return;
+    };
+    let runtime = runtime_store(&repository, connection.clone(), &namespace);
+    let id = ProviderAccountId::new("acct_model_expired").unwrap();
+    let until = (Utc::now() + Duration::minutes(1)).into();
+    repository
+        .put_scoped_if_later(
+            ProviderScopedCooldown::new(
+                id.clone(),
+                CredentialRevision::new(1).unwrap(),
+                ProviderCooldownScope::upstream_model(
+                    gateway_core::routing::UpstreamModelId::new("gpt-5.4").unwrap(),
+                ),
+                until,
+            )
+            .with_rate_limited_until(Some(until)),
+        )
+        .await
+        .unwrap();
+    let key = namespace_keys(&mut connection, &namespace)
+        .await
+        .into_iter()
+        .find(|key| key.contains(":cooldown:model:"))
+        .unwrap();
+    redis::cmd("HSET")
+        .arg(key)
+        .arg("until_ms")
+        .arg(Utc::now().timestamp_millis() - 1000)
+        .query_async::<i64>(&mut connection)
+        .await
+        .unwrap();
+    assert!(
+        runtime
+            .active_rate_limits()
+            .await
+            .unwrap()
+            .model_cooldowns
+            .is_empty()
+    );
+    repository
+        .delete_account_cooldowns(id.as_str())
+        .await
+        .unwrap();
+}

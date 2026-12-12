@@ -13,6 +13,7 @@ import BaseSelect from '@/components/base/BaseSelect.vue'
 import BaseSwitch from '@/components/base/BaseSwitch.vue'
 import BaseTextarea from '@/components/base/BaseTextarea.vue'
 import MultiplierScopeSelect from '@/components/MultiplierScopeSelect.vue'
+import AccountDispatchHoursField from '@/views/accounts/components/AccountDispatchHoursField.vue'
 import AccountModelAccessField from '@/views/accounts/components/AccountModelAccessField.vue'
 import { useGroupModelOptions } from '../composables/useGroupModelOptions'
 import { ACCOUNT_GROUP_COLOR_PRESETS } from '../constants'
@@ -61,6 +62,10 @@ const fastModeOptions = [
           :disabled="saving"
         />
       </BaseFormItem>
+      <AccountDispatchHoursField v-model="form.dispatchHours" :disabled="saving" />
+      <p v-if="form.dispatchHours.enabled" class="m-0 text-cp-xs text-cp-text-secondary">
+        账号和分组都在允许时段内才会分配请求。密钥绑定多个分组时，只从当前可用且允许该模型的分组选择账号。
+      </p>
       <AccountModelAccessField v-model="form.modelAccess" :model-options="modelOptions" :model-options-loading="loadingModels" :disabled="saving" />
       <BaseFormItem label="Fast 模式">
         <BaseSelect v-model="form.fastMode" :options="fastModeOptions" :disabled="saving" />

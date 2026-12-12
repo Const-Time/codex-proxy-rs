@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { AccountErrorReason, AccountStatus } from '@/api'
+import type { AccountErrorReason, AccountModelRateLimit, AccountStatus } from '@/api'
 import { computed } from 'vue'
 
 import BasePopover from '@/components/base/BasePopover.vue'
@@ -13,6 +13,7 @@ const props = withDefaults(
     errorReason?: AccountErrorReason | null
     errorMessage?: string | null
     rateLimitedUntil?: string | null
+    modelRateLimits?: AccountModelRateLimit[]
     nextRefreshAt?: string | null
     variant?: 'inline' | 'pill'
   }>(),
@@ -20,6 +21,7 @@ const props = withDefaults(
     errorReason: null,
     errorMessage: null,
     rateLimitedUntil: null,
+    modelRateLimits: () => [],
     nextRefreshAt: null,
     variant: 'inline',
   },
@@ -32,6 +34,7 @@ const presentation = computed(() =>
     errorReason: props.errorReason,
     errorMessage: props.errorMessage,
     rateLimitedUntil: props.rateLimitedUntil,
+    modelRateLimits: props.modelRateLimits,
     nextRefreshAt: props.nextRefreshAt,
     now: now.value.getTime(),
   }),
@@ -107,6 +110,19 @@ const presentation = computed(() =>
             {{ presentation.rateLimitRecovery }}
           </span>
         </div>
+
+        <BaseScrollbar v-if="presentation.modelRateLimits.length" max-height="148px">
+          <ul class="m-0 grid list-none gap-1.5 p-0">
+            <li
+              v-for="limit in presentation.modelRateLimits"
+              :key="limit.model"
+              class="grid gap-0.5 rounded-cp bg-cp-fill-quaternary px-3 py-2"
+            >
+              <span class="break-all font-mono font-emphasis text-cp-text">{{ limit.model }}</span>
+              <span class="text-cp-xs tabular-nums text-cp-text-tertiary">{{ limit.untilDisplay }} 恢复</span>
+            </li>
+          </ul>
+        </BaseScrollbar>
 
         <div
           v-if="presentation.nextRefreshDisplay"

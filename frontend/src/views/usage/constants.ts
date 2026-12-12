@@ -44,7 +44,7 @@ export const opsErrorColumns = defineTableColumns<OpsErrorRow>([
   { key: 'accountId', label: '账号', kind: 'identity', size: 'xl', emptyText: '未知账号' },
   { key: 'provider', label: '平台/类型', kind: 'custom', size: 'sm' },
   { key: 'model', label: '模型', kind: 'custom', size: 'lg', emptyText: '未记录模型' },
-  { key: 'reasoningEffort', label: '推理强度', kind: 'mono', size: 'md' },
+  { key: 'reasoningEffort', label: '推理强度', kind: 'status', size: 'lg' },
   { key: 'upstreamSendState', label: '发送状态', kind: 'custom', size: 'lg', defaultHidden: true },
   { key: 'route', label: '端点', kind: 'mono', size: 'xl', defaultHidden: true },
   { key: 'requestId', label: '请求 ID', kind: 'mono', size: '2xl', defaultHidden: true },

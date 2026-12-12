@@ -1,5 +1,8 @@
 //! Codex 账号 entitlement 的进程内快照，以及账号级 Redis 模型目录 cache。
 
+mod cookies;
+use cookies::CatalogPublication;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry};
 use std::fmt;
 use std::sync::{Arc, Mutex, RwLock};
@@ -55,6 +58,13 @@ pub struct CodexCatalogScope(ProviderCatalogScope);
 impl CodexCatalogScope {
     /// 从账号已验证的套餐事实构造目录作用域。
     pub fn for_account(account: &ProviderAccount) -> Result<Self, CodexCredentialCatalogError> {
+        Self::at_revision(account, account.revision())
+    }
+
+    fn at_revision(
+        account: &ProviderAccount,
+        revision: gateway_core::account::CredentialRevision,
+    ) -> Result<Self, CodexCredentialCatalogError> {
         use sha2::{Digest, Sha256};
         let mut digest = Sha256::new();
         digest.update(account.id().as_str());
@@ -69,7 +79,7 @@ impl CodexCatalogScope {
         ProviderCatalogScope::new(format!(
             "account:{}:{}",
             hex::encode(digest.finalize()),
-            account.revision().get()
+            revision.get()
         ))
         .map(Self)
         .map_err(|_| CodexCredentialCatalogError::InvalidCredentialData)
@@ -233,6 +243,9 @@ struct CatalogEtagState {
 struct CatalogCacheState {
     revision: u64,
     generation: u64,
+    cookie_updates: BTreeMap<CodexCatalogScope, tokio::sync::watch::Receiver<()>>,
+    active_publications: usize,
+    cookie_moves: Vec<(CodexCatalogScope, CodexCatalogScope)>,
     snapshot: Option<CodexCredentialCatalogSnapshot>,
 }
 
@@ -300,8 +313,12 @@ impl CodexCredentialCatalogService {
         scope: &FrozenAccountScope,
         _client_version: &str,
     ) -> ClientCatalogResult {
-        let snapshot = self.restored_snapshot().await?;
+        self.restored_snapshot().await?;
         let mut accounts = self.repository.list_for_provider().await?;
+        self.wait_for_cookies(&accounts).await?;
+        let snapshot = self
+            .cached()?
+            .ok_or(CodexCredentialCatalogError::NoEligibleCredential)?;
         accounts.retain(|a| scope.allows(a.id()) && eligible_catalog_account(a, SystemTime::now()));
         accounts.sort_by(|a, b| a.id().cmp(b.id()));
         let mut selected = BTreeMap::new();
@@ -485,8 +502,7 @@ impl CodexCredentialCatalogService {
         &self,
         account: &ProviderAccount,
     ) -> Result<CodexAccountCatalog, CodexCredentialCatalogError> {
-        let scope = CodexCatalogScope::for_account(account)?;
-        if let Some(catalog) = self.read_cached_catalog(&scope).await? {
+        if let Some(catalog) = self.read_account_catalog(account).await? {
             return Ok(catalog);
         }
         self.fetch_and_cache_account_catalog(account).await
@@ -528,14 +544,14 @@ impl CodexCredentialCatalogService {
         account: &ProviderAccount,
     ) -> Result<CodexAccountCatalog, CodexCredentialCatalogError> {
         let _refresh = self.refresh_lock.lock().await;
-        let mut snapshot = match self.restored_snapshot().await {
-            Ok(snapshot) => snapshot,
-            Err(CodexCredentialCatalogError::NoEligibleCredential) => {
-                snapshot_from_scopes(BTreeMap::new())
-            }
+        match self.restored_snapshot().await {
+            Ok(_) | Err(CodexCredentialCatalogError::NoEligibleCredential) => {}
             Err(error) => return Err(error),
-        };
+        }
         let revision = self.cache_revision()?;
+        let mut snapshot = self
+            .cached()?
+            .unwrap_or_else(|| snapshot_from_scopes(BTreeMap::new()));
         let scope = CodexCatalogScope::for_account(account)?;
         let client = CodexBackendClient::new(
             self.http.clone(),
@@ -580,6 +596,7 @@ impl CodexCredentialCatalogService {
         account: &ProviderAccount,
     ) -> Result<Option<CodexAccountCatalog>, CodexCredentialCatalogError> {
         let scope = CodexCatalogScope::for_account(account)?;
+        self.wait_for_cookies(std::slice::from_ref(account)).await?;
         if let Ok(Some(catalog)) = self.read_cached_catalog(&scope).await {
             return Ok(Some(catalog));
         }
@@ -743,8 +760,9 @@ impl CodexCredentialCatalogService {
         &self,
         force: bool,
     ) -> Result<FetchedCatalog, CodexCredentialCatalogError> {
-        let previous = self.cached()?;
         let accounts = self.repository.list_for_provider().await?;
+        self.wait_for_cookies(&accounts).await?;
+        let previous = self.cached()?;
         let mut groups: Vec<_> = catalog_candidates_by_scope(accounts)?.into_iter().collect();
         groups.sort_by(|(_, left), (_, right)| left.id().cmp(right.id()));
         let client = CodexBackendClient::new(
@@ -1161,25 +1179,21 @@ impl CodexCredentialCatalogService {
         Ok(())
     }
 
-    fn cache_revision(&self) -> Result<u64, CodexCredentialCatalogError> {
-        self.cache
-            .read()
-            .map(|cache| cache.revision)
-            .map_err(|_| CodexCredentialCatalogError::Cache)
-    }
-
     fn commit_catalog(
         &self,
-        expected_cache_revision: u64,
+        publication: CatalogPublication<'_>,
         fetched: FetchedCatalog,
     ) -> Result<CodexCredentialCatalogSnapshot, CodexCredentialCatalogError> {
-        let snapshot = fetched.snapshot;
+        let mut snapshot = fetched.snapshot;
         let mut cache = self
             .cache
             .write()
             .map_err(|_| CodexCredentialCatalogError::Cache)?;
-        if cache.revision != expected_cache_revision {
+        if cache.revision != publication.revision {
             return Err(CodexCredentialCatalogError::ConcurrentUpdate);
+        }
+        for (old, next) in &cache.cookie_moves[publication.start..] {
+            snapshot.transfer_cookies(old, next);
         }
         let changed = cache
             .snapshot

@@ -18,6 +18,8 @@ mod native_continuation;
 mod oauth_pending;
 mod provider_session_affinity;
 mod provider_session_exclusion;
+mod recent_requests;
+pub use recent_requests::RedisRecentRequestRepository;
 mod runtime_change;
 pub(crate) mod worker_lease;
 

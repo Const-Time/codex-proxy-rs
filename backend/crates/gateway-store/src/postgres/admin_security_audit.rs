@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{Executor, PgPool, Postgres, QueryBuilder, Transaction};
 
 use crate::{Revision, StoreError, StoreResult, postgres_unavailable, require_nonempty};
 
@@ -145,61 +145,69 @@ impl AdminSecurityAuditRepository for PgAdminSecurityAuditRepository {
     }
 
     async fn append_admin_audit_event(&self, event: AdminAuditEvent) -> StoreResult<()> {
-        event.validate()?;
-        sqlx::query(
-            "insert into admin_audit_events (
-               id, actor_kind, actor_admin_user_id, actor_ref, admin_request_id,
-               action, entity_kind, entity_ref, config_revision, changed_fields, created_at
-             ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
-        )
-        .bind(event.id)
-        .bind(event.actor_kind.as_str())
-        .bind(event.actor_admin_user_id)
-        .bind(event.actor_ref)
-        .bind(event.admin_request_id)
-        .bind(event.action)
-        .bind(event.entity_kind)
-        .bind(event.entity_ref)
-        .bind(event.config_revision)
-        .bind(event.changed_fields)
-        .bind(event.created_at)
-        .execute(&self.pool)
-        .await
-        .map_err(|_| postgres_unavailable("append admin audit event"))?;
-        Ok(())
+        insert_admin_audit_events(&self.pool, &[event]).await
     }
 }
 
 pub(crate) async fn append_admin_audit_event_in_transaction(
     transaction: &mut Transaction<'_, Postgres>,
-    mut event: AdminAuditEvent,
+    event: AdminAuditEvent,
     revision: Revision,
 ) -> StoreResult<()> {
-    event.config_revision = Some(
-        i64::try_from(revision.get())
-            .map_err(|_| invalid("config revision exceeds PostgreSQL bigint"))?,
-    );
-    event.validate()?;
-    sqlx::query(
+    append_admin_audit_events_in_transaction(transaction, vec![event], revision).await
+}
+
+pub(crate) async fn append_admin_audit_events_in_transaction(
+    transaction: &mut Transaction<'_, Postgres>,
+    mut events: Vec<AdminAuditEvent>,
+    revision: Revision,
+) -> StoreResult<()> {
+    let revision = i64::try_from(revision.get())
+        .map_err(|_| invalid("config revision exceeds PostgreSQL bigint"))?;
+    for event in &mut events {
+        event.config_revision = Some(revision);
+    }
+    // Group deletion can cascade to more keys than fit in one bind set.
+    for chunk in events.chunks(1000) {
+        insert_admin_audit_events(&mut **transaction, chunk).await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn insert_admin_audit_events<'e>(
+    executor: impl Executor<'e, Database = Postgres>,
+    events: &[AdminAuditEvent],
+) -> StoreResult<()> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    for event in events {
+        event.validate()?;
+    }
+    let mut sql = QueryBuilder::<Postgres>::new(
         "insert into admin_audit_events (
-           id, actor_kind, actor_admin_user_id, actor_ref, admin_request_id,
-           action, entity_kind, entity_ref, config_revision, changed_fields, created_at
-         ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
-    )
-    .bind(event.id)
-    .bind(event.actor_kind.as_str())
-    .bind(event.actor_admin_user_id)
-    .bind(event.actor_ref)
-    .bind(event.admin_request_id)
-    .bind(event.action)
-    .bind(event.entity_kind)
-    .bind(event.entity_ref)
-    .bind(event.config_revision)
-    .bind(event.changed_fields)
-    .bind(event.created_at)
-    .execute(&mut **transaction)
-    .await
-    .map_err(|_| postgres_unavailable("append admin audit event in transaction"))?;
+            id, actor_kind, actor_admin_user_id, actor_ref, admin_request_id,
+            action, entity_kind, entity_ref, config_revision, changed_fields, created_at
+         ) ",
+    );
+    sql.push_values(events, |mut row, event| {
+        row.push_bind(&event.id)
+            .push_bind(event.actor_kind.as_str())
+            .push_bind(&event.actor_admin_user_id)
+            .push_bind(&event.actor_ref)
+            .push_bind(&event.admin_request_id)
+            .push_bind(&event.action)
+            .push_bind(&event.entity_kind)
+            .push_bind(&event.entity_ref)
+            .push_bind(event.config_revision)
+            .push_bind(&event.changed_fields)
+            .push_bind(event.created_at);
+    });
+    sql.build()
+        .persistent(events.len() == 1)
+        .execute(executor)
+        .await
+        .map_err(|_| postgres_unavailable("append admin audit event"))?;
     Ok(())
 }
 

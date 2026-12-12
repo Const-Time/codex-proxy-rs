@@ -331,6 +331,7 @@ pub struct AccountGroupRefView {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountQuotaView {
+    pub model_rate_limits: Vec<AccountModelRateLimitView>,
     pub refreshed_at_display: String,
     pub limit_reached: bool,
     /// 429 临时限流（Redis 冷却）到期时间展示；非限流中为 `null`。
@@ -1019,4 +1020,12 @@ impl From<gateway_admin::model::reset_credit_automation::ResetCreditAutomationSt
             last_result: status.last_result,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountModelRateLimitView {
+    pub model: String,
+    pub until: String,
+    pub until_display: String,
 }

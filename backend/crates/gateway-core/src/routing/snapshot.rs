@@ -112,6 +112,7 @@ impl SnapshotClientPolicyFacts {
 /// Store 读取到的账号分组事实。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotAccountGroupFacts {
+    dispatch_hours: crate::account::AccountDispatchHours,
     model_access: AccountModelAccess,
     fast_mode: FastMode,
     allow_image_generation: bool,
@@ -128,11 +129,18 @@ impl SnapshotAccountGroupFacts {
             id,
             name,
             enabled,
+            dispatch_hours: Default::default(),
             model_access: AccountModelAccess::all(),
             fast_mode: FastMode::Default,
             allow_image_generation: true,
             allow_subagents: true,
         }
+    }
+
+    #[must_use]
+    pub fn with_dispatch_hours(mut self, hours: crate::account::AccountDispatchHours) -> Self {
+        self.dispatch_hours = hours;
+        self
     }
 
     #[must_use]
@@ -484,6 +492,11 @@ async fn compile_runtime_snapshot(
         .filter(|group| group.enabled && group.model_access.mode() != AccountModelAccessMode::All)
         .map(|group| (group.id.clone(), std::mem::take(&mut group.model_access)))
         .collect();
+    let group_dispatch_hours = groups
+        .values_mut()
+        .filter(|group| group.enabled && group.dispatch_hours.enabled())
+        .map(|group| (group.id.clone(), std::mem::take(&mut group.dispatch_hours)))
+        .collect();
     let group_fast_modes = groups
         .values()
         .filter(|group| group.enabled)
@@ -492,7 +505,8 @@ async fn compile_runtime_snapshot(
     let account_directory = Arc::new(
         RuntimeAccountDirectory::new(accounts)
             .with_group_model_access(group_model_access)
-            .with_group_fast_modes(group_fast_modes),
+            .with_group_fast_modes(group_fast_modes)
+            .with_group_dispatch_hours(group_dispatch_hours),
     );
 
     let compiled = facts
@@ -1283,7 +1297,7 @@ impl RuntimeSnapshot {
                     targets,
                     &BTreeSet::new(),
                     None,
-                    |account, target| {
+                    |account, target, groups| {
                         let routed = self.search_source_models(provider, account, None, group);
                         let original = self.search_source_models(
                             provider,
@@ -1291,16 +1305,18 @@ impl RuntimeSnapshot {
                             original_search_model.as_deref(),
                             original_search_group,
                         );
-                        routed.iter().any(|routed| {
-                            original.iter().any(|original| {
+                        let mut matched = false;
+                        for routed in &routed {
+                            for original in &original {
                                 let models = [Some(target.as_str()), *routed, *original]
                                     .into_iter()
                                     .flatten()
                                     .collect::<Vec<_>>();
                                 group_denied |= account_scope.groups_deny_models(&models);
-                                account_scope.allows_models(account, &models)
-                            })
-                        })
+                                matched |= account_scope.authorize_route(account, &models, groups);
+                            }
+                        }
+                        matched
                     },
                     &mut candidates,
                 );
@@ -1401,7 +1417,7 @@ impl RuntimeSnapshot {
                     search_models,
                     &emulated_features,
                     frozen_reasoning_effort,
-                    |account, target| {
+                    |account, target, groups| {
                         if !self.catalog_account_allows(provider, account, upstream_model.as_str())
                             || original_variant
                                 .is_some_and(|variant| !variant.accounts.contains(account))
@@ -1420,7 +1436,7 @@ impl RuntimeSnapshot {
                         .flatten()
                         .collect::<Vec<_>>();
                         group_denied |= candidate_scope.groups_deny_models(&models);
-                        candidate_scope.allows_models(account, &models)
+                        candidate_scope.authorize_route(account, &models, groups)
                     },
                     &mut candidates,
                 );
@@ -1433,6 +1449,7 @@ impl RuntimeSnapshot {
             if !diagnostic_selects_generation_protocol
                 && (account_scope.is_group_bound() || original_search_model.is_some())
             {
+                let mut eligible_groups = BTreeMap::new();
                 let excluded = candidate_scope
                     .account_ids(provider)
                     .into_iter()
@@ -1441,27 +1458,35 @@ impl RuntimeSnapshot {
                         {
                             return true;
                         }
+                        let groups = eligible_groups.entry(account.clone()).or_default();
                         if original_search_model.is_none() {
-                            return !candidate_scope.allows_model(account, upstream_model.as_str());
-                        }
-                        !self
-                            .search_source_models(
-                                provider,
+                            return !candidate_scope.authorize_route(
                                 account,
-                                original_search_model.as_deref(),
-                                original_search_group,
-                            )
-                            .into_iter()
-                            .any(|original| {
-                                let target = upstream_model.as_str();
-                                let models = [target, original.unwrap_or(target)];
-                                group_denied |= candidate_scope.groups_deny_models(&models);
-                                candidate_scope.allows_models(account, &models)
-                            })
+                                &[upstream_model.as_str()],
+                                groups,
+                            );
+                        }
+                        let mut matched = false;
+                        for original in self.search_source_models(
+                            provider,
+                            account,
+                            original_search_model.as_deref(),
+                            original_search_group,
+                        ) {
+                            let target = upstream_model.as_str();
+                            let models = [target, original.unwrap_or(target)];
+                            group_denied |= candidate_scope.groups_deny_models(&models);
+                            matched |= candidate_scope.authorize_route(account, &models, groups);
+                        }
+                        !matched
                     })
                     .collect();
-                candidate_scope =
-                    Arc::new(candidate_scope.execution_target(Some(provider), None, &excluded));
+                candidate_scope = Arc::new(candidate_scope.execution_target_with_groups(
+                    Some(provider),
+                    None,
+                    &excluded,
+                    Some(&eligible_groups),
+                ));
                 if candidate_scope.account_ids(provider).is_empty() {
                     continue;
                 }
@@ -1574,19 +1599,28 @@ impl RuntimeSnapshot {
         targets: &BTreeMap<ProviderAccountId, UpstreamModelId>,
         emulated_features: &BTreeSet<crate::operation::Feature>,
         frozen_reasoning_effort: Option<String>,
-        mut allows_route: impl FnMut(&ProviderAccountId, &UpstreamModelId) -> bool,
+        mut allows_route: impl FnMut(
+            &ProviderAccountId,
+            &UpstreamModelId,
+            &mut BTreeSet<AccountGroupId>,
+        ) -> bool,
         candidates: &mut Vec<ProviderCandidate>,
     ) {
         // The dedicated search declaration is scoped to this account. A same-name
         // generation model in another account's catalog adds no search conditions.
         let mut by_target = BTreeMap::<_, BTreeSet<_>>::new();
+        let mut eligible_groups = BTreeMap::new();
         for (account, target) in targets {
             if scope
                 .directory()
                 .account(account)
                 .is_some_and(|info| info.provider_kind() == provider)
                 && scope.allows(account)
-                && allows_route(account, target)
+                && allows_route(
+                    account,
+                    target,
+                    eligible_groups.entry(account.clone()).or_default(),
+                )
             {
                 by_target
                     .entry(target.clone())
@@ -1595,11 +1629,25 @@ impl RuntimeSnapshot {
             }
         }
         for (target, accounts) in by_target {
+            let excluded = scope
+                .account_ids(provider)
+                .into_iter()
+                .filter(|id| !accounts.contains(id))
+                .collect();
+            let account_scope = Arc::new(scope.execution_target_with_groups(
+                Some(provider),
+                None,
+                &excluded,
+                Some(&eligible_groups),
+            ));
+            if account_scope.account_ids(provider).is_empty() {
+                continue;
+            }
             candidates.push(ProviderCandidate {
                 dedicated_web_search: true,
                 presentation: None,
                 provider: provider.clone(),
-                account_scope: scoped_model_accounts(scope, provider, &target, &accounts),
+                account_scope,
                 upstream_model: Some(target),
                 emulated_features: emulated_features.clone(),
                 frozen_reasoning_effort: frozen_reasoning_effort.clone(),

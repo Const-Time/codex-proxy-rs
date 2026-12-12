@@ -169,6 +169,32 @@ fn response_create_should_prefer_frame_turn_metadata_over_opening_headers() {
 }
 
 #[test]
+fn codex_preset_tracks_the_current_frame_even_when_the_handshake_selected_ultra() {
+    for (selected, effort, preset) in [
+        ("persistent", "disabled", Some("persistent")),
+        ("high", "high", None),
+    ] {
+        let decoded = decode_response_create_with_turn_header(
+            json!({
+                "type": "response.create",
+                "model": "gpt-6.3-astra",
+                "previous_response_id": "resp_previous",
+                "reasoning": {"effort":"xhigh"},
+                "input": [{"type":"configuration_update","reasoning":{"effort":effort}}],
+                "client_metadata": {
+                    "x-codex-turn-metadata": json!({"reasoning_effort":selected}).to_string()
+                }
+            }),
+            r#"{"reasoning_effort":"ultra"}"#,
+        );
+        let payload = super::generate_operation(&decoded).protocol_payload();
+        let semantics = codex_responses_request_semantics(payload.body(), payload.context());
+        assert_eq!(semantics.reasoning_effort.as_deref(), Some(effort));
+        assert_eq!(semantics.reasoning_preset, preset);
+    }
+}
+
+#[test]
 fn response_create_should_accept_frame_compaction_after_a_turn_opening_header() {
     let decoded = decode_response_create_with_turn_header(
         json!({
@@ -957,6 +983,55 @@ async fn quota_replay_projection_survives_the_downstream_websocket_boundary() {
     assert_eq!(value["headers"]["x-request-id"], "req-quota-upstream");
     assert!(value["headers"].get("retry-after").is_none());
     assert!(value["headers"].get("authorization").is_none());
+    socket.close(None).await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn model_cooldown_wait_is_rounded_up_for_websocket_responses() {
+    let trace = Arc::new(AtomicFailureTrace::default());
+    *trace.initial_error.lock().unwrap() = Some(
+        ProviderError::new(
+            ProviderErrorKind::AccountCapacityUnavailable,
+            UpstreamSendState::NotSent,
+        )
+        .with_retry_after(Duration::from_millis(1001)),
+    );
+    let app = api_router(Arc::new(AtomicFailureExecution {
+        client: authenticated_client("sk_ws_atomic"),
+        trace,
+        response_headers: vec![],
+        fail_before_first_event: false,
+    }))
+    .await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut request = format!("ws://{address}/v1/responses")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert(AUTHORIZATION, "Bearer sk_ws_atomic".parse().unwrap());
+    let (mut socket, _) = connect_async(request).await.unwrap();
+    socket
+        .send(ClientMessage::Text(
+            json!({"type":"response.create","model":"model-a","input":"hello"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let message = tokio::time::timeout(Duration::from_secs(3), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let value: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+    assert_eq!(value["type"], "error");
+    assert_eq!(value["status"], 503);
+    assert_eq!(value["headers"]["retry-after"], "2");
+    assert_eq!(value["error"]["code"], "account_capacity_unavailable");
     socket.close(None).await.unwrap();
     server.abort();
 }

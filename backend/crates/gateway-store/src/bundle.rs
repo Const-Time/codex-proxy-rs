@@ -213,6 +213,16 @@ pub async fn initialize(mut config: StoreConfig) -> StoreResult<StoreBundle> {
     let worker_leader_lease = Arc::new(redis::worker_lease::RedisWorkerLeaderLeasePort::new(
         credential_leases,
     ));
+    let recent_requests = gateway_core::engine::RecentRequestPersistence::new(
+        provider_ports.account_feedback(),
+        Arc::new(redis::RedisRecentRequestRepository::new(
+            redis_connection.clone(),
+            REDIS_NAMESPACE,
+        )?),
+    );
+    if let Err(error) = recent_requests.restore().await {
+        tracing::warn!(%error,"Recent account load snapshot unavailable, starting cold");
+    }
     let health_probes: Vec<Arc<dyn HealthProbe>> = vec![
         budgets.clone(),
         Arc::new(PostgresHealthProbe::new(
@@ -232,6 +242,7 @@ pub async fn initialize(mut config: StoreConfig) -> StoreResult<StoreBundle> {
         budgets,
         Arc::new(postgres::PgUsageRollupRepository::new(pool.clone())),
     )?;
+    worker_contributions.push(crate::workers::recent_request_worker(recent_requests)?);
     worker_contributions.push(crate::workers::lease_cleanup_worker(lease_cleanup)?);
     Ok(StoreBundle {
         plugins: Arc::new(postgres::PgPluginStore::new(pool.clone())),

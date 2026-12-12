@@ -251,6 +251,38 @@ fn decoder_should_preserve_connection_metadata_outside_the_openai_wire_body() {
 }
 
 #[test]
+fn codex_http_preset_uses_current_headers_and_preserves_the_body() {
+    let body = json!({
+        "model": "gpt-6.3-astra",
+        "reasoning": {"effort": "disabled", "context": "all_turns"},
+        "input": "hello",
+        "client_metadata": {
+            "x-codex-turn-metadata": r#"{"reasoning_effort":"ultra"}"#
+        }
+    });
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-codex-turn-metadata",
+        HeaderValue::from_static(r#"{"reasoning_effort":"persistent"}"#),
+    );
+    for (subagent, preset) in [(false, Some("persistent")), (true, None)] {
+        if subagent {
+            headers.insert("x-openai-subagent", HeaderValue::from_static("review"));
+        }
+        let decoded = decode_request_with_headers(body.to_string().as_bytes(), &headers)
+            .expect("request should decode");
+        let wire = openai_wire_body(&decoded);
+        let semantics = gateway_protocol::openai::codex_responses_request_semantics(
+            wire,
+            openai_protocol_context(&decoded),
+        );
+        assert_eq!(wire["reasoning"], body["reasoning"]);
+        assert_eq!(semantics.reasoning_effort.as_deref(), Some("disabled"));
+        assert_eq!(semantics.reasoning_preset, preset);
+    }
+}
+
+#[test]
 fn decoder_should_preserve_ordinary_request_headers_as_opaque_multivalues() {
     let mut headers = HeaderMap::new();
     headers.append(

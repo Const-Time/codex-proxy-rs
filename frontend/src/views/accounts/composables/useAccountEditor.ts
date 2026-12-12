@@ -6,6 +6,7 @@ import { getAccountDetail, updateAccount, updateAccountApiKey } from '@/api'
 import { toast } from '@/components/base/BaseToast'
 import { useAsyncAction } from '@/composables/useAsyncAction'
 import { useRequestState } from '@/composables/useRequestState'
+import { copyDispatchHours, dispatchHoursError } from '../utils/dispatchHours'
 import { accountModelAccessError } from '../utils/modelAccess'
 import { concurrencyLimitInput, parseAccountSchedulingForm } from '../utils/schedulingForm'
 import { apiKeyAccountError, emptyApiKeyAccountForm } from '../utils/upstreamApiKey'
@@ -22,7 +23,7 @@ export function useAccountEditor(options: {
   const schedulingEnabled = shallowRef(true)
   const concurrencyLimit = shallowRef('')
   const weight = shallowRef('1')
-  const dispatchHours = ref<AccountDispatchHours>({ enabled: false, timeZone: 'Asia/Shanghai', windows: [] })
+  const dispatchHours = ref<AccountDispatchHours>(copyDispatchHours())
   const modelAccess = ref<AccountModelAccess | undefined>()
   const proxyMode = shallowRef('preserve')
   const proxyId = shallowRef('')
@@ -70,7 +71,7 @@ export function useAccountEditor(options: {
     schedulingEnabled.value = account.enabled
     concurrencyLimit.value = concurrencyLimitInput(account.concurrencyLimit)
     weight.value = String(account.weight)
-    dispatchHours.value = { ...account.dispatchHours, windows: account.dispatchHours.windows.map(window => ({ ...window })) }
+    dispatchHours.value = copyDispatchHours(account.dispatchHours)
     modelAccess.value = { ...account.modelAccess, models: [...account.modelAccess.models] }
     selectedGroupIds.value = account.groups.map(group => group.id)
     apiKey.value = emptyApiKeyAccountForm()
@@ -95,8 +96,9 @@ export function useAccountEditor(options: {
         return
       }
     }
-    if ((dispatchHours.value.enabled && !dispatchHours.value.windows.length) || dispatchHours.value.windows.some(window => !window.start || !window.end || window.start === window.end)) {
-      toast.warning('请设置有效的调度时段，开始和结束时间不能相同')
+    const hoursError = dispatchHoursError(dispatchHours.value)
+    if (hoursError) {
+      toast.warning(hoursError)
       return
     }
     const modelError = accountModelAccessError(modelAccess.value)

@@ -49,8 +49,32 @@ type CredentialLoadHook = dyn for<'a> Fn(
     + Send
     + Sync;
 
+use tokio::sync::oneshot;
+#[derive(Default)]
+pub(crate) struct StorePause(Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>);
+
+impl StorePause {
+    pub(crate) fn hold(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (signal, reached) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        *self.0.lock().unwrap() = Some((signal, resume));
+        (reached, release)
+    }
+
+    async fn wait(&self) {
+        let pause = self.0.lock().unwrap().take();
+        if let Some((signal, resume)) = pause {
+            signal.send(()).unwrap();
+            resume.await.unwrap();
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct MemoryAccountStore {
+    pub(crate) after_cookie_commit: StorePause,
+    pub(crate) before_catalog_write: StorePause,
+    pub(crate) after_catalog_write: StorePause,
     catalogs: Mutex<
         BTreeMap<ProviderAccountId, (gateway_core::account::AccountCatalogObservation, Vec<u8>)>,
     >,
@@ -262,26 +286,31 @@ impl ProviderAccountStore for MemoryAccountStore {
         observation: &gateway_core::account::AccountCatalogObservation,
         document: &[u8],
     ) -> Result<bool, StoreError> {
-        let accounts = self.accounts.lock().unwrap();
-        if !accounts.get(&observation.account_id).is_some_and(|s| {
-            s.account.revision() == observation.revision
-                && s.account.plan_type() == observation.plan.as_deref()
-        }) {
-            return Ok(false);
-        }
-        let mut catalogs = self.catalogs.lock().unwrap();
-        if catalogs
-            .get(&observation.account_id)
-            .is_some_and(|(old, _)| {
-                old.revision == observation.revision && old.observed_at > observation.observed_at
-            })
+        self.before_catalog_write.wait().await;
         {
-            return Ok(false);
+            let accounts = self.accounts.lock().unwrap();
+            if !accounts.get(&observation.account_id).is_some_and(|s| {
+                s.account.revision() == observation.revision
+                    && s.account.plan_type() == observation.plan.as_deref()
+            }) {
+                return Ok(false);
+            }
+            let mut catalogs = self.catalogs.lock().unwrap();
+            if catalogs
+                .get(&observation.account_id)
+                .is_some_and(|(old, _)| {
+                    old.revision == observation.revision
+                        && old.observed_at > observation.observed_at
+                })
+            {
+                return Ok(false);
+            }
+            catalogs.insert(
+                observation.account_id.clone(),
+                (observation.clone(), document.to_vec()),
+            );
         }
-        catalogs.insert(
-            observation.account_id.clone(),
-            (observation.clone(), document.to_vec()),
-        );
+        self.after_catalog_write.wait().await;
         Ok(true)
     }
 
@@ -487,6 +516,41 @@ impl ProviderAccountStore for MemoryAccountStore {
             stored.state_observed_at = Some(observed_at);
         }
         Ok(CredentialCasOutcome::Updated(next))
+    }
+
+    async fn compare_and_swap_session_data(
+        &self,
+        account: &ProviderAccount,
+        credential: gateway_core::account::PlaintextCredential,
+    ) -> Result<Option<gateway_core::account::SessionDataRevision>, StoreError> {
+        let result = {
+            let mut accounts = self.accounts.lock().unwrap();
+            let Some(stored) = accounts.get_mut(account.id()).filter(|s| {
+                s.account.revision() == account.revision()
+                    && s.account.provider() == account.provider()
+            }) else {
+                return Ok(None);
+            };
+            let next = account.revision().next().unwrap();
+            let same_plan = stored.account.plan_type() == account.plan_type();
+            let mut update = AccountRebuild::preserving(&stored.account);
+            update.revision = next;
+            stored.account = rebuild_account(&stored.account, update);
+            stored.credential = credential;
+            if same_plan
+                && let Some((obs, _)) = self.catalogs.lock().unwrap().get_mut(account.id())
+                && obs.revision == account.revision()
+                && obs.plan.as_deref() == account.plan_type()
+            {
+                obs.revision = next;
+            }
+            gateway_core::account::SessionDataRevision {
+                revision: next,
+                same_plan,
+            }
+        };
+        self.after_cookie_commit.wait().await;
+        Ok(Some(result))
     }
 
     async fn get_quotas(
@@ -804,6 +868,7 @@ impl ProviderLeasePort for TestLeaseCoordinator {
                     (
                         account.clone(),
                         AccountRuntimeSignals {
+                            recent_requests: 0,
                             in_flight: u32::try_from(self.in_flight.load(Ordering::SeqCst))
                                 .unwrap(),
                             last_started_at: self
@@ -1207,6 +1272,7 @@ pub(crate) fn account_policy() -> gateway_core::account::AccountSelectionPolicy 
 /// 429 冷却路径用），其余 scope 变体测试不涉及，返回占位。
 #[derive(Clone, Default)]
 pub(crate) struct MemoryCooldownPort {
+    scoped: Arc<Mutex<BTreeMap<(ProviderAccountId, String), ProviderScopedCooldown>>>,
     pub(crate) cooldowns: Arc<Mutex<BTreeMap<ProviderAccountId, ProviderCooldown>>>,
 }
 
@@ -1274,17 +1340,35 @@ impl ProviderCooldownPort for MemoryCooldownPort {
 
     fn put_scoped_if_later(
         &self,
-        _cooldown: ProviderScopedCooldown,
+        entry: ProviderScopedCooldown,
     ) -> BoxFuture<'_, Result<bool, ProviderStoreError>> {
-        Box::pin(async { Ok(false) })
+        Box::pin(async move {
+            let key = (entry.account_id().clone(), entry.scope().value().to_owned());
+            let mut scoped = self.scoped.lock().unwrap();
+            if scoped.get(&key).is_some_and(|old| {
+                old.credential_revision() > entry.credential_revision()
+                    || old.credential_revision() == entry.credential_revision()
+                        && old.until() >= entry.until()
+            }) {
+                return Ok(false);
+            }
+            scoped.insert(key, entry);
+            Ok(true)
+        })
     }
-
     fn read_scoped<'a>(
         &'a self,
-        _account_id: &'a ProviderAccountId,
-        _scope: &'a ProviderCooldownScope,
+        id: &'a ProviderAccountId,
+        scope: &'a ProviderCooldownScope,
     ) -> BoxFuture<'a, Result<Option<ProviderScopedCooldown>, ProviderStoreError>> {
-        Box::pin(async { Ok(None) })
+        Box::pin(async move {
+            Ok(self
+                .scoped
+                .lock()
+                .unwrap()
+                .get(&(id.clone(), scope.value().to_owned()))
+                .cloned())
+        })
     }
 
     fn clear_scoped<'a>(

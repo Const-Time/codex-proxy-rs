@@ -6,6 +6,7 @@ import BasePageHeader from '@/components/base/BasePageHeader.vue'
 import BaseTablePagination from '@/components/base/BaseTable/BaseTablePagination.vue'
 import BaseTable from '@/components/base/BaseTable/index.vue'
 import { usePageSelection } from '@/composables/usePageSelection'
+import { dispatchHoursSummary } from '@/views/accounts/utils/dispatchHours'
 import AccountGroupActions from './components/AccountGroupActions.vue'
 import AccountGroupFilters from './components/AccountGroupFilters.vue'
 import AccountGroupFormModal from './components/AccountGroupFormModal.vue'
@@ -102,7 +103,10 @@ const { allSelected, indeterminate, selectedRowKeys, toggleSelection, toggleAll 
                 <strong class="truncate text-cp text-cp-text">
                   {{ row.name }}
                 </strong>
-                <span class="truncate text-cp-xs font-emphasis text-cp-text-quaternary">
+                <span v-if="row.dispatchHours?.enabled" class="truncate text-cp-xs text-cp-text-secondary" :title="dispatchHoursSummary(row.dispatchHours)">
+                  {{ dispatchHoursSummary(row.dispatchHours) }}
+                </span>
+                <span v-if="row.description || !row.dispatchHours?.enabled" class="truncate text-cp-xs font-emphasis text-cp-text-quaternary">
                   {{ row.description || '未填写描述' }}
                 </span>
               </div>

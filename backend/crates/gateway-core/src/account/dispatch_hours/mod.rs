@@ -63,6 +63,11 @@ impl AccountDispatchHours {
     };
 
     #[must_use]
+    pub const fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    #[must_use]
     pub fn allows_at(&self, now: SystemTime) -> bool {
         if !self.enabled {
             return true;

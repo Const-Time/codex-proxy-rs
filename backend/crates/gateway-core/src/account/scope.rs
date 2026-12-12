@@ -7,6 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     sync::Arc,
+    time::SystemTime,
 };
 
 /// `account_groups.id` 的核心值对象。
@@ -90,6 +91,7 @@ pub struct RuntimeAccountDirectory {
     providers_by_group: BTreeMap<AccountGroupId, BTreeSet<ProviderKind>>,
     group_model_access: Arc<BTreeMap<AccountGroupId, AccountModelAccess>>,
     group_fast_modes: Arc<BTreeMap<AccountGroupId, FastMode>>,
+    group_dispatch_hours: Arc<BTreeMap<AccountGroupId, super::AccountDispatchHours>>,
 }
 
 impl RuntimeAccountDirectory {
@@ -112,6 +114,7 @@ impl RuntimeAccountDirectory {
             providers_by_group,
             group_model_access: Arc::default(),
             group_fast_modes: Arc::default(),
+            group_dispatch_hours: Arc::default(),
         }
     }
 
@@ -128,6 +131,21 @@ impl RuntimeAccountDirectory {
     pub fn with_group_fast_modes(mut self, policies: BTreeMap<AccountGroupId, FastMode>) -> Self {
         self.group_fast_modes = Arc::new(policies);
         self
+    }
+
+    #[must_use]
+    pub fn with_group_dispatch_hours(
+        mut self,
+        hours: BTreeMap<AccountGroupId, super::AccountDispatchHours>,
+    ) -> Self {
+        self.group_dispatch_hours = Arc::new(hours);
+        self
+    }
+
+    fn group_open_at(&self, id: &AccountGroupId, now: SystemTime) -> bool {
+        self.group_dispatch_hours
+            .get(id)
+            .is_none_or(|hours| hours.allows_at(now))
     }
 
     #[must_use]
@@ -314,7 +332,19 @@ impl FrozenAccountScope {
     }
 
     #[must_use]
-    pub const fn fast_mode(&self) -> FastMode {
+    pub fn fast_mode(&self) -> FastMode {
+        if !self.directory.group_dispatch_hours.is_empty()
+            && let ClientRoutingScope::Restricted {
+                enabled_group_ids, ..
+            } = &self.client_scope
+        {
+            let now = SystemTime::now();
+            return enabled_group_ids
+                .iter()
+                .filter(|id| self.directory.group_open_at(id, now))
+                .filter_map(|id| self.directory.group_fast_mode(id))
+                .fold(FastMode::Default, FastMode::merge);
+        }
         self.fast_mode
     }
 
@@ -350,10 +380,11 @@ impl FrozenAccountScope {
                 enabled_group_ids, ..
             } => enabled_group_ids,
         };
+        let now = SystemTime::now();
         let mut matched = false;
         let mut mode = FastMode::Default;
         for group_id in account.group_ids() {
-            if !enabled.contains(group_id) {
+            if !enabled.contains(group_id) || !self.directory.group_open_at(group_id, now) {
                 continue;
             }
             if self
@@ -383,13 +414,20 @@ impl FrozenAccountScope {
 
     #[must_use]
     pub fn allows(&self, account_id: &ProviderAccountId) -> bool {
-        self.allows_with_model_access(account_id, |_| true)
+        self.allows_at(account_id, SystemTime::now())
+    }
+
+    #[must_use]
+    pub fn allows_at(&self, account_id: &ProviderAccountId, now: SystemTime) -> bool {
+        self.allows_with_model_access(account_id, now, |_| true, None)
     }
 
     fn allows_with_model_access(
         &self,
         account_id: &ProviderAccountId,
+        now: SystemTime,
         permits: impl Fn(&AccountModelAccess) -> bool,
+        mut eligible: Option<&mut BTreeSet<AccountGroupId>>,
     ) -> bool {
         let Some(account) = self.directory.account(account_id) else {
             return false;
@@ -401,15 +439,21 @@ impl FrozenAccountScope {
             ClientRoutingScope::AllAccounts => true,
             ClientRoutingScope::Restricted {
                 enabled_group_ids, ..
-            } => account
-                .group_ids()
-                .intersection(enabled_group_ids)
-                .any(|group_id| {
-                    self.directory
-                        .group_model_access
-                        .get(group_id)
-                        .is_none_or(&permits)
-                }),
+            } => {
+                let mut matched = false;
+                for id in account.group_ids().intersection(enabled_group_ids) {
+                    if self.directory.group_open_at(id, now)
+                        && self.directory.group_model_access(id).is_none_or(&permits)
+                    {
+                        let Some(groups) = eligible.as_deref_mut() else {
+                            return true;
+                        };
+                        groups.insert(id.clone());
+                        matched = true;
+                    }
+                }
+                matched
+            }
         }
     }
 
@@ -421,17 +465,49 @@ impl FrozenAccountScope {
     /// Every model in a single route must be permitted by the same eligible group.
     #[must_use]
     pub fn allows_models(&self, account_id: &ProviderAccountId, models: &[&str]) -> bool {
-        self.allows_with_model_access(account_id, |access| {
-            models.iter().all(|model| access.allows(model))
-        })
+        self.allows_models_at(account_id, models, SystemTime::now())
+    }
+
+    #[must_use]
+    pub fn allows_models_at(
+        &self,
+        account_id: &ProviderAccountId,
+        models: &[&str],
+        now: SystemTime,
+    ) -> bool {
+        self.allows_with_model_access(
+            account_id,
+            now,
+            |access| models.iter().all(|model| access.allows(model)),
+            None,
+        )
+    }
+
+    /// Keep only groups which can authorize the entire route. An unrelated group
+    /// must not take over when the original group's shift ends before leasing.
+    pub(crate) fn authorize_route(
+        &self,
+        account_id: &ProviderAccountId,
+        models: &[&str],
+        groups: &mut BTreeSet<AccountGroupId>,
+    ) -> bool {
+        self.allows_with_model_access(
+            account_id,
+            SystemTime::now(),
+            |access| models.iter().all(|model| access.allows(model)),
+            Some(groups),
+        )
     }
 
     /// Model-less upstream requests require an unrestricted account and group.
     #[must_use]
     pub fn allows_unidentified_model(&self, account_id: &ProviderAccountId) -> bool {
-        self.allows_with_model_access(account_id, |access| {
-            access.mode() == AccountModelAccessMode::All
-        })
+        self.allows_with_model_access(
+            account_id,
+            SystemTime::now(),
+            |access| access.mode() == AccountModelAccessMode::All,
+            None,
+        )
     }
 
     pub(crate) fn is_group_bound(&self) -> bool {
@@ -503,6 +579,16 @@ impl FrozenAccountScope {
         account: Option<&ProviderAccountId>,
         excluded: &BTreeSet<ProviderAccountId>,
     ) -> Self {
+        self.execution_target_with_groups(provider, account, excluded, None)
+    }
+
+    pub(crate) fn execution_target_with_groups(
+        &self,
+        provider: Option<&ProviderKind>,
+        account: Option<&ProviderAccountId>,
+        excluded: &BTreeSet<ProviderAccountId>,
+        groups: Option<&BTreeMap<ProviderAccountId, BTreeSet<AccountGroupId>>>,
+    ) -> Self {
         let selected = self
             .directory
             .accounts
@@ -513,10 +599,26 @@ impl FrozenAccountScope {
                     && provider.is_none_or(|required| facts.provider_kind() == required)
                     && !excluded.contains(*id)
             })
-            .map(|(id, facts)| (id.clone(), facts.clone()))
+            .filter_map(|(id, facts)| {
+                let mut facts = facts.clone();
+                if self.is_group_bound()
+                    && let Some(groups) = groups
+                {
+                    let allowed = groups.get(id)?;
+                    if allowed.is_empty() {
+                        return None;
+                    }
+                    // The intersection keeps this operation monotone even for an
+                    // already narrowed scope.
+                    Arc::make_mut(&mut facts.group_ids).retain(|id| allowed.contains(id));
+                }
+                Some((id.clone(), facts))
+            })
             .collect();
         let mut directory = RuntimeAccountDirectory::new(selected);
         directory.group_model_access = Arc::clone(&self.directory.group_model_access);
+        directory.group_fast_modes = Arc::clone(&self.directory.group_fast_modes);
+        directory.group_dispatch_hours = Arc::clone(&self.directory.group_dispatch_hours);
         Self {
             directory: Arc::new(directory),
             ..self.clone()

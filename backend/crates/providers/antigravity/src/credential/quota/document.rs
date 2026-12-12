@@ -99,6 +99,22 @@ impl ModelQuota {
 }
 
 impl Document {
+    /// 已使用的独立额度桶在重置后需要再次确认的最早时间。
+    pub fn next_window_refresh(&self, sampled: SystemTime) -> Option<SystemTime> {
+        // 给上游留出重置传播时间。只考虑本次观测之后才到期的窗口。
+        const RESET_GRACE: Duration = Duration::from_secs(120);
+        self.summary
+            .groups
+            .iter()
+            .flat_map(|group| &group.buckets)
+            .filter(|bucket| bucket.quota.remaining().is_some_and(|v| v < 1.0))
+            .filter_map(|bucket| {
+                SystemTime::from(bucket.quota.reset_time?).checked_add(RESET_GRACE)
+            })
+            .filter(|due| *due > sampled)
+            .min()
+    }
+
     fn credit(&self) -> Option<&Credit> {
         self.tier
             .as_ref()?

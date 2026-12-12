@@ -567,6 +567,12 @@ OAuth start 使用：
 `accountId`，后端通过 `flowId` 中保存的目标绑定完成授权。上游用户及账号身份相同时，保留额度快照和额度状态。
 若凭据轮换更换了上游身份，旧身份的额度快照和状态会清除。
 
+### 模型限流与重试
+
+账号列表在 `quota.modelRateLimits` 返回仍有效的模型限流，条目含 `model`、`until` 和 `untilDisplay`。`until` 是可解析的时间戳，`untilDisplay` 供界面展示。OpenAI 报告单模型轮次限流时，该账号的其他模型仍可调度。账号级限流、额度耗尽和停用仍独立生效。
+
+当可选账号只因本次模型冷却而无法分配时，HTTP 容量错误可带 `Retry-After`。Responses WebSocket 的 `error` 事件可带 `headers["retry-after"]`。两处均以字符串表示向上取整的等待秒数，最小为 1 秒。普通无可用账号的错误不推断模型等待时间。
+
 ### OpenAI 身份、额度与状态
 
 - OAuth 文件导入接受 camelCase 与 snake_case 的三个 token 字段，内部统一保存为
@@ -714,16 +720,17 @@ OAuth start 使用：
 | --- | --- | --- | --- |
 | `GET` | `/api/admin/account-groups` | `page`、`pageSize`、`search`、`enabled` | 分页查询分组；返回账号可用性、并发槽位（Redis 不可用时 `usedSlots=null`）及成功请求 USD 用量 |
 | `GET` | `/api/admin/account-groups/catalog` | `page`、`pageSize`、`search`、`enabled` | 管理员选择器专用轻量目录；`data` 为 `{ id, name, color, enabled }[]`，不读取成员、Key 或用量；默认 50 条，最多 200 条，返回不足一页时结束 |
-| `POST` | `/api/admin/account-groups/create` | `{ name, description, color, dailyLimitUsd?, weeklyLimitUsd?, modelMultipliers? }` | 创建空分组；`color` 严格为 `#RRGGBBAA`，返回时统一大写 |
-| `POST` | `/api/admin/account-groups/update` | `{ id, name, description, color, dailyLimitUsd, weeklyLimitUsd, modelMultipliers? }` | 更新名称、描述、颜色、日/周额度和模型倍率 |
+| `POST` | `/api/admin/account-groups/create` | `{ name, description, color, dailyLimitUsd?, weeklyLimitUsd?, modelMultipliers?, dispatchHours? }` | 创建空分组；`color` 严格为 `#RRGGBBAA`，返回时统一大写 |
+| `POST` | `/api/admin/account-groups/update` | `{ id, name, description, color, dailyLimitUsd, weeklyLimitUsd, modelMultipliers?, dispatchHours? }` | 更新名称、描述、颜色、日/周额度和模型倍率 |
 | `POST` | `/api/admin/account-groups/enable` | `{ id }` | 启用 |
 | `POST` | `/api/admin/account-groups/disable` | `{ id }` | 禁用；已绑定 Key 保持受限，不回退到全部账号 |
 | `POST` | `/api/admin/account-groups/delete` | `{ id }` | 在同一事务中删除分组及绑定的 API 密钥，并记录各项删除的审计。保留历史额度、计费账本和账号本身，移除账号关联及用户授权。在途请求仍按原归属结算 |
 
-分组创建、更新和列表记录支持 `modelAccess`、`fastMode`、`allowImageGeneration` 和 `allowSubagents`。创建时的默认配置允许所有模型、沿用客户端档位、允许生图及协作子代理。更新时省略字段保留当前设置。
+分组创建、更新和列表记录支持 `dispatchHours`、`modelAccess`、`fastMode`、`allowImageGeneration` 和 `allowSubagents`。创建时的默认配置允许所有模型、沿用客户端档位、允许生图及协作子代理。更新时省略字段保留当前设置。
 
+- `dispatchHours` 与账号使用相同的[每日时段格式](account-dispatch-hours.md)。新分组默认关闭限制。分组时段和账号时段取交集，多个授权分组可分别提供完整的模型访问权限。各组的时区独立计算。时段结束后，已有连接的下一次请求也要重新判断。
 - `modelAccess` 与账号共用 `{ mode, models }`，支持 `all`、`allowlist`、`denylist`。需要同时满足账号规则和至少一个绑定且启用的分组规则。专用搜索的请求模型及实际搜索目标须被同一合格分组允许。
-- `fastMode` 支持 `default`、`disabled`、`enabled`、`ultrafast`。每次选定账号后，合并请求级设置和当前 Key 绑定、已启用、包含该账号且允许本次上游模型的分组策略。合并顺序为 `disabled`、`enabled`、`ultrafast`、`default`。未命中任何有效分组时回退 Key 级合并值。强制档位以目标模型能力为准。直连上游按实际发送档位计费，托管上游适配器沿用客户端请求档位计费。
+- `fastMode` 支持 `default`、`disabled`、`enabled`、`ultrafast`。每次选定账号后，合并请求级设置和当前 Key 绑定、已启用、处于允许时段、包含该账号且允许本次完整路由的分组策略。合并顺序为 `disabled`、`enabled`、`ultrafast`、`default`。未命中任何有效分组时回退 Key 级合并值。强制档位以目标模型能力为准。直连上游按实际发送档位计费，托管上游适配器沿用客户端请求档位计费。
 - `allowImageGeneration` 与 `allowSubagents` 为布尔值。任一绑定组关闭时，相应生图或协作子代理请求会被拒绝。权限随请求冻结，对 HTTP 和 WebSocket 请求均生效。
 
 列表数据为 `{ items, page, configRevision }`，其中 item 返回 `memberCount`、按 Provider 聚合的
@@ -999,6 +1006,8 @@ Flex 保留独立档位；请求 `auto`、未知档位或缺少对应 Standard �
 上游返回档位独立保留为诊断事实，原始响应不改写。这里的 Fast 表示发送档位，不证明上游实际加速，
 本地费用估算不能替代官方账单。新口径仅作用于新请求，不回填历史档位或重算已存储费用。
 
+GPT-6.3 Astra 的内置价支持 Standard 和 Fast。只有对应的 Standard 单价由价格同步或管理员明确提供时，才按本地规则派生 Ultrafast。仅设置倍率不会新增可用档位。长上下文和缓存写入时长见[模型定价](model-pricing.md)。
+
 ### T3 Code 只读额度兼容
 
 CLIProxyAPI 的 Codex 额度子集默认接受网关客户端 API 密钥（`Authorization: Bearer <key>`），沿用该密钥的有效账号分组权限。也可通过 `api.t3_usage` 发放独立只读密钥，其范围由配置中的账号 ID 白名单决定。成功响应禁用缓存，轮询不更新密钥最后使用时间。
@@ -1161,6 +1170,16 @@ CLIProxyAPI 的 Codex 额度子集默认接受网关客户端 API 密钥（`Auth
 `client_key_concurrency_limited`、`client_key_rate_limited` 区分原因。未进入上游执行的准入拒绝标记为 `not_sent`，页面显示“未调用上游”。
 升级仅从旧入口事件的结构化消息恢复已保存的请求/Key ID 和可确认归属；缺失的模型、IP、具体限流类别不猜测。
 
+### Codex 推理强度与预设
+
+请求明细的 `reasoningEffort` 记录 Responses 请求中的推理强度，优先读取最近一次 `configuration_update`，
+原生续接时可继承已关联响应的配置。主线程的 `reasoningPreset` 从本轮 `x-codex-turn-metadata`
+中的 `reasoning_effort` 读取，识别 `persistent` 和 `ultra`。WebSocket 优先读取当前帧的元数据。
+
+管理端和个人用量的成功、错误列表优先显示预设。例如 Codex 选择 `persistent` 时，正文的
+`reasoning.effort` 可能是 `disabled`。子代理和缺少明确预设的请求显示请求强度。
+网关不根据历史消息或 `disabled` 推断预设，也不会为此改写请求或重算历史记录。
+
 ### 请求档位与上游档位
 
 Usage 列表和详情（含个人视图）返回 `requestedServiceTier` 与 `upstreamServiceTier` 两个可空字段，分别表示最终出站请求档位与上游响应回显。新请求的 `serviceTier` 和本地计费使用出站档位；请求 `priority` 不会改写独立的上游 `default`/`auto` 事实，也不代表已确认加速。历史记录保持原有 `serviceTier` 与冻结计费明细；没有请求或响应档位事实时对应字段返回 null。
@@ -1185,6 +1204,10 @@ Usage 列表和详情（含个人视图）返回 `requestedServiceTier` 与 `ups
 
 ## Chat Completions 与 GenAI
 
+Chat 的工具结果可以通过明确的调用 ID 对应较早的调用批次。缺少 ID 时仅在当前批次有唯一匹配时补齐。OpenAI 的过长调用 ID 会在发往 Responses 前成对缩短，并避开原有短 ID。工具返回的 JSON 字符串只有在完整匹配支持的内嵌图片结构时才作为图片处理，其他字符串保留原文。
+
+Antigravity 的 Gemini Chat 续轮可按同一会话的完整历史恢复签名。更换客户端 Key、模型、上游账号、凭据版本或项目后不会复用旧签名。缓存仅驻留本进程，重启或缓存未命中时继续按普通 Chat 历史处理。
+
 `POST /v1/chat/completions` 使用现有 API Key 和计费规则。请求以 Chat 形状进入请求插件和路由，选定的 Provider 再转换为自己的生成协议。OpenAI 和 xAI 使用 Responses，Antigravity 使用 GenAI。Chat 支持 JSON 和 SSE，按所选 Provider 支持的能力接收工具、图片和结构化输出。`stream_options.include_usage=true` 在成功终态附加 usage。
 
 Chat Completions 使用原生 OpenAI Provider 时，选号读取 `x-codex-turn-metadata` 中的会话与线程身份，也支持显式 `session-id` 或 `session_id` 请求头。严格模式下，根请求可在绑定账号受模型限制时迁移，后代线程跟随根请求的账号。
@@ -1204,6 +1227,8 @@ Antigravity 的 GenAI 模型目录位于 `GET /v1beta/models`。列表使用 `pa
 Claude 原生生成在相邻 `model`／`user` 轮次中按工具名补齐缺失的 `id`。同名调用和结果各只有一个时，一侧已有 ID 就沿用，两侧均缺失时生成确定性配对 ID。同名并行调用要求调用与结果数量一致且两侧全部缺失 ID，按各自出现顺序配对，遵循 [GenAI 并行函数调用规则](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/tools/function-calling#parallel_function_calling)。生成的 ID 避开正文已有 ID，工具参数、结果、思考签名及已有字段保留原始表达；同名并行历史混有 ID、数量不匹配、孤立结果或 ID 冲突时保留原样，由上游校验。Claude 和 Gemini 切换家族时，网关处理可识别的异家族思考签名，保留普通文本、工具历史及未知签名。输入计数保持原始历史。
 
 GenAI 的分组模型别名通过 `generationConfig.thinkingConfig.thinkingLevel` 选择上游声明的变体。例如可在目录中的分组模型上指定 `HIGH`。只允许使用密钥所在账号范围内的变体，直接请求完整模型名时使用该模型。Chat 请求填写对象型 `web_search_options` 时，Antigravity 使用账号目录声明的专用搜索模型。请求模型和搜索模型均受账号模型权限约束。
+
+Antigravity 分组额度独立复查。已使用的窗口在上游标记的重置时间过去两分钟后进入刷新队列，其他窗口仍有余额时也会复查。后台跳过停用、凭据无效或封禁的账号。账号列表显示最近一次上游观测，复查完成后刷新列表即可看到新额度。
 
 在「账号管理 → 新增账号 → Antigravity」选择 OAuth 完成浏览器授权，或选择「账号文件」粘贴或上传 CPR 导出的 Antigravity JSON。文件可以包含多个账号，导入时会用每条记录的 `refreshToken` 向 Google 核验身份和权限。为已有账号重新授权时，可以上传只包含该 Google 账号的文件。
 

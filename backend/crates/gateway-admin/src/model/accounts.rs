@@ -69,6 +69,8 @@ pub struct AccountListQuery {
 /// Admin query service 从运行态存储取得的当前账号冷却快照。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AccountRuntimeSnapshot {
+    pub model_cooldowns:
+        BTreeMap<String, Vec<gateway_core::provider_ports::ProviderScopedCooldown>>,
     pub rate_limited_until: BTreeMap<String, DateTime<Utc>>,
     /// `None` 表示实时 lease 存储不可用；`Some` 中未出现的账号当前使用量为零。
     pub in_flight: Option<BTreeMap<String, u64>>,
@@ -204,6 +206,7 @@ pub struct AccountPage {
 /// 同一状态快照下的账号事实与唯一状态投影。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountPageItem {
+    pub model_cooldowns: Vec<gateway_core::provider_ports::ProviderScopedCooldown>,
     pub account: AccountRecord,
     pub projection: AccountStatusProjection,
 }

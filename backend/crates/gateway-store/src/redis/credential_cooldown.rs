@@ -11,10 +11,73 @@ use gateway_core::{
     },
 };
 use redis::{Script, aio::ConnectionManager};
+use std::time::SystemTime;
 
 use crate::{Revision, StoreError, StoreResult, redis_unavailable, require_nonempty};
 
 use super::{namespace, resource_fingerprint};
+
+const WRITE_SCOPED: &str = r#"
+local current = tonumber(redis.call('HGET', KEYS[1], 'revision') or '0')
+local incoming = tonumber(ARGV[1])
+local until_ms = tonumber(ARGV[2])
+local limited_ms = tonumber(ARGV[4])
+local clock = redis.call('TIME')
+local now_ms = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+if current > incoming or until_ms <= now_ms then return 0 end
+if current == incoming then
+  local previous = tonumber(redis.call('HGET', KEYS[1], 'until_ms') or '0')
+  local limited = tonumber(redis.call('HGET', KEYS[1], 'rate_limited_until_ms') or '0')
+  if previous >= until_ms and limited >= limited_ms then return 0 end
+  until_ms = math.max(previous, until_ms)
+  limited_ms = math.max(limited, limited_ms)
+end
+redis.call('HSET', KEYS[1], 'revision', ARGV[1], 'until_ms', until_ms, 'rate_limited_until_ms', limited_ms)
+redis.call('PEXPIREAT', KEYS[1], until_ms + 60000)
+if limited_ms > now_ms then
+  redis.call('ZADD', KEYS[2], limited_ms, ARGV[3])
+  local latest = redis.call('ZRANGE', KEYS[2], -1, -1, 'WITHSCORES')
+  redis.call('PEXPIREAT', KEYS[2], tonumber(latest[2]) + 60000)
+  redis.call('ZADD', KEYS[3], 'GT', latest[2], ARGV[5])
+else
+  redis.call('ZREM', KEYS[2], ARGV[3])
+end
+return 1
+"#;
+
+const ACTIVE_SCOPES: &str = r#"
+local clock = redis.call('TIME')
+local now_ms = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now_ms)
+return redis.call('ZRANGE', KEYS[1], 0, -1)
+"#;
+
+const READ_SCOPED: &str = r#"
+local revision = redis.call('HGET', KEYS[1], 'revision')
+local until_ms = redis.call('HGET', KEYS[1], 'until_ms')
+local clock = redis.call('TIME')
+local now_ms = (tonumber(clock[1]) * 1000) + math.floor(tonumber(clock[2]) / 1000)
+if not revision or not until_ms or tonumber(until_ms) <= now_ms then
+  redis.call('DEL', KEYS[1])
+  return {0, '0', '0', '0'}
+end
+return {1, revision, until_ms, redis.call('HGET', KEYS[1], 'rate_limited_until_ms') or '0'}
+"#;
+
+const READ_SCOPED_BATCH: &str = r#"
+local clock=redis.call('TIME')
+local now_ms=tonumber(clock[1])*1000+math.floor(tonumber(clock[2])/1000)
+local result={}
+for i,key in ipairs(KEYS) do
+  local value=redis.call('HMGET',key,'revision','until_ms','rate_limited_until_ms')
+  if value[1] and value[2] and tonumber(value[2])>now_ms then
+    result[i]={1,value[1],value[2],value[3] or '0'}
+  else
+    result[i]={0,'0','0','0'}
+  end
+end
+return result
+"#;
 
 const WRITE_SCRIPT: &str = r#"
 local current = tonumber(redis.call('HGET', KEYS[1], 'revision') or '0')
@@ -128,6 +191,70 @@ impl RedisCredentialCooldownRepository {
             self.namespace,
             scope.kind(),
         ))
+    }
+
+    fn model_index_key(&self, account: &str) -> StoreResult<String> {
+        Ok(format!("{}:models", self.key(account)?))
+    }
+    fn active_model_index_key(&self) -> String {
+        format!("{}:account:active-model-cooldowns", self.namespace)
+    }
+
+    async fn read_scoped_batch(&self, keys: &[String]) -> StoreResult<Vec<ScopedCooldownReply>> {
+        let script = Script::new(READ_SCOPED_BATCH);
+        let mut cmd = script.prepare_invoke();
+        for key in keys {
+            cmd.key(key);
+        }
+        cmd.invoke_async(&mut self.connection.clone())
+            .await
+            .map_err(|_| redis_unavailable("read scoped cooldown batch"))
+    }
+
+    pub(super) async fn read_model_cooldowns(
+        &self,
+        id: &str,
+    ) -> StoreResult<Vec<ProviderScopedCooldown>> {
+        let models: Vec<String> = Script::new(ACTIVE_SCOPES)
+            .key(self.model_index_key(id)?)
+            .invoke_async(&mut self.connection.clone())
+            .await
+            .map_err(|_| redis_unavailable("list model cooldowns"))?;
+        let account =
+            ProviderAccountId::new(id).map_err(|_| invalid("invalid cooldown account"))?;
+        let mut results = Vec::new();
+        for chunk in models.chunks(128) {
+            let scopes = chunk
+                .iter()
+                .map(|model| {
+                    gateway_core::routing::UpstreamModelId::new(model.as_str())
+                        .map(ProviderCooldownScope::upstream_model)
+                        .map_err(|_| invalid("invalid cooldown model"))
+                })
+                .collect::<StoreResult<Vec<_>>>()?;
+            let keys = scopes
+                .iter()
+                .map(|scope| self.scoped_key(id, scope))
+                .collect::<StoreResult<Vec<_>>>()?;
+            for (value, scope) in self.read_scoped_batch(&keys).await?.into_iter().zip(scopes) {
+                if let Some(entry) = parse_scoped_cooldown(value, &account, &scope)?
+                    && let Some(until) = entry
+                        .rate_limited_until()
+                        .filter(|until| *until > SystemTime::now())
+                {
+                    results.push(
+                        ProviderScopedCooldown::new(
+                            account.clone(),
+                            entry.credential_revision(),
+                            scope,
+                            until,
+                        )
+                        .with_rate_limited_until(Some(until)),
+                    );
+                }
+            }
+        }
+        Ok(results)
     }
 
     async fn cache_at_key(
@@ -246,7 +373,25 @@ impl RedisCredentialCooldownRepository {
                 .ok_or_else(|| invalid("active cooldown expiry is invalid"))?;
             rate_limited_until.insert(pair[0].clone(), until);
         }
+        let accounts: Vec<String> = Script::new(ACTIVE_SCOPES)
+            .key(self.active_model_index_key())
+            .invoke_async(&mut connection)
+            .await
+            .map_err(|_| redis_unavailable("list active model cooldowns"))?;
+        let mut model_cooldowns = std::collections::BTreeMap::new();
+        for chunk in accounts.chunks(32) {
+            let reads =
+                futures::future::join_all(chunk.iter().map(|id| self.read_model_cooldowns(id)))
+                    .await;
+            for (id, models) in chunk.iter().zip(reads) {
+                let models = models?;
+                if !models.is_empty() {
+                    model_cooldowns.insert(id.clone(), models);
+                }
+            }
+        }
         Ok(AccountRuntimeSnapshot {
+            model_cooldowns,
             rate_limited_until,
             in_flight: None,
         })
@@ -355,7 +500,13 @@ impl CredentialCooldownRepository for RedisCredentialCooldownRepository {
             .query_async(&mut connection)
             .await
             .map_err(|_| redis_unavailable("remove active account cooldown"))?;
-        Ok(removed > 0 || index_removed > 0)
+        let model_removed: i64 = redis::cmd("ZREM")
+            .arg(self.active_model_index_key())
+            .arg(provider_account_id)
+            .query_async(&mut connection)
+            .await
+            .map_err(|_| redis_unavailable("remove active model cooldown"))?;
+        Ok(removed > 0 || index_removed > 0 || model_removed > 0)
     }
 }
 
@@ -503,15 +654,66 @@ impl ProviderCooldownPort for RedisCredentialCooldownRepository {
         Box::pin(async move {
             let revision = Revision::new(cooldown.credential_revision().get())
                 .map_err(|_| provider_invalid("encode scoped credential cooldown"))?;
-            self.cache_at_key(
-                self.scoped_key(cooldown.account_id().as_str(), cooldown.scope())
-                    .map_err(|_| provider_invalid("encode scoped credential cooldown"))?,
-                revision,
-                cooldown.until().into(),
-                None,
-            )
-            .await
-            .map_err(|_| provider_unavailable("cache scoped credential cooldown"))
+            let account = cooldown.account_id().as_str();
+            let key = self
+                .scoped_key(account, cooldown.scope())
+                .map_err(|_| provider_invalid("scoped cooldown key"))?;
+            let index = self
+                .model_index_key(account)
+                .map_err(|_| provider_invalid("model index key"))?;
+            let written: i64 = Script::new(WRITE_SCOPED)
+                .key(key)
+                .key(index)
+                .key(self.active_model_index_key())
+                .arg(revision.get())
+                .arg(DateTime::<Utc>::from(cooldown.until()).timestamp_millis())
+                .arg(cooldown.scope().value())
+                .arg(
+                    cooldown
+                        .rate_limited_until()
+                        .map(DateTime::<Utc>::from)
+                        .map_or(0, |time| time.timestamp_millis()),
+                )
+                .arg(account)
+                .invoke_async(&mut self.connection.clone())
+                .await
+                .map_err(|_| provider_unavailable("cache scoped credential cooldown"))?;
+            Ok(written == 1)
+        })
+    }
+
+    fn read_scoped_many<'a>(
+        &'a self,
+        accounts: &'a [ProviderAccountId],
+        scope: &'a ProviderCooldownScope,
+    ) -> futures::future::BoxFuture<
+        'a,
+        Vec<Result<Option<ProviderScopedCooldown>, ProviderStoreError>>,
+    > {
+        Box::pin(async move {
+            let mut results = Vec::with_capacity(accounts.len());
+            for chunk in accounts.chunks(128) {
+                let keys = chunk
+                    .iter()
+                    .map(|account| self.scoped_key(account.as_str(), scope))
+                    .collect::<StoreResult<Vec<_>>>();
+                if let Ok(keys) = keys
+                    && let Ok(values) = self.read_scoped_batch(&keys).await
+                    && values.len() == chunk.len()
+                {
+                    results.extend(chunk.iter().zip(values).map(|(account, value)| {
+                        parse_scoped_cooldown(value, account, scope)
+                            .map_err(|_| provider_invalid("scoped cooldown"))
+                    }));
+                } else {
+                    results.extend(
+                        chunk
+                            .iter()
+                            .map(|_| Err(provider_unavailable("read scoped cooldown batch"))),
+                    );
+                }
+            }
+            results
         })
     }
 
@@ -522,23 +724,16 @@ impl ProviderCooldownPort for RedisCredentialCooldownRepository {
     ) -> futures::future::BoxFuture<'a, Result<Option<ProviderScopedCooldown>, ProviderStoreError>>
     {
         Box::pin(async move {
-            self.read_at_key(
-                self.scoped_key(account_id.as_str(), scope)
-                    .map_err(|_| provider_invalid("encode scoped credential cooldown"))?,
-                None,
-            )
-            .await
-            .map_err(|_| provider_unavailable("read scoped credential cooldown"))?
-            .map(|(revision, until)| {
-                Ok(ProviderScopedCooldown::new(
-                    account_id.clone(),
-                    CredentialRevision::new(revision.get())
-                        .map_err(|_| provider_invalid("decode scoped credential cooldown"))?,
-                    scope.clone(),
-                    until.into(),
-                ))
-            })
-            .transpose()
+            let key = self
+                .scoped_key(account_id.as_str(), scope)
+                .map_err(|_| provider_invalid("scoped cooldown key"))?;
+            let value = Script::new(READ_SCOPED)
+                .key(key)
+                .invoke_async(&mut self.connection.clone())
+                .await
+                .map_err(|_| provider_unavailable("read scoped cooldown"))?;
+            parse_scoped_cooldown(value, account_id, scope)
+                .map_err(|_| provider_invalid("decode scoped cooldown"))
         })
     }
 
@@ -551,14 +746,21 @@ impl ProviderCooldownPort for RedisCredentialCooldownRepository {
         Box::pin(async move {
             let revision = Revision::new(through_revision.get())
                 .map_err(|_| provider_invalid("encode scoped cooldown revision"))?;
-            self.invalidate_at_key(
-                self.scoped_key(account_id.as_str(), scope)
-                    .map_err(|_| provider_invalid("encode scoped credential cooldown"))?,
-                revision,
-                None,
-            )
-            .await
-            .map_err(|_| provider_unavailable("clear scoped credential cooldown"))
+            let key = self
+                .scoped_key(account_id.as_str(), scope)
+                .map_err(|_| provider_invalid("scoped cooldown key"))?;
+            let index = self
+                .model_index_key(account_id.as_str())
+                .map_err(|_| provider_invalid("model index key"))?;
+            let removed: i64 = Script::new(INVALIDATE_SCRIPT)
+                .key(key)
+                .key(index)
+                .arg(revision.get())
+                .arg(scope.value())
+                .invoke_async(&mut self.connection.clone())
+                .await
+                .map_err(|_| provider_unavailable("clear scoped credential cooldown"))?;
+            Ok(removed == 1)
         })
     }
 
@@ -572,6 +774,37 @@ impl ProviderCooldownPort for RedisCredentialCooldownRepository {
                 .map_err(|_| provider_unavailable("clear all credential cooldowns"))
         })
     }
+}
+
+type ScopedCooldownReply = (i64, String, i64, i64);
+
+fn parse_scoped_cooldown(
+    (present, revision, until_ms, limited_ms): ScopedCooldownReply,
+    account: &ProviderAccountId,
+    scope: &ProviderCooldownScope,
+) -> StoreResult<Option<ProviderScopedCooldown>> {
+    if present == 0 {
+        return Ok(None);
+    }
+    let revision = revision
+        .parse::<u64>()
+        .map_err(|_| invalid("cached cooldown revision is invalid"))?;
+    let revision =
+        CredentialRevision::new(revision).map_err(|_| invalid("invalid cooldown revision"))?;
+    let deadline = |ms| {
+        DateTime::from_timestamp_millis(ms)
+            .map(SystemTime::from)
+            .ok_or_else(|| invalid("cached cooldown expiry is invalid"))
+    };
+    Ok(Some(
+        ProviderScopedCooldown::new(
+            account.clone(),
+            revision,
+            scope.clone(),
+            deadline(until_ms)?,
+        )
+        .with_rate_limited_until((limited_ms > 0).then(|| deadline(limited_ms)).transpose()?),
+    ))
 }
 
 fn invalid(message: &str) -> StoreError {

@@ -63,6 +63,7 @@ pub(super) fn account_view(item: AccountDirectoryItem, now: DateTime<Utc>) -> Ac
         total_slots,
         plan_type_display,
         projection,
+        model_cooldowns,
         usage,
         quota,
     } = item;
@@ -76,7 +77,18 @@ pub(super) fn account_view(item: AccountDirectoryItem, now: DateTime<Utc>) -> Ac
     if account.authentication_kind == "api_key" {
         usage.window_label_display = "通用额度".to_owned();
     }
-    let (quota, refresh_token_expires_at) = account_quota_view(quota, rate_limited_until, now);
+    let (mut quota, refresh_token_expires_at) = account_quota_view(quota, rate_limited_until, now);
+    quota.model_rate_limits = model_cooldowns
+        .into_iter()
+        .map(|cooldown| {
+            let until: DateTime<Utc> = cooldown.until().into();
+            AccountModelRateLimitView {
+                model: cooldown.scope().value().to_owned(),
+                until: china_rfc3339(&until),
+                until_display: china_datetime(&until),
+            }
+        })
+        .collect();
     AccountView {
         dispatch_hours: account.dispatch_hours,
         quota_usage_limits: account.quota_usage_limits,
@@ -155,6 +167,7 @@ pub(super) fn account_quota_view(
     let rate_limited_until = rate_limited_until.map(|until| china_datetime(&until));
     (
         AccountQuotaView {
+            model_rate_limits: Vec::new(),
             refreshed_at_display,
             limit_reached: quota.limit_reached,
             rate_limited_until,

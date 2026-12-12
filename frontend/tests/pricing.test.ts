@@ -86,3 +86,24 @@ test('effective price uses exact decimal arithmetic even at precision boundaries
   assert.equal(effectivePrice('1000000', 1_000_000), '100000000')
   assert.equal(effectivePrice('2', 0), '0')
 })
+
+test('GPT-6.3 Astra only derives Ultrafast for a supplied Standard band', () => {
+  const model = 'gpt-6.3-astra'
+  const catalog: PricingCatalog = {
+    defaults: { openai: { [model]: { multiplierBps: 10_000, bands: { standard: rates('8'), long_standard: rates('16') } } } },
+    synced: {},
+    overrides: { openai: { [model]: { multiplierBps: 12_000, bands: {} } } },
+    syncedAt: null,
+    syncPolicy: { enabled: true, updateExisting: false },
+    sourceHash: null,
+  }
+  const base = pricingRows(catalog, 'openai')[0]!.effective.bands
+  assert.equal(base.fast?.input, '16')
+  assert.equal(base.long_fast?.input, '32')
+  assert.equal(base.ultrafast, undefined)
+  assert.equal(base.long_ultrafast, undefined)
+  catalog.synced = { openai: { [model]: { multiplierBps: 10_000, bands: { standard: rates('5') } } } }
+  const synced = pricingRows(catalog, 'openai')[0]!.effective.bands
+  assert.equal(synced.ultrafast?.input, '30')
+  assert.equal(synced.long_ultrafast, undefined)
+})

@@ -72,12 +72,16 @@ impl CodexProvider {
             context.client_api_key_ref(),
             "id",
         );
+        let body = crate::transport::fingerprint::scope_search_body(
+            search.payload().body().clone(),
+            context.client_api_key_ref().as_str(),
+        );
         self.execute_raw_json_endpoint(
             context,
             RawJsonEndpointRequest {
                 response_origin: self.search_url.clone(),
                 endpoint_path: CODEX_ALPHA_SEARCH_PATH,
-                body: search.payload().body().clone(),
+                body,
                 image_turn_id: None,
                 turn_metadata,
                 session_affinity,
@@ -128,6 +132,12 @@ impl CodexProvider {
         // 跨账号输入收敛到当前 lease，不能沿用下游声明的账号或 installation identity。
         let turn_metadata = request.turn_metadata.as_deref().and_then(|metadata| {
             crate::transport::request::scope_turn_metadata(metadata, lease.installation_id(), true)
+                .map(|raw| {
+                    crate::transport::fingerprint::scope_search_metadata(
+                        raw,
+                        context.client_api_key_ref().as_str(),
+                    )
+                })
         });
         let events = cold_json_response_stream(ColdJsonResponse {
             client: self.client.for_account(lease.account()).map_err(|_| {
@@ -427,6 +437,7 @@ pub(super) fn cold_json_response_stream(request: ColdJsonResponse) -> EventStrea
         let allows_account_state_mutation = request.lease.allows_account_state_mutation();
         let image_endpoint = matches!(request.endpoint_path, CODEX_IMAGE_GENERATIONS_PATH | CODEX_IMAGE_EDITS_PATH);
         let failure_context = OpenAiFailureContext {
+            upstream_model:None,
             client: &request.client,
             image_endpoint,
             selector: &request.selector,
@@ -609,6 +620,7 @@ pub(super) fn cold_response_stream(response: ColdResponse) -> EventStream {
         let cyber_policy_scope = lease.cyber_policy_scope().cloned();
         let allows_account_state_mutation = lease.allows_account_state_mutation();
         let failure_context = OpenAiFailureContext {
+            upstream_model:Some(&upstream_model),
             client: &client,
             image_endpoint: false,
             selector: &selector,

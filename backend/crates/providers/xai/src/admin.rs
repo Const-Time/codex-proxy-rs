@@ -897,6 +897,10 @@ impl ProviderAdmin for XaiAdminProvider {
         })
     }
 
+    fn supports_credential_export(&self, authentication_kind: &str) -> bool {
+        authentication_kind == "oauth"
+    }
+
     async fn export_credentials(
         &self,
         credentials: Vec<ProviderExportCredentialInput>,

@@ -17,7 +17,10 @@ mod proxy;
 pub use proxy::{
     InvalidOutboundProxy, OutboundProxy, ProxyEndpoint, ProxyRequestContext, RequestLocation,
 };
+mod recent_requests;
 pub mod scope;
+pub use recent_requests::{InvalidRecentRequestSnapshot, RecentRequestSnapshot};
+pub use store::RecentRequestStore;
 mod selection;
 mod store;
 
@@ -25,4 +28,6 @@ pub use error::CredentialError;
 pub use model::*;
 pub use selection::*;
 pub(crate) use selection::{SMART_SCORE_TOLERANCE, smart_score};
-pub use store::{AccountCatalogObservation, ProviderAccountStore, StoredAccountCatalog};
+pub use store::{
+    AccountCatalogObservation, ProviderAccountStore, SessionDataRevision, StoredAccountCatalog,
+};

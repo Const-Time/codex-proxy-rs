@@ -75,6 +75,8 @@ impl ListAccountGroupsQuery {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CreateAccountGroupRequest {
     #[serde(default)]
+    dispatch_hours: gateway_core::account::AccountDispatchHours,
+    #[serde(default)]
     model_access: AccountModelAccess,
     #[serde(default)]
     fast_mode: FastMode,
@@ -92,6 +94,7 @@ struct CreateAccountGroupRequest {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct UpdateAccountGroupRequest {
+    dispatch_hours: Option<gateway_core::account::AccountDispatchHours>,
     model_access: Option<AccountModelAccess>,
     fast_mode: Option<FastMode>,
     allow_image_generation: Option<bool>,
@@ -115,6 +118,7 @@ struct AccountGroupIdRequest {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AccountGroupView {
+    dispatch_hours: gateway_core::account::AccountDispatchHours,
     model_access: AccountModelAccess,
     fast_mode: FastMode,
     allow_image_generation: bool,
@@ -163,6 +167,7 @@ struct AccountGroupUsageView {
 impl From<AccountGroupRecord> for AccountGroupView {
     fn from(record: AccountGroupRecord) -> Self {
         Self {
+            dispatch_hours: record.policy.dispatch_hours,
             model_access: record.policy.model_access,
             fast_mode: record.policy.fast_mode,
             allow_image_generation: record.policy.allow_image_generation,
@@ -344,6 +349,7 @@ where
                 &auth.context().mutation_context(),
                 CreateAccountGroup {
                     policy: AccountGroupPolicy {
+                        dispatch_hours: request.dispatch_hours,
                         model_access: request.model_access,
                         fast_mode: request.fast_mode,
                         allow_image_generation: request.allow_image_generation.unwrap_or(true),
@@ -381,6 +387,7 @@ where
                 &auth.context().mutation_context(),
                 UpdateAccountGroup {
                     policy: AccountGroupPolicyPatch {
+                        dispatch_hours: request.dispatch_hours,
                         model_access: request.model_access,
                         fast_mode: request.fast_mode,
                         allow_image_generation: request.allow_image_generation,

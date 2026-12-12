@@ -95,6 +95,44 @@ async fn hourly_rollups_measure_large_history() {
 }
 
 #[tokio::test]
+async fn hourly_backfill_skips_a_locked_dirty_marker_and_replays_it_later() {
+    let Some(db) = TestDatabase::create("hourly_skip_lock").await else {
+        return;
+    };
+    let hour =
+        chrono::DateTime::from_timestamp(Utc::now().timestamp().div_euclid(3600) * 3600 - 7200, 0)
+            .unwrap();
+    sqlx::query("update usage_hourly_cursor set next_hour=$1 where singleton")
+        .bind(hour)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("insert into usage_hourly_dirty(bucket_start) values ($1) on conflict do nothing")
+        .bind(hour)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let mut blocker = db.pool.begin().await.unwrap();
+    sqlx::query("select bucket_start from usage_hourly_dirty where bucket_start=$1 for update")
+        .bind(hour)
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    let worker = PgUsageRollupRepository::new(db.pool.clone());
+    let now = hour + TimeDelta::hours(2);
+    let refreshed =
+        tokio::time::timeout(std::time::Duration::from_secs(3), worker.refresh_batch(now))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(refreshed, 1);
+    blocker.commit().await.unwrap();
+    assert_eq!(worker.refresh_batch(now).await.unwrap(), 1);
+    assert_eq!(worker.refresh_batch(now).await.unwrap(), 0);
+    db.close().await;
+}
+
+#[tokio::test]
 async fn hourly_rollups_do_not_lose_a_concurrent_dirty_notification() {
     use sqlx::Connection;
     let Some(db) = TestDatabase::create("hourly_race").await else {

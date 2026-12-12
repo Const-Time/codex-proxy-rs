@@ -94,6 +94,94 @@ fn postgres_provider_account_adapter_implements_core_port() {
 }
 
 #[tokio::test]
+async fn account_export_rechecks_scope_returns_selected_order_and_audits_once_per_id() {
+    let Some(database) = TestDatabase::create("export_scopes").await else {
+        return;
+    };
+    let repository = PgProviderAccountRepository::new(database.pool.clone());
+    let store = admin_account_store(&database.pool);
+    let provider = ProviderKind::new("openai").unwrap();
+    let ids = ["acct_export_b", "acct_export_a"].map(|s| ProviderAccountId::new(s).unwrap());
+    for id in &ids {
+        repository
+            .insert_provider_account(account(id.as_str(), id.as_str()))
+            .await
+            .unwrap();
+    }
+    let scopes = store.credential_export_scopes(&ids).await.unwrap();
+    assert_eq!(scopes.len(), 2);
+    let approved = ids
+        .iter()
+        .map(|id| {
+            let info = &scopes[id.as_str()];
+            assert_eq!(info.provider_kind, provider);
+            (id.clone(), info.authentication_kind.clone())
+        })
+        .collect::<Vec<_>>();
+    let records = store
+        .load_credentials_for_export(&provider, &approved)
+        .await
+        .unwrap();
+    assert_eq!(
+        records
+            .iter()
+            .map(|row| row.account.id.as_str())
+            .collect::<Vec<_>>(),
+        ["acct_export_b", "acct_export_a"]
+    );
+    assert!(
+        store
+            .load_credentials_for_export(&ProviderKind::new("xai").unwrap(), &approved)
+            .await
+            .is_err()
+    );
+    let context = MutationContext {
+        actor: MutationActor::System,
+        request_id: "test-export-scope".into(),
+    };
+    store
+        .record_credential_export(&ids, &context)
+        .await
+        .unwrap();
+    let audited: Vec<String> = sqlx::query_scalar(
+        "select entity_ref from admin_audit_events where action='export_credentials' and config_revision is not null order by entity_ref")
+        .fetch_all(&database.pool).await.unwrap();
+    assert_eq!(audited, ["acct_export_a", "acct_export_b"]);
+    sqlx::query("update provider_accounts set authentication_kind='api_key' where id=$1")
+        .bind(ids[1].as_str())
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .load_credentials_for_export(&provider, &approved)
+            .await
+            .is_err()
+    );
+    sqlx::query("delete from provider_accounts where id=$1")
+        .bind(ids[1].as_str())
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .record_credential_export(&ids, &context)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from admin_audit_events where action='export_credentials'"
+        )
+        .fetch_one(&database.pool)
+        .await
+        .unwrap(),
+        2
+    );
+    database.close().await;
+}
+
+#[tokio::test]
 async fn codex_usage_catalog_filters_authorized_enabled_oauth_accounts() {
     let Some(database) = TestDatabase::create("codex_usage_catalog").await else {
         return;
@@ -316,6 +404,8 @@ async fn quota_observation_touch_preserves_quota_state_and_advances_account_upda
         .await
         .expect("insert quota fixture");
     let revision = CredentialRevision::new(1).expect("revision");
+    let versions = || repository.get_quota_versions(std::slice::from_ref(&account_id));
+    assert!(versions().await.unwrap().is_empty());
     let observed_at = SystemTime::now()
         .checked_sub(Duration::from_secs(60))
         .expect("old observation time");
@@ -352,6 +442,10 @@ async fn quota_observation_touch_preserves_quota_state_and_advances_account_upda
             .expect("persist exhausted quota"),
         QuotaWriteOutcome::Updated
     );
+    let before = versions().await.unwrap();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].account_id, account_id);
+    assert_eq!(before[0].credential_revision, revision);
     let account_updated_at: chrono::DateTime<Utc> = sqlx::query_scalar(
         "select updated_at from provider_accounts where id = 'acct_quota_touch'",
     )
@@ -362,7 +456,7 @@ async fn quota_observation_touch_preserves_quota_state_and_advances_account_upda
     assert_eq!(
         repository
             .touch_quota_observation(QuotaObservationTouch {
-                account_id,
+                account_id: account_id.clone(),
                 expected_revision: revision,
                 observed_at: touched_at,
             })
@@ -390,6 +484,12 @@ async fn quota_observation_touch_preserves_quota_state_and_advances_account_upda
     .fetch_one(&database.pool)
     .await
     .expect("load touched quota row");
+    let after = versions().await.unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].account_id, account_id);
+    assert_eq!(after[0].credential_revision, revision);
+    assert_eq!(after[0].observed_at, SystemTime::from(stored.1));
+    assert!(after[0].observed_at > before[0].observed_at);
     assert_eq!(stored.0, quota_json);
     assert_eq!(
         stored.1.timestamp_micros(),
@@ -941,6 +1041,7 @@ async fn terminal_admin_list_filters_and_sorts_before_pagination_with_retained_u
                 sort: None,
             },
             AccountRuntimeSnapshot {
+                model_cooldowns: Default::default(),
                 rate_limited_until: BTreeMap::from([(
                     "acct_alpha".to_owned(),
                     now + TimeDelta::minutes(5),
@@ -954,6 +1055,59 @@ async fn terminal_admin_list_filters_and_sorts_before_pagination_with_retained_u
     assert_eq!(rate_limited.items[0].account.id, "acct_alpha");
     assert_eq!(rate_limited.summary.rate_limited, 1);
     assert_eq!(rate_limited.summary.normal, 0);
+
+    // A revision-scoped cooldown is included in the administrator's filter,
+    // without inventing a global reset time or trusting another revision.
+    let id = ProviderAccountId::new("acct_alpha").unwrap();
+    let revision = repository
+        .get_account(&id)
+        .await
+        .unwrap()
+        .unwrap()
+        .revision();
+    for (active, rev) in [(true, revision), (false, revision.next().unwrap())] {
+        let until: SystemTime = (now + TimeDelta::minutes(3)).into();
+        let limit = gateway_core::provider_ports::ProviderScopedCooldown::new(
+            id.clone(),
+            rev,
+            gateway_core::provider_ports::ProviderCooldownScope::upstream_model(
+                gateway_core::routing::UpstreamModelId::new("gpt-6.3-astra").unwrap(),
+            ),
+            until,
+        )
+        .with_rate_limited_until(Some(until));
+        let runtime = AccountRuntimeSnapshot {
+            model_cooldowns: BTreeMap::from([("acct_alpha".to_owned(), vec![limit])]),
+            ..Default::default()
+        };
+        let page = store
+            .list_accounts(
+                AccountListQuery {
+                    page: 1,
+                    page_size: PageSize::new(10).unwrap(),
+                    provider_kind: None,
+                    group_filter: None,
+                    search: None,
+                    status: Some(AccountStatus::RateLimited),
+                    sort: None,
+                },
+                runtime.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.total, u64::from(active));
+        assert_eq!(page.summary.rate_limited, u64::from(active));
+        let item = store
+            .load_account("acct_alpha", runtime)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(item.projection.rate_limited_until, None);
+        assert_eq!(item.model_cooldowns.len(), usize::from(active));
+        if active {
+            assert_eq!(page.items[0].model_cooldowns, item.model_cooldowns);
+        }
+    }
 
     let no_contains_compatibility = store
         .list_accounts(

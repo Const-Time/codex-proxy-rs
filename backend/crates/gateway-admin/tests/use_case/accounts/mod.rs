@@ -489,6 +489,10 @@ impl ProviderAdmin for FakeProviderAdmin {
         })
     }
 
+    fn supports_credential_export(&self, authentication_kind: &str) -> bool {
+        authentication_kind == "oauth"
+    }
+
     async fn export_credentials(
         &self,
         credentials: Vec<ProviderExportCredentialInput>,
@@ -628,6 +632,7 @@ impl FakeAccountStore {
             last_error_message: account.last_error_message.clone(),
         };
         AccountPageItem {
+            model_cooldowns: Default::default(),
             account,
             projection: resolve_account_status(&facts, std::time::SystemTime::now()),
         }
@@ -806,32 +811,64 @@ impl AccountStore for FakeAccountStore {
         }))
     }
 
+    async fn credential_export_scopes(
+        &self,
+        account_ids: &[ProviderAccountId],
+    ) -> AdminStoreResult<
+        std::collections::BTreeMap<
+            String,
+            gateway_admin::model::provider_credentials::CredentialExportScope,
+        >,
+    > {
+        use gateway_admin::model::provider_credentials::CredentialExportScope;
+        self.record("store.credential_export_scopes");
+        Ok(self
+            .accounts
+            .lock()
+            .expect("accounts")
+            .iter()
+            .filter(|a| account_ids.iter().any(|id| id.as_str() == a.id))
+            .map(|account| {
+                (
+                    account.id.clone(),
+                    CredentialExportScope {
+                        provider_kind: account.provider_kind.clone(),
+                        authentication_kind: account.authentication_kind.clone(),
+                    },
+                )
+            })
+            .collect())
+    }
+
     async fn load_credentials_for_export(
         &self,
         provider_kind: &ProviderKind,
-        account_ids: &[ProviderAccountId],
+        ids: &[(ProviderAccountId, String)],
     ) -> AdminStoreResult<Vec<ProviderExportCredentialInput>> {
         self.record("store.load_credentials_for_export");
-        let accounts = self.accounts.lock().expect("accounts").clone();
-        if accounts.iter().any(|account| {
-            &account.provider_kind != provider_kind
-                || !account_ids
+        let accounts = self.accounts.lock().expect("accounts");
+        ids.iter()
+            .map(|(id, auth)| {
+                let account = accounts
                     .iter()
-                    .any(|account_id| account_id.as_str() == account.id)
-        }) {
-            return Err(AdminStoreError::new(
-                AdminStoreErrorKind::NotFound,
-                "test account",
-                "credential not found",
-            ));
-        }
-        Ok(accounts
-            .into_iter()
-            .map(|account| ProviderExportCredentialInput {
-                account,
-                provider_material: document(),
+                    .find(|a| {
+                        a.id == id.as_str()
+                            && &a.provider_kind == provider_kind
+                            && &a.authentication_kind == auth
+                    })
+                    .ok_or_else(|| {
+                        AdminStoreError::new(
+                            AdminStoreErrorKind::NotFound,
+                            "test account",
+                            "credential not found",
+                        )
+                    })?;
+                Ok(ProviderExportCredentialInput {
+                    account: account.clone(),
+                    provider_material: document(),
+                })
             })
-            .collect())
+            .collect()
     }
 
     async fn commit_credential_import(
@@ -1276,6 +1313,43 @@ async fn connection_test_should_preserve_disabled_account_status() {
         events.last(),
         Some(AccountConnectionTestEvent::Failed { .. })
     ));
+}
+
+#[tokio::test]
+async fn export_validates_every_public_scope_before_loading_any_credential() {
+    let events = events();
+    let provider = FakeProviderAdmin::new("openai", events.clone());
+    let store = FakeAccountStore::new("openai", events.clone());
+    let first = store.accounts.lock().unwrap()[0].clone();
+    let mut unsupported = first.clone();
+    unsupported.id = "acct_unsupported".into();
+    unsupported.authentication_kind = "unavailable".into();
+    store.accounts.lock().unwrap().push(unsupported.clone());
+    let service = accounts_service(provider.clone(), store).await;
+    let first = ProviderAccountId::new(first.id).unwrap();
+    for second in [
+        ProviderAccountId::new(unsupported.id).unwrap(),
+        ProviderAccountId::new("acct_missing").unwrap(),
+        first.clone(),
+    ] {
+        assert!(
+            service
+                .accounts()
+                .export(&context("public-export-check"), vec![first.clone(), second])
+                .await
+                .is_err()
+        );
+    }
+    let events = events.lock().unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| **e == "store.credential_export_scopes")
+            .count(),
+        2
+    );
+    assert!(!events.contains(&"store.load_credentials_for_export"));
+    assert!(provider.export_inputs().is_empty());
 }
 
 #[tokio::test]

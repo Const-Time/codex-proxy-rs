@@ -1,11 +1,12 @@
 import type { BaseTableSort } from '@/components/base/BaseTable/columns'
-import { watchDebounced } from '@vueuse/core'
+import { useDocumentVisibility, useIntervalFn, watchDebounced } from '@vueuse/core'
 
 import { computed, onMounted, shallowRef, watch } from 'vue'
 import { getAccounts } from '@/api'
 import { toast } from '@/components/base/BaseToast'
 import { usePagedQuery } from '@/composables/usePagedQuery'
 import { errorMessage } from '@/utils/async'
+import { needsTimedAccountRefresh } from '../utils/accountRefresh'
 
 type AccountRow = Awaited<ReturnType<typeof getAccounts>>['items'][number]
 type AccountSummary = Awaited<ReturnType<typeof getAccounts>>['summary']
@@ -62,6 +63,23 @@ export function useAccountsQuery() {
     pageSize: query.pageSize.value,
     total: query.total.value,
   }))
+
+  const visibility = useDocumentVisibility()
+  let lastVisibleCheck = Date.now()
+  function refreshTimedAccounts() {
+    if (visibility.value !== 'visible' || query.loading.value)
+      return
+
+    // 给后台复查和一次重试留出时间，切回页面时也覆盖隐藏期间到期的窗口
+    const since = lastVisibleCheck - 10 * 60_000
+    const now = Date.now()
+    lastVisibleCheck = now
+    const shouldRefresh = query.items.value.some(account => needsTimedAccountRefresh(account, since, now))
+    if (shouldRefresh)
+      void query.execute({ silent: true })
+  }
+  useIntervalFn(refreshTimedAccounts, 60_000)
+  watch(visibility, refreshTimedAccounts)
 
   function handlePageChange(page: number) {
     query.page.value = page

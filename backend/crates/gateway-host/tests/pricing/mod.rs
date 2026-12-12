@@ -219,3 +219,23 @@ fn ultrafast_source_bands_preserve_promotion_and_long_context_without_rewriting_
             .contains_key("ultrafast")
     );
 }
+
+#[test]
+fn audio_input_must_match_its_own_text_band_exactly() {
+    let mut rates = model();
+    rates["input_cost_per_audio_token"] = json!(0.000002);
+    rates["input_cost_per_audio_token_above_272k_tokens"] = json!(4e-6);
+    assert_eq!(
+        decode(rates.clone()).unwrap().prices["openai"]["new-model"]
+            .bands
+            .len(),
+        4
+    );
+    for invalid in [json!(2e-6), json!("4e-6"), Value::Null] {
+        rates["input_cost_per_audio_token_above_272k_tokens"] = invalid;
+        assert!(decode(rates.clone()).is_err());
+    }
+    let mut rates = model();
+    rates["input_cost_per_audio_token_unknown"] = json!(2e-6);
+    assert!(decode(rates).is_err());
+}

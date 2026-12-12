@@ -15,6 +15,8 @@ pub mod nested;
 pub mod observation;
 pub mod probe;
 pub mod provider;
+mod recent_request_persistence;
+pub use recent_request_persistence::RecentRequestPersistence;
 pub mod response_control;
 pub mod retry_policy;
 pub mod upstream_adapter;

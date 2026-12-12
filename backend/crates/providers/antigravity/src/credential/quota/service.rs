@@ -15,7 +15,7 @@ use gateway_admin::{
 use gateway_core::{
     account::{
         AccountQuotaSignals, OpaqueProviderData, ProviderAccount, ProviderAccountId,
-        ProviderAccountStore, QuotaObservation, QuotaWriteOutcome,
+        ProviderAccountStore, QuotaObservation, QuotaObservationVersion, QuotaWriteOutcome,
     },
     lifecycle::CancellationToken,
     routing::ProviderKind,
@@ -30,6 +30,18 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+struct WindowRefresh {
+    version: QuotaObservationVersion,
+    due_at: Option<SystemTime>,
+    retry_at: Option<SystemTime>,
+}
+
+impl WindowRefresh {
+    fn is_due(&self, now: SystemTime) -> bool {
+        self.due_at.is_some_and(|at| at <= now) && self.retry_at.is_none_or(|at| at <= now)
+    }
+}
+
 pub(crate) struct QuotaService {
     kind: ProviderKind,
     accounts: Arc<dyn ProviderAccountStore>,
@@ -38,6 +50,7 @@ pub(crate) struct QuotaService {
     origin: url::Url,
     profile: Option<Arc<ProfileService>>,
     cursor: AtomicUsize,
+    window_refreshes: tokio::sync::Mutex<BTreeMap<ProviderAccountId, WindowRefresh>>,
 }
 
 impl QuotaService {
@@ -56,6 +69,7 @@ impl QuotaService {
             origin,
             profile: None,
             cursor: AtomicUsize::new(0),
+            window_refreshes: Default::default(),
         }
     }
 
@@ -219,47 +233,109 @@ impl QuotaService {
             .collect()
     }
 
+    async fn sync_window_refreshes(
+        &self,
+        refreshes: &mut BTreeMap<ProviderAccountId, WindowRefresh>,
+        versions: &BTreeMap<ProviderAccountId, QuotaObservationVersion>,
+    ) -> Result<(), WorkerTaskError> {
+        // 周期扫描只为新版本读取完整额度文档，未使用的窗口也记住已检查的版本
+        refreshes.retain(|id, entry| versions.get(id) == Some(&entry.version));
+        let changed: Vec<_> = versions
+            .keys()
+            .filter(|id| !refreshes.contains_key(*id))
+            .cloned()
+            .collect();
+        let mut outcome = Ok(());
+        for ids in changed.chunks(32) {
+            let observations = self
+                .accounts
+                .get_quotas(ids)
+                .await
+                .map_err(|_| WorkerTaskError::safe("读取 Antigravity 额度窗口失败"))?;
+            for observation in observations {
+                let Some(version) = versions.get(&observation.account_id) else {
+                    continue;
+                };
+                if version.credential_revision != observation.expected_revision
+                    || version.observed_at != observation.observed_at
+                {
+                    continue;
+                }
+                let due_at = match parse(&observation) {
+                    Ok(doc) => doc.next_window_refresh(version.observed_at),
+                    Err(_) => {
+                        outcome = Err(WorkerTaskError::safe("解析 Antigravity 额度窗口失败"));
+                        None
+                    }
+                };
+                refreshes.insert(
+                    observation.account_id,
+                    WindowRefresh {
+                        version: version.clone(),
+                        due_at,
+                        retry_at: None,
+                    },
+                );
+            }
+        }
+        outcome
+    }
+
     pub(crate) async fn reconcile(
         &self,
         cancel: &CancellationToken,
     ) -> Result<(), WorkerTaskError> {
-        let accounts = self
+        let mut accounts = self
             .accounts
             .list_for_provider(&self.kind)
             .await
             .map_err(|_| WorkerTaskError::safe("读取 Antigravity 账号失败"))?;
+        accounts.retain(|a| {
+            a.enabled()
+                && a.authentication_kind() == "oauth"
+                && !matches!(
+                    a.credential_state(),
+                    gateway_core::account::CredentialState::Invalid
+                        | gateway_core::account::CredentialState::Banned
+                )
+        });
         let ids: Vec<_> = accounts.iter().map(|a| a.id().clone()).collect();
         let mut observations: BTreeMap<_, _> = self
             .accounts
-            .get_quotas(&ids)
+            .get_quota_versions(&ids)
             .await
             .map_err(|_| WorkerTaskError::safe("读取 Antigravity 额度版本失败"))?
             .into_iter()
             .map(|o| (o.account_id.clone(), o))
             .collect();
+        let mut refreshes = self.window_refreshes.lock().await;
+        let mut outcome = self
+            .sync_window_refreshes(&mut refreshes, &observations)
+            .await;
         let now = SystemTime::now();
         let interval = Duration::from_secs(300);
         let stale_before = now - interval;
         let mut due = Vec::new();
-        for account in accounts
-            .iter()
-            .filter(|a| a.enabled() && a.authentication_kind() == "oauth")
-        {
+        for account in &accounts {
             let snapshot = observations
                 .remove(account.id())
-                .filter(|s| s.expected_revision == account.revision());
-            match snapshot {
-                None => due.push(account.id().clone()),
-                Some(_) if account.quota().exhaustion_refresh_due(now, interval) => {
-                    due.push(account.id().clone())
+                .filter(|s| s.credential_revision == account.revision());
+            let window = refreshes.get(account.id());
+            let should_refresh = match snapshot {
+                None => true,
+                Some(_) if account.quota().exhaustion_refresh_due(now, interval) => true,
+                Some(s) => {
+                    window.is_some_and(|entry| entry.is_due(now))
+                        || (!account.quota().is_exhausted()
+                            && s.observed_at <= stale_before
+                            && !window
+                                .is_some_and(|entry| entry.retry_at.is_some_and(|at| at > now)))
                 }
-                Some(s) if !account.quota().is_exhausted() && s.observed_at <= stale_before => {
-                    due.push(account.id().clone())
-                }
-                Some(_) => {}
+            };
+            if should_refresh {
+                due.push(account.id().clone());
             }
         }
-        let mut outcome = Ok(());
         if due.is_empty() {
             return outcome;
         }
@@ -267,6 +343,15 @@ impl QuotaService {
         let offset = self.cursor.fetch_add(32, Ordering::Relaxed) % due.len();
         due.rotate_left(offset);
         due.truncate(32);
+        // 仅推迟本轮实际选中的到期窗口。成功写入新版本后会重算计划。
+        for id in &due {
+            if let Some(entry) = refreshes.get_mut(id)
+                && entry.is_due(now)
+            {
+                entry.retry_at = now.checked_add(interval);
+            }
+        }
+        drop(refreshes);
         let mut results = stream::iter(due)
             .map(|id| async move {
                 tokio::select! {

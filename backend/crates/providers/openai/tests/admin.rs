@@ -386,7 +386,7 @@ async fn openai_core_provider_projects_codex_request_observation_without_routing
     .expect("OpenAI payload")
     .with_context(Map::from_iter([(
         "turn_metadata".to_owned(),
-        Value::String(r#"{"request_kind":"compaction","subagent_kind":"review"}"#.to_owned()),
+        json!(r#"{"request_kind":"compaction","subagent_kind":"review","reasoning_effort":"persistent"}"#),
     )]));
     let operation = Operation::Generate(GenerateRequest::from_protocol_payload(payload));
 
@@ -397,7 +397,7 @@ async fn openai_core_provider_projects_codex_request_observation_without_routing
 
     assert_eq!(observation.request_kind.as_deref(), Some("compaction"));
     assert_eq!(observation.subagent_kind.as_deref(), Some("review"));
-    // Codex 当前只在特定多代理预设组合下给出 reasoning_preset；普通 high 保持空值。
+    assert_eq!(observation.reasoning_effort.as_deref(), Some("high"));
     assert_eq!(observation.reasoning_preset, None);
     assert!(observation.compact);
 }

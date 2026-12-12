@@ -191,6 +191,11 @@ impl GrokAccountSessionSelector {
                     .cloned()
                     .ok_or(GrokSessionSelectorError::Unavailable)?
                     .with_provider_quota(self.quota.scheduling_signals(&account))
+                    .with_recent_requests(self.account_feedback.recent_requests(
+                        &self.provider_kind,
+                        account.id(),
+                        Some(request.upstream_model().as_str()),
+                    ))
                     .with_runtime_health(health.0, health.1);
                 Ok(AccountCandidate { account, signals })
             })
@@ -277,7 +282,12 @@ impl GrokAccountSessionSelector {
                 .load(&selected_id, selected_revision)
                 .await
                 .map_err(|_| GrokSessionSelectorError::InvalidSession)?;
-            if !loaded.account.dispatch_hours().allows_at(SystemTime::now()) {
+            if !loaded.account.dispatch_hours().allows_at(SystemTime::now())
+                || (!diagnostic
+                    && !request
+                        .account_scope()
+                        .allows_model(&selected_id, request.upstream_model().as_str()))
+            {
                 candidates.retain(|candidate| candidate.account.id() != &selected_id);
                 continue;
             }

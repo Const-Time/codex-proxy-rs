@@ -425,8 +425,10 @@ pub(crate) const ACCOUNT_SELECT_BY_IDS: &str = "select outbound_proxy_request_co
             last_error_reason, last_error_message,
             credential_observed_at, quota_observed_at, created_at, updated_at
      from provider_accounts
-     where id = any($1::text[]) and provider_kind = $2
-     order by id";
+     join unnest($1::text[], $3::text[]) with ordinality as selected(account_id, expected_auth, position)
+       on id = selected.account_id and ($3::text[] is null or authentication_kind = selected.expected_auth)
+     where provider_kind = $2
+     order by selected.position";
 
 pub(crate) const REFRESH_CANDIDATES_SELECT: &str = "select outbound_proxy_request_context(outbound_proxy_id) as request_context, coalesce((select max_websocket_connections from outbound_proxies where id = outbound_proxy_id), 0) as proxy_ws_capacity, outbound_proxy_url, id, provider_kind, name, email, upstream_user_id,
             upstream_account_id, plan_type, authentication_kind, provider_credentials_json, credential_revision,

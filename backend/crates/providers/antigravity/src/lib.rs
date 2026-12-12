@@ -23,6 +23,8 @@ use credential::{
 
 pub use billing::request_is_priceable;
 pub use chat::ChatProjection;
+#[doc(hidden)]
+pub use chat::ReplayCache;
 pub use credential::{
     oauth::{
         GoogleOAuth, Material as OAuthMaterial, OAuthRegistration,

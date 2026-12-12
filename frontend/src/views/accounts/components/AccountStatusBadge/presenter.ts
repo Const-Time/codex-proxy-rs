@@ -1,11 +1,11 @@
 import type { Component } from 'vue'
-import type { AccountErrorReason, AccountStatus } from '@/api'
+import type { AccountErrorReason, AccountModelRateLimit, AccountStatus } from '@/api'
 import { AlertTriangle, CircleCheck, Gauge, Power, Timer } from '@lucide/vue'
 
 import { formatDateTime, parseTimestamp } from '@/utils/date'
 import { errorReasonLabels, statusLabels, statusTones } from '../../constants'
 
-export type AccountStatusDisplayMode = AccountStatus | 'refresh_backoff'
+export type AccountStatusDisplayMode = AccountStatus | 'refresh_backoff' | 'model_rate_limited'
 
 type AccountStatusTone = (typeof statusTones)[AccountStatus]
 
@@ -37,6 +37,7 @@ export interface AccountStatusPresentation {
   errorText: string | null
   nextRefreshDisplay: string | null
   rateLimitRecovery: string | null
+  modelRateLimits: AccountModelRateLimit[]
   triggerLabel: string
 }
 
@@ -45,6 +46,7 @@ export interface AccountStatusPresentationInput {
   errorReason: AccountErrorReason | null
   errorMessage: string | null
   rateLimitedUntil: string | null
+  modelRateLimits?: AccountModelRateLimit[]
   nextRefreshAt: string | null
   now: number
 }
@@ -105,6 +107,14 @@ const displayDefinitions: Record<AccountStatusDisplayMode, AccountStatusDisplayD
     recoveryHint: '重新测试连接以获取最新状态。',
     icon: Gauge,
   },
+  model_rate_limited: {
+    tone: statusTones.rate_limited,
+    label: '模型限流',
+    title: '部分模型暂时限流',
+    description: '以下模型正在冷却，其他可用模型仍可正常调度。',
+    recoveryHint: '到期后自动恢复调度，期间可使用其他模型。',
+    icon: Timer,
+  },
   rate_limited: {
     tone: statusTones.rate_limited,
     label: statusLabels.rate_limited,
@@ -145,7 +155,13 @@ export function resolveAccountStatusPresentation(
   const isBackoff = input.status !== 'disabled'
     && nextRefreshTimestamp !== null
     && nextRefreshTimestamp > input.now
-  const mode: AccountStatusDisplayMode = isBackoff ? 'refresh_backoff' : input.status
+  const modelRateLimits = (input.modelRateLimits ?? []).filter(limit => Date.parse(limit.until) > input.now)
+  const modelOnly = input.status === 'rate_limited' && !input.rateLimitedUntil && !!input.modelRateLimits?.length
+  const mode: AccountStatusDisplayMode = isBackoff
+    ? 'refresh_backoff'
+    : modelOnly
+      ? (modelRateLimits.length ? 'model_rate_limited' : 'normal')
+      : input.status
   const definition = displayDefinitions[mode]
   const nextRefreshDisplay = isBackoff ? formatDateTime(nextRefreshTimestamp) : null
   const reasonLabel = input.errorReason ? errorReasonLabels[input.errorReason] : null
@@ -155,10 +171,11 @@ export function resolveAccountStatusPresentation(
     : null
   const recoveryHint = mode !== 'refresh_backoff'
     && mode !== 'rate_limited'
+    && mode !== 'model_rate_limited'
     && input.errorReason
     ? errorRecoveryHints[input.errorReason]
     : definition.recoveryHint
-  const hasDetail = input.status === 'error' || rateLimitRecovery !== null || isBackoff
+  const hasDetail = modelRateLimits.length > 0 || input.status === 'error' || rateLimitRecovery !== null || isBackoff
   const retry = nextRefreshDisplay ? ` 下次尝试：${nextRefreshDisplay}。` : ''
   const triggerLabel = `${title}。${definition.description}${retry} 点击或聚焦查看详情。`
 
@@ -174,6 +191,7 @@ export function resolveAccountStatusPresentation(
     errorText: input.errorMessage || null,
     nextRefreshDisplay,
     rateLimitRecovery,
+    modelRateLimits,
     triggerLabel,
   }
 }

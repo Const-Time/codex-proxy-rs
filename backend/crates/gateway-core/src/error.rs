@@ -1267,7 +1267,15 @@ impl GatewayError {
                 "upstream service is unavailable",
             ),
         };
-        let gateway = gateway.with_upstream_failure(error.send_state(), error.upstream_status());
+        let mut gateway =
+            gateway.with_upstream_failure(error.send_state(), error.upstream_status());
+        if matches!(
+            gateway.kind(),
+            GatewayErrorKind::AccountCapacityUnavailable | GatewayErrorKind::RateLimited
+        ) && let Some(delay) = error.retry_after()
+        {
+            gateway = gateway.with_retry_after(delay);
+        }
         let gateway = match error.diagnostic() {
             Some(diagnostic) => gateway.with_diagnostic(diagnostic.clone()),
             None => gateway,

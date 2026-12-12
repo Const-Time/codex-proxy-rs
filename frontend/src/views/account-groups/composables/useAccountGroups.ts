@@ -19,6 +19,7 @@ import { errorMessage } from '@/utils/async'
 import { normalizeRgbaHexColor } from '@/utils/color'
 import { formatDateTime } from '@/utils/date'
 import { validScope } from '@/utils/multiplierScope'
+import { copyDispatchHours, dispatchHoursError } from '@/views/accounts/utils/dispatchHours'
 import { accountModelAccessError } from '@/views/accounts/utils/modelAccess'
 import { DEFAULT_ACCOUNT_GROUP_COLOR } from '../constants'
 
@@ -116,6 +117,7 @@ export function useAccountGroups() {
     editingGroup.value = group
     form.value = {
       modelAccess: { mode: group.modelAccess?.mode ?? 'all', models: [...(group.modelAccess?.models ?? [])] },
+      dispatchHours: copyDispatchHours(group.dispatchHours),
       fastMode: group.fastMode ?? 'default',
       allowImageGeneration: group.allowImageGeneration ?? true,
       allowSubagents: group.allowSubagents ?? true,
@@ -137,7 +139,12 @@ export function useAccountGroups() {
       toast.warning('请输入分组名称')
       return
     }
-    const { modelAccess, fastMode, allowImageGeneration, allowSubagents } = form.value
+    const { dispatchHours, modelAccess, fastMode, allowImageGeneration, allowSubagents } = form.value
+    const hoursError = dispatchHoursError(dispatchHours)
+    if (hoursError) {
+      toast.warning(hoursError)
+      return
+    }
     const modelError = accountModelAccessError(modelAccess)
     if (modelError) {
       toast.warning(modelError)
@@ -171,6 +178,7 @@ export function useAccountGroups() {
         dailyLimitUsd,
         weeklyLimitUsd,
         modelMultipliers,
+        dispatchHours,
         modelAccess,
         fastMode,
         allowImageGeneration,
@@ -355,6 +363,7 @@ export function useAccountGroups() {
 function emptyForm(): AccountGroupFormValue {
   return {
     modelAccess: { mode: 'all', models: [] },
+    dispatchHours: copyDispatchHours(),
     fastMode: 'default',
     allowImageGeneration: true,
     allowSubagents: true,

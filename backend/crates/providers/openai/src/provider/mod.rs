@@ -730,6 +730,12 @@ impl Provider for CodexProvider {
                 context.client_api_key_ref().as_str(),
             );
         }
+        if !upstream_request.fingerprint_convergence && !context.is_diagnostic_required_account() {
+            crate::transport::fingerprint::scope_client_request(
+                &mut upstream_request,
+                context.client_api_key_ref().as_str(),
+            );
+        }
         let requirement = transport_requirement(&upstream_request);
         let api_http = matches!(lease.authentication(), crate::credential::CodexRuntimeAuthentication::ApiKey(auth)
             if auth.configuration.transport == crate::credential::ApiKeyTransport::Http);
@@ -911,7 +917,7 @@ fn translate_chat_request(
             UpstreamSendState::NotSent,
         )
     };
-    let body = gateway_protocol::chat_completions::responses::convert_request(source.body())
+    let mut body = gateway_protocol::chat_completions::responses::convert_request(source.body())
         .map_err(|error| {
             if error.is_target_unsupported()
                 && gateway_protocol::chat_completions::validate_request(source.body()).is_ok()
@@ -921,6 +927,7 @@ fn translate_chat_request(
                 invalid()
             }
         })?;
+    crate::compat::shorten_translated_call_ids(&mut body);
     let payload = gateway_core::operation::ProtocolPayload::json_object(PROVIDER_NAME, body)
         .map_err(|_| invalid())?
         .with_context(source.context().clone());

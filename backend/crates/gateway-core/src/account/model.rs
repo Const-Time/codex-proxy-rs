@@ -1305,6 +1305,14 @@ pub enum CredentialCasOutcome {
     Conflict,
 }
 
+/// 当前额度快照的轻量版本，不包含协议正文
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuotaObservationVersion {
+    pub account_id: ProviderAccountId,
+    pub credential_revision: CredentialRevision,
+    pub observed_at: SystemTime,
+}
+
 /// Provider quota 的一次完整观察结果。
 #[derive(Clone, PartialEq)]
 pub struct QuotaObservation {

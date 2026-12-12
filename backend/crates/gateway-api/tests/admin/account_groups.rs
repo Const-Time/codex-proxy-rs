@@ -108,6 +108,7 @@ async fn create_route_should_create_an_empty_group() {
     assert_eq!(value["data"]["record"]["fastMode"], "default");
     assert_eq!(value["data"]["record"]["allowImageGeneration"], true);
     assert_eq!(value["data"]["record"]["allowSubagents"], true);
+    assert_eq!(value["data"]["record"]["dispatchHours"]["enabled"], false);
     assert_eq!(value["data"]["configRevision"], 8);
 }
 

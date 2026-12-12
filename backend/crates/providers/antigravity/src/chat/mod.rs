@@ -1,3 +1,7 @@
+mod replay;
+use replay::Replay;
+pub use replay::ReplayCache;
+
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gateway_core::{
@@ -21,6 +25,7 @@ pub struct ChatProjection {
     stream: bool,
     include_usage: bool,
     complete_json: bool,
+    replay: Option<Replay>,
 }
 
 impl ChatProjection {
@@ -73,8 +78,23 @@ impl ChatProjection {
                 stream,
                 include_usage,
                 complete_json: false,
+                replay: None,
             },
         ))
+    }
+
+    /// 只在选中具体账号及项目后恢复本会话已完成的 Gemini Chat 历史。
+    pub fn restore_signed_history(
+        &mut self,
+        body: &mut Map<String, Value>,
+        cache: std::sync::Arc<ReplayCache>,
+        session: &gateway_core::provider_ports::ProviderSessionAffinityKey,
+        account: &gateway_core::account::ProviderAccount,
+        project: &str,
+    ) {
+        let mut replay = Replay::new(cache, session, account, project);
+        replay.restore(body);
+        self.replay = Some(replay);
     }
 
     pub fn translate(
@@ -89,6 +109,15 @@ impl ChatProjection {
             let value =
                 genai::project_response_with_request(&body, &self.identity, &self.request_options)
                     .map_err(|_| sent(Kind::Protocol))?;
+            let ids = value
+                .pointer("/choices/0/message/tool_calls")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|call| call.get("id"));
+            if self.replay.as_mut().is_some_and(|r| !r.observe(&body, ids)) {
+                self.replay = None;
+            }
             self.complete_json = true;
             if self.stream {
                 let chunks = completion_chunks(&value, self.include_usage)
@@ -107,14 +136,29 @@ impl ChatProjection {
             .encoder
             .push_event(event.event_type(), event.data())
             .map_err(|_| sent(Kind::Protocol))?;
+        let ids = chunks
+            .iter()
+            .filter_map(|chunk| chunk.pointer("/choices/0/delta/tool_calls/0/id"));
+        if self
+            .replay
+            .as_mut()
+            .is_some_and(|r| !r.observe(event.data(), ids))
+        {
+            self.replay = None;
+        }
         wire_events(chunks)
     }
 
     pub fn finish(&mut self) -> Result<Vec<ProtocolWireEvent>, ProviderError> {
-        if self.complete_json {
-            return Ok(Vec::new());
+        let frames = if self.complete_json {
+            Vec::new()
+        } else {
+            wire_events(self.encoder.finish().map_err(|_| sent(Kind::Protocol))?)?
+        };
+        if let Some(replay) = self.replay.take() {
+            replay.commit();
         }
-        wire_events(self.encoder.finish().map_err(|_| sent(Kind::Protocol))?)
+        Ok(frames)
     }
 }
 

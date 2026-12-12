@@ -186,6 +186,10 @@ impl ProviderAdmin for AntigravityAdmin {
         self.quota.read(&request.account_id).await
     }
 
+    fn supports_credential_export(&self, authentication_kind: &str) -> bool {
+        authentication_kind == "oauth"
+    }
+
     async fn export_credentials(
         &self,
         credentials: Vec<ProviderExportCredentialInput>,

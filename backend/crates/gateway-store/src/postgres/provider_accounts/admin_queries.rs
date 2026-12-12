@@ -14,6 +14,7 @@ pub(crate) async fn load_admin_account_page(
     query: &AdminAccountListQuery,
     now: DateTime<Utc>,
     active_rate_limited_ids: Vec<String>,
+    active_model_revisions: Vec<(String, i64)>,
 ) -> AdminStoreResult<AdminAccountPageRows> {
     validate_group_filter(pool, query.group_filter.as_ref()).await?;
 
@@ -28,34 +29,43 @@ pub(crate) async fn load_admin_account_page(
         Some(AccountGroupFilter::Group(group_id)) => (1_i16, Some(group_id.as_str().to_owned())),
         Some(AccountGroupFilter::Ungrouped) => (2_i16, None),
     };
+    let (model_accounts, model_revisions): (Vec<_>, Vec<_>) =
+        active_model_revisions.into_iter().unzip();
     let page_size = i64::from(query.page_size.get());
     let offset = i64::from(query.page - 1).saturating_mul(page_size);
     let order_by = admin_account_order(query.sort);
-    let usage_join = query.sort.is_some_and(|sort| {
-        matches!(
-            sort.field,
-            AdminAccountSortField::Usage | AdminAccountSortField::LastUsedAt
-        )
-    });
+    // Rank only matching accounts. The partial account/time index can stop at
+    // the first completed row when the caller only needs the last-use time.
     let completed_usage = completed_usage_fact_predicate("mr");
-    let usage_join = if usage_join {
-        format!(
+    let usage_join = match query.sort.map(|sort| sort.field) {
+        Some(AdminAccountSortField::LastUsedAt) => format!(
+            "left join lateral (
+               select mr.started_at as last_used_at
+                 from model_requests mr
+                where mr.provider_account_ref = filtered.id
+                  and mr.started_at >= $2 - make_interval(days => settings.usage_retention_days::int)
+                  and mr.started_at < $2
+                  and {completed_usage}
+                order by mr.started_at desc, mr.id desc
+                limit 1
+             ) usage on true"
+        ),
+        Some(AdminAccountSortField::Usage) => format!(
             "left join (
                select mr.provider_account_ref,
                       coalesce(sum(coalesce(
                         mr.total_tokens,
                         coalesce(mr.input_tokens, 0) + coalesce(mr.output_tokens, 0)
-                      )), 0)::bigint as total_tokens,
-                      max(mr.started_at) as last_used_at
-                 from model_requests mr
+                      )), 0)::bigint as total_tokens
+                 from filtered eligible
+                 join model_requests mr on mr.provider_account_ref = eligible.id
                 where mr.started_at >= $2 - make_interval(days => settings.usage_retention_days::int)
                   and mr.started_at < $2
                   and {completed_usage}
                 group by mr.provider_account_ref
              ) usage on usage.provider_account_ref = a.id"
-        )
-    } else {
-        String::new()
+        ),
+        _ => String::new(),
     };
 
     let statement = format!(
@@ -66,7 +76,9 @@ pub(crate) async fn load_admin_account_page(
                     when a.credential_state <> 'ready'
                       or a.access_token_expires_at <= $2 then 'error'
                     when a.quota_access_state = 'exhausted' then 'quota_exhausted'
-                    when a.id = any($1::text[]) then 'rate_limited'
+                    when a.id = any($1::text[]) or (a.id, a.credential_revision) in (
+                       select * from unnest($10::text[], $11::bigint[])
+                    ) then 'rate_limited'
                     else 'normal'
                   end as admin_status
              from provider_accounts a
@@ -156,6 +168,8 @@ pub(crate) async fn load_admin_account_page(
         .bind(group_id)
         .bind(page_size)
         .bind(offset)
+        .bind(model_accounts)
+        .bind(model_revisions)
         .fetch_all(pool)
         .await
         .map_err(|_| admin_store_error(ENTITY, postgres_unavailable("load admin account page")))?;

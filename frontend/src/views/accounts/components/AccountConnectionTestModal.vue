@@ -64,6 +64,8 @@ function connectionLogClass(tone: string) {
         <AccountStatusBadge
           :status="account.status"
           :error-reason="account.errorReason"
+          :rate-limited-until="account.quota.rateLimitedUntil"
+          :model-rate-limits="account.quota.modelRateLimits"
           :error-message="account.errorMessage"
           :next-refresh-at="account.nextRefreshAt"
           variant="pill"

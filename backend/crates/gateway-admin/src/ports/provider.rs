@@ -302,6 +302,11 @@ pub trait ProviderAdmin: Send + Sync {
         refresh: bool,
     ) -> Result<ProviderModels, ProviderAdminError>;
 
+    /// Check public metadata before any credential material is loaded.
+    fn supports_credential_export(&self, _authentication_kind: &str) -> bool {
+        false
+    }
+
     async fn export_credentials(
         &self,
         credentials: Vec<ProviderExportCredentialInput>,

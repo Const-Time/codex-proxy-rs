@@ -37,7 +37,14 @@ export interface AccountQuotaCredits {
   balance: string | null
 }
 
+export interface AccountModelRateLimit {
+  model: string
+  until: string
+  untilDisplay: string
+}
+
 export interface AccountQuota {
+  modelRateLimits?: AccountModelRateLimit[]
   credits: AccountQuotaCredits | null
   refreshedAtDisplay: string
   limitReached: boolean
