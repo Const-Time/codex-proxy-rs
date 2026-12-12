@@ -12,6 +12,7 @@ use rand_core::{OsRng, RngCore as _};
 use crate::{
     model::{
         AdminError, MutationContext,
+        observability::DashboardWireProfile,
         settings::{
             AdminApiKey, AdminApiKeyMutation, ProviderRequestProfile, RegeneratedAdminApiKey,
             ReplaceRuntimeSettings, RuntimeSettings,
@@ -46,6 +47,10 @@ pub trait SettingsService: Send + Sync {
         command: crate::model::pricing::UpdatePricing,
     ) -> Result<(), AdminError>;
     async fn load(&self) -> Result<RuntimeSettings, AdminError>;
+    async fn refresh_client_release(
+        &self,
+        provider: &ProviderKind,
+    ) -> Result<DashboardWireProfile, AdminError>;
     fn client_profile_options(
         &self,
         provider: &ProviderKind,
@@ -284,6 +289,18 @@ impl SettingsService for DefaultSettingsService {
             .load_runtime_settings()
             .await
             .map_err(|error| map_store_error(error, "runtime settings"))
+    }
+
+    async fn refresh_client_release(
+        &self,
+        provider: &ProviderKind,
+    ) -> Result<DashboardWireProfile, AdminError> {
+        self.providers
+            .require(provider)
+            .map_err(|error| map_provider_error(error, "provider client release"))?
+            .refresh_client_release()
+            .await
+            .map_err(|error| map_provider_error(error, "provider client release"))
     }
 
     fn client_profile_options(

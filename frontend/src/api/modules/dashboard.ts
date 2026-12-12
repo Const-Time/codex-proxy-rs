@@ -196,6 +196,15 @@ export function getDashboardSummary(data: DashboardQuery, signal?: AbortSignal) 
   })
 }
 
+export function refreshDashboardWireProfile(provider: string, signal?: AbortSignal) {
+  return request<DashboardWireProfile>({
+    url: `/api/admin/dashboard/wire-profiles/${encodeURIComponent(provider)}/refresh`,
+    method: 'POST',
+    timeout: 55_000,
+    signal,
+  })
+}
+
 export function getDashboardTrend(data: DashboardQuery, signal?: AbortSignal) {
   return request<DashboardTrendResponse>({
     url: '/api/admin/dashboard/trend',

@@ -76,6 +76,29 @@ async fn failed_release_refresh_should_keep_last_successful_version() {
     );
 }
 
+#[tokio::test]
+async fn release_refresh_rejects_overlap_and_can_restart_after_cancellation() {
+    struct PendingRelease;
+
+    impl GrokCliReleaseTransport for PendingRelease {
+        fn fetch(&self) -> BoxFuture<'_, Result<String, GrokCliReleaseError>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    let service = GrokCliReleaseService::new(wire_profile(), Arc::new(PendingRelease));
+    let mut first = Box::pin(service.refresh());
+    assert!(futures::poll!(first.as_mut()).is_pending());
+    assert!(matches!(
+        service.clone().refresh().await,
+        Err(GrokCliReleaseError::RefreshInProgress)
+    ));
+    assert_eq!(service.status().snapshot().checked_at, None);
+    drop(first);
+    let mut next = Box::pin(service.refresh());
+    assert!(futures::poll!(next.as_mut()).is_pending());
+}
+
 fn wire_profile() -> XaiWireProfileState {
     XaiWireProfileState::new(XaiWireProfileConfig {
         client_identifier: "grok-shell".to_owned(),

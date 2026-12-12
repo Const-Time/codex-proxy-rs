@@ -28,6 +28,7 @@ pub const CODEX_DESKTOP_APPCAST_URL: &str =
 pub const APPCAST_POLL_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 const APPCAST_TIMEOUT: Duration = Duration::from_secs(30);
+const MANUAL_REFRESH_TIMEOUT: Duration = Duration::from_secs(50);
 const MAX_APPCAST_BYTES: usize = 1024 * 1024;
 const ARTIFACT_PROFILE_CACHE_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const ARTIFACT_PROFILE_SCHEMA_VERSION: u64 = 1;
@@ -415,6 +416,7 @@ pub struct CodexDesktopReleaseService {
     profile: CodexWireProfileState,
     cache: CodexArtifactProfileCache,
     verified: Arc<RwLock<Option<CodexBundledReleaseProfile>>>,
+    refresh_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl CodexDesktopReleaseService {
@@ -435,6 +437,7 @@ impl CodexDesktopReleaseService {
             profile,
             cache,
             verified: Arc::new(RwLock::new(verified)),
+            refresh_lock: Arc::default(),
         }
     }
 
@@ -445,8 +448,32 @@ impl CodexDesktopReleaseService {
 
     /// 执行一次有界检查；失败只更新观察状态，不修改上一份成功画像。
     pub async fn refresh(&self) -> Result<CodexDesktopRelease, CodexDesktopReleaseError> {
+        self.refresh_with_budget(None).await
+    }
+
+    pub(crate) async fn refresh_from_admin(
+        &self,
+    ) -> Result<CodexDesktopRelease, CodexDesktopReleaseError> {
+        self.refresh_with_budget(Some(MANUAL_REFRESH_TIMEOUT)).await
+    }
+
+    async fn refresh_with_budget(
+        &self,
+        budget: Option<Duration>,
+    ) -> Result<CodexDesktopRelease, CodexDesktopReleaseError> {
+        let _guard = self
+            .refresh_lock
+            .try_lock()
+            .map_err(|_| CodexDesktopReleaseError::RefreshInProgress)?;
         let checked_at = Utc::now();
-        let result = self.refresh_inner(checked_at).await;
+        let check = self.refresh_inner(checked_at);
+        let result = match budget {
+            Some(budget) => match tokio::time::timeout(budget, check).await {
+                Ok(result) => result,
+                Err(_) => Err(CodexDesktopReleaseError::RefreshTimeout),
+            },
+            None => check.await,
+        };
         match result {
             Ok(release) => {
                 self.status.record_success(checked_at, release.clone());
@@ -639,6 +666,10 @@ fn numeric_dotted_version(value: &str) -> bool {
 /// Desktop appcast 的稳定、无响应正文错误分类。
 #[derive(Debug, thiserror::Error)]
 pub enum CodexDesktopReleaseError {
+    #[error("Codex Desktop release check is already in progress")]
+    RefreshInProgress,
+    #[error("Codex Desktop release check timed out")]
+    RefreshTimeout,
     #[error("Codex Desktop appcast client initialization failed")]
     ClientInitialization,
     #[error("Codex Desktop appcast endpoint is invalid")]

@@ -197,7 +197,12 @@ impl ScheduledTask for OpenAiDesktopReleaseTask {
                 () = context.cancellation().cancelled() => return Ok(()),
                 result = &mut refresh => result,
             };
-            if let Err(error) = result {
+            if let Err(error) = result
+                && !matches!(
+                    error,
+                    crate::transport::profile::CodexDesktopReleaseError::RefreshInProgress
+                )
+            {
                 // 上游检查失败已经作为 Provider 观察事实保存；本周期本身正常完成，
                 // 避免 Host 的短退避持续请求固定官方 appcast。
                 tracing::warn!(error = %error, "OpenAI Desktop release check failed");

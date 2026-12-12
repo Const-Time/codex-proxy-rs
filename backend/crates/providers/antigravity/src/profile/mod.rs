@@ -97,6 +97,19 @@ impl ProfileService {
         })
     }
 
+    pub async fn refresh_release(&self) -> Result<DashboardWireProfile, ProviderAdminError> {
+        let selection = self.stored().await?;
+        if selection.version_mode == VersionMode::Fixed {
+            return Err(ProviderAdminError::new(ProviderAdminErrorKind::Invalid)
+                .with_public_message("请先将 Antigravity 版本设置为跟随最新版"));
+        }
+        if !self.releases.try_refresh_target(selection.target()).await {
+            return Err(ProviderAdminError::new(ProviderAdminErrorKind::Conflict)
+                .with_public_message("Antigravity 正在检查官方发布，请稍后重试"));
+        }
+        self.dashboard().await
+    }
+
     pub async fn dashboard(&self) -> Result<DashboardWireProfile, ProviderAdminError> {
         let selection = self.stored().await?;
         let (profile, snapshot) = self.resolve(&selection);

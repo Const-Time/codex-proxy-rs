@@ -1,7 +1,9 @@
 <script setup lang="ts">
+import type { DashboardWireProfile } from '@/api/modules/dashboard'
 import { Box, CheckCircle2, Monitor, RefreshCw, ShieldCheck, Terminal, TriangleAlert } from '@lucide/vue'
 
 import { computed, shallowRef, watch } from 'vue'
+import BaseButton from '@/components/base/BaseButton.vue'
 import BaseCard from '@/components/base/BaseCard.vue'
 import BaseEmpty from '@/components/base/BaseEmpty.vue'
 import BaseSegmented from '@/components/base/BaseSegmented.vue'
@@ -9,31 +11,16 @@ import { AntigravityIcon, OpenaiIcon, XaiIcon } from '@/components/icons/BrandIc
 import { formatDateTime } from '@/utils/date'
 import { formatProviderLabel } from '@/utils/providers'
 
-interface WireProfile {
-  provider: string
-  product: string
-  version: string
-  build?: string | null
-  target: {
-    osType: string
-    osVersion: string
-    arch: string
-    terminal: string
-  }
-  userAgent: string
-  attributes: Array<{ label: string, value: string }>
-  verifiedAt?: string | null
-  release?: {
-    status?: 'unchecked' | 'aligned' | 'review_required' | 'check_failed'
-    checkedAt?: string | null
-    latestVersion?: string | null
-    latestBuild?: string | null
-    error?: string | null
-  } | null
-}
-
 const props = defineProps<{
-  profiles: WireProfile[]
+  profiles: DashboardWireProfile[]
+  showReleaseRefresh: boolean
+  releaseRefreshingProvider: string
+  refreshDisabled: boolean
+  refreshError?: { provider: string, message: string }
+}>()
+
+const emit = defineEmits<{
+  refreshRelease: [provider: string]
 }>()
 
 const activeProvider = shallowRef('')
@@ -55,6 +42,20 @@ const providerOptions = computed(() =>
 const profile = computed(
   () => props.profiles.find(item => item.provider === activeProvider.value) ?? props.profiles[0] ?? null,
 )
+
+const canRefreshRelease = computed(() =>
+  props.showReleaseRefresh && Boolean(profile.value?.release),
+)
+
+const releaseRefreshing = computed(() => props.releaseRefreshingProvider === profile.value?.provider)
+
+const releaseError = computed(() => {
+  const current = profile.value
+  if (props.refreshError && props.refreshError.provider === current?.provider)
+    return props.refreshError.message
+  const release = current?.release
+  return release?.status === 'check_failed' ? release.error || '官方发布检查失败' : ''
+})
 
 const versionParts = computed(() => {
   const version = profile.value?.version ?? ''
@@ -201,7 +202,7 @@ function providerLabel(provider: string) {
           aria-label="请求身份组成"
           class="grid min-w-0 flex-1 content-between gap-6 rounded-cp-lg bg-cp-fill-alter/70 px-5 py-5.5 sm:px-6 sm:py-5"
           :class="
-            verifiedLabel || checkedLabel
+            verifiedLabel || checkedLabel || canRefreshRelease
               ? 'sm:grid-rows-[auto_minmax(0,1fr)_auto_auto]'
               : 'sm:grid-rows-[auto_minmax(0,1fr)_auto]'
           "
@@ -294,11 +295,29 @@ function providerLabel(provider: string) {
           </dl>
 
           <footer
-            v-if="verifiedLabel || checkedLabel"
-            class="flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[10px] leading-none font-emphasis text-cp-text-quaternary"
+            v-if="verifiedLabel || checkedLabel || canRefreshRelease"
+            class="flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-2"
           >
-            <span v-if="verifiedLabel" :title="profile.userAgent">{{ verifiedLabel }}</span>
-            <span v-if="checkedLabel">{{ checkedLabel }}</span>
+            <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-[10px] leading-none font-emphasis text-cp-text-quaternary">
+              <span v-if="verifiedLabel" :title="profile.userAgent">{{ verifiedLabel }}</span>
+              <span v-if="checkedLabel" aria-live="polite">{{ checkedLabel }}</span>
+            </div>
+            <BaseButton
+              v-if="canRefreshRelease"
+              variant="ghost"
+              size="sm"
+              :loading="releaseRefreshing"
+              :disabled="refreshDisabled || !!releaseRefreshingProvider"
+              @click="emit('refreshRelease', profile.provider)"
+            >
+              <template #icon>
+                <RefreshCw :size="14" />
+              </template>
+              {{ releaseRefreshing ? '检查中' : '检查并更新' }}
+            </BaseButton>
+            <p v-if="canRefreshRelease && releaseError" class="m-0 basis-full text-cp-xs text-cp-error-text" role="alert">
+              {{ releaseError }}
+            </p>
           </footer>
         </section>
       </div>

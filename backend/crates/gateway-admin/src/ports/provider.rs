@@ -145,6 +145,11 @@ pub trait ProviderAdmin: Send + Sync {
         self.dashboard_wire_profile()
     }
 
+    /// Checks the official release for the provider's saved runtime profile.
+    async fn refresh_client_release(&self) -> Result<DashboardWireProfile, ProviderAdminError> {
+        Err(ProviderAdminError::new(ProviderAdminErrorKind::Unsupported))
+    }
+
     fn client_profile_options(&self) -> Result<OpaqueProviderData, ProviderAdminError> {
         Err(ProviderAdminError::new(ProviderAdminErrorKind::Unsupported))
     }

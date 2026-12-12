@@ -92,7 +92,12 @@ impl ScheduledTask for XaiCliReleaseTask {
                 () = context.cancellation().cancelled() => return Ok(()),
                 result = &mut refresh => result,
             };
-            if let Err(error) = result {
+            if let Err(error) = result
+                && !matches!(
+                    error,
+                    crate::transport::profile::GrokCliReleaseError::RefreshInProgress
+                )
+            {
                 tracing::warn!(error = %error, "xAI CLI release check failed");
             }
             Ok(())

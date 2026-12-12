@@ -211,6 +211,80 @@ fn desktop_release_status_should_preserve_the_existing_dashboard_wire_values() {
 }
 
 #[tokio::test]
+async fn release_refresh_returns_the_selected_dashboard_profile_only_to_admins() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Method, Request, StatusCode, header},
+    };
+    use gateway_admin::ports::provider::{ProviderAdminError, ProviderAdminErrorKind};
+    use gateway_api::admin::observability;
+    use tower::ServiceExt as _;
+
+    use crate::admin::{AdminTestFixture, AdminTestState};
+
+    let fixture = AdminTestFixture::new().await;
+    fixture.auth.insert_session("valid-session");
+    fixture
+        .auth
+        .insert_user_session("ordinary-session", "ordinary");
+    let router = observability::router::<AdminTestState>().with_state(fixture.state());
+    let request = |provider: &str, session: &str| {
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!(
+                "/api/admin/dashboard/wire-profiles/{provider}/refresh"
+            ))
+            .header(header::COOKIE, format!("cpr_admin_session={session}"))
+            .header("x-request-id", "req_dashboard_release_refresh")
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    for provider in ["antigravity", "openai", "xai"] {
+        for (session, expected) in [
+            ("", StatusCode::UNAUTHORIZED),
+            ("ordinary-session", StatusCode::FORBIDDEN),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(request(provider, session))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+        }
+
+        let response = router
+            .clone()
+            .oneshot(request(provider, "valid-session"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let data = &value["data"];
+        assert_eq!(data["provider"], provider);
+        assert_eq!(data["version"], "2.40.0");
+        assert_eq!(data["userAgent"], format!("{provider}/2.40.0"));
+        assert_eq!(data["release"]["status"], "aligned");
+        assert!(data["release"]["checkedAt"].is_string());
+    }
+
+    let response = router
+        .clone()
+        .oneshot(request("unknown", "valid-session"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    *fixture.provider_error.lock().unwrap() =
+        Some(ProviderAdminError::new(ProviderAdminErrorKind::Conflict));
+    let response = router
+        .oneshot(request("openai", "valid-session"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
 async fn dashboard_summary_should_include_quota_exhaustion_in_unavailable_headline_count() {
     use axum::{
         body::{Body, to_bytes},

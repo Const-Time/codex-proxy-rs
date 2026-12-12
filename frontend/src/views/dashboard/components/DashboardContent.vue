@@ -32,6 +32,9 @@ withDefaults(
     healthTimeline: DashboardSnapshotView['healthTimeline']
     accountUsage: DashboardSnapshotView['accountUsage']
     wireProfiles: DashboardSnapshotView['wireProfiles']
+    showReleaseRefresh?: boolean
+    releaseRefreshingProvider?: string
+    releaseRefreshError?: { provider: string, message: string }
     usageRecords: DashboardSnapshotView['usageRecords']
     poolSummary: DashboardSnapshotView['poolSummary']
     capacityInfo: DashboardSnapshotView['capacityInfo']
@@ -44,11 +47,14 @@ withDefaults(
     trendLoading: false,
     trendError: '',
     summaryError: '',
+    showReleaseRefresh: false,
+    releaseRefreshingProvider: '',
   },
 )
 
 const emit = defineEmits<{
   refresh: []
+  refreshWireRelease: [provider: string]
   trendChange: [kind: DashboardTrendKind]
 }>()
 
@@ -68,7 +74,7 @@ const trendKind = defineModel<DashboardTrendKind>('trendKind', { required: true 
           size="md"
           label="刷新概览"
           :loading="loading || refreshing"
-          :disabled="loading || refreshing"
+          :disabled="loading || refreshing || !!releaseRefreshingProvider"
           @click="emit('refresh')"
         >
           <template #loading>
@@ -81,7 +87,7 @@ const trendKind = defineModel<DashboardTrendKind>('trendKind', { required: true 
 
     <div v-if="summaryError" class="mt-3 flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-cp-lg bg-cp-warning-container px-4 py-3 text-cp-sm text-cp-warning-on-container" role="alert">
       <span>{{ lastRefreshedAt ? '刷新失败，显示上次更新的数据。' : '概览加载失败。' }} {{ summaryError }}</span>
-      <BaseButton variant="secondary" size="sm" :disabled="loading || refreshing" @click="emit('refresh')">
+      <BaseButton variant="secondary" size="sm" :disabled="loading || refreshing || !!releaseRefreshingProvider" @click="emit('refresh')">
         重试
       </BaseButton>
     </div>
@@ -105,7 +111,14 @@ const trendKind = defineModel<DashboardTrendKind>('trendKind', { required: true 
           :error="trendError"
           @trend-change="emit('trendChange', $event)"
         />
-        <WireProfileCard :profiles="wireProfiles" />
+        <WireProfileCard
+          :profiles="wireProfiles"
+          :show-release-refresh="showReleaseRefresh"
+          :release-refreshing-provider="releaseRefreshingProvider"
+          :refresh-disabled="loading || refreshing"
+          :refresh-error="releaseRefreshError"
+          @refresh-release="emit('refreshWireRelease', $event)"
+        />
       </section>
 
       <AccountOverviewCard

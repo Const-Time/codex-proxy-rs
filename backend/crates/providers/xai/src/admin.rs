@@ -55,7 +55,9 @@ use crate::credential::{
     PreparedGrokCredentialRotation, PreparedGrokCredentialRotationGuard, RedirectUriAllowlist,
     RotateManagedGrokCredential, SecretValue, VerifiedGrokAccount, VerifiedTokenSet,
 };
-use crate::transport::profile::{GrokCliReleaseSnapshot, GrokCliReleaseStatus};
+use crate::transport::profile::{
+    GrokCliReleaseError, GrokCliReleaseService, GrokCliReleaseSnapshot,
+};
 use crate::transport::{GROK_CLI_BASE_URL, XAI_PROVIDER_NAME, grok_billing_breakdown_with_tier};
 
 const PENDING_SCHEMA_VERSION: u64 = 3;
@@ -133,7 +135,7 @@ impl AuthorizationCommitGuard for XaiAuthorizationCommitGuard {
 pub(crate) struct XaiAdminProvider {
     provider_kind: ProviderKind,
     wire_profile: XaiWireProfileState,
-    cli_release: GrokCliReleaseStatus,
+    cli_release: Arc<GrokCliReleaseService>,
     accounts: Arc<dyn ProviderAccountStore>,
     repository: GrokCredentialRepository,
     oauth_config: GrokOAuthConfig,
@@ -163,7 +165,7 @@ impl XaiAdminProvider {
         wire_profile: XaiWireProfileState,
         accounts: Arc<dyn ProviderAccountStore>,
         services: XaiAdminServices,
-        cli_release: GrokCliReleaseStatus,
+        cli_release: Arc<GrokCliReleaseService>,
     ) -> Self {
         Self {
             provider_kind,
@@ -347,7 +349,10 @@ impl ProviderAdmin for XaiAdminProvider {
 
     fn dashboard_wire_profile(&self) -> Option<DashboardWireProfile> {
         let profile = self.wire_profile.snapshot();
-        let release = dashboard_cli_release(&profile.client_version, self.cli_release.snapshot());
+        let release = dashboard_cli_release(
+            &profile.client_version,
+            self.cli_release.status().snapshot(),
+        );
         Some(DashboardWireProfile {
             provider: self.provider_kind.as_str().to_owned(),
             product: "Grok Build".to_owned(),
@@ -383,6 +388,15 @@ impl ProviderAdmin for XaiAdminProvider {
             verified_at: Some(profile.verified_at),
             release: Some(release),
         })
+    }
+
+    async fn refresh_client_release(&self) -> Result<DashboardWireProfile, ProviderAdminError> {
+        if let Err(GrokCliReleaseError::RefreshInProgress) = self.cli_release.refresh().await {
+            return Err(provider_error(ProviderAdminErrorKind::Conflict)
+                .with_public_message("xAI 正在检查官方制品，请稍后重试"));
+        }
+        self.dashboard_wire_profile()
+            .ok_or_else(|| provider_error(ProviderAdminErrorKind::Internal))
     }
 
     fn calculated_billing(

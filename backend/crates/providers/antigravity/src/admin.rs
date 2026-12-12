@@ -97,6 +97,10 @@ impl ProviderAdmin for AntigravityAdmin {
         }
     }
 
+    async fn refresh_client_release(&self) -> Result<DashboardWireProfile, ProviderAdminError> {
+        self.profiles.refresh_release().await
+    }
+
     fn client_profile_options(&self) -> Result<OpaqueProviderData, ProviderAdminError> {
         Ok(crate::profile::options())
     }

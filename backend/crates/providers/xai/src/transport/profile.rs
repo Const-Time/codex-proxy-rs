@@ -146,6 +146,7 @@ pub struct GrokCliReleaseService {
     profile: XaiWireProfileState,
     transport: Arc<dyn GrokCliReleaseTransport>,
     status: GrokCliReleaseStatus,
+    refresh_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl GrokCliReleaseService {
@@ -155,6 +156,7 @@ impl GrokCliReleaseService {
             profile,
             transport,
             status: GrokCliReleaseStatus::default(),
+            refresh_lock: Arc::default(),
         }
     }
 
@@ -164,6 +166,10 @@ impl GrokCliReleaseService {
     }
 
     pub async fn refresh(&self) -> Result<String, GrokCliReleaseError> {
+        let _guard = self
+            .refresh_lock
+            .try_lock()
+            .map_err(|_| GrokCliReleaseError::RefreshInProgress)?;
         let checked_at = Utc::now();
         let result = self.transport.fetch().await;
         match result {
@@ -240,6 +246,8 @@ fn parse_release(body: &[u8]) -> Result<String, GrokCliReleaseError> {
 
 #[derive(Debug, thiserror::Error)]
 pub enum GrokCliReleaseError {
+    #[error("Grok CLI release check is already in progress")]
+    RefreshInProgress,
     #[error("Grok CLI release client initialization failed")]
     ClientInitialization,
     #[error("Grok CLI release endpoint is invalid")]

@@ -1,5 +1,8 @@
 //! 固定 `/api/admin` 观测路由与 handler。
 
+use axum::{extract::Path, routing::post};
+use gateway_core::routing::ProviderKind;
+
 use super::*;
 
 pub fn router<S>() -> Router<S>
@@ -9,6 +12,10 @@ where
     Router::new()
         .route("/api/admin/dashboard/summary", get(dashboard_summary::<S>))
         .route("/api/admin/dashboard/trend", get(dashboard_trend::<S>))
+        .route(
+            "/api/admin/dashboard/wire-profiles/{provider}/refresh",
+            post(refresh_wire_profile::<S>),
+        )
         .route("/api/admin/usage/records", get(usage_records::<S>))
         .route(
             "/api/admin/usage/records/detail",
@@ -50,6 +57,28 @@ where
     Ok(AdminResponse::new(
         StatusCode::OK,
         AdminEnvelope::ok(dashboard_view(result, kind)),
+    ))
+}
+
+async fn refresh_wire_profile<S>(
+    _auth: AdminAuth,
+    State(state): State<S>,
+    Path(provider): Path<String>,
+) -> Result<impl IntoResponse, AdminError>
+where
+    S: AdminSessionState + Send + Sync,
+{
+    let provider =
+        ProviderKind::new(provider).map_err(|_| AdminError::bad_request("Provider 标识不合法"))?;
+    let profile = state
+        .admin_services()
+        .settings()
+        .refresh_client_release(&provider)
+        .await
+        .map_err(map_service_error)?;
+    Ok(AdminResponse::new(
+        StatusCode::OK,
+        AdminEnvelope::ok(wire_profile_view(profile)),
     ))
 }
 

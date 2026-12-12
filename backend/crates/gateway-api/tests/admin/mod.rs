@@ -1382,6 +1382,47 @@ impl ProviderAdmin for UnusedProvider {
         None
     }
 
+    async fn refresh_client_release(
+        &self,
+    ) -> Result<gateway_admin::model::observability::DashboardWireProfile, ProviderAdminError> {
+        use gateway_admin::model::observability::{
+            DashboardDesktopRelease, DashboardWireProfile, DashboardWireTarget,
+            DesktopReleaseStatus,
+        };
+
+        if let Some(error) = self.error.lock().expect("provider error").clone() {
+            return Err(error);
+        }
+        Ok(DashboardWireProfile {
+            provider: self.kind.as_str().to_owned(),
+            product: self.kind.as_str().to_owned(),
+            version: "2.40.0".to_owned(),
+            build: None,
+            target: DashboardWireTarget {
+                os_type: "macOS".to_owned(),
+                os_version: String::new(),
+                arch: "arm64".to_owned(),
+                terminal: String::new(),
+            },
+            user_agent: format!("{}/2.40.0", self.kind),
+            attributes: Vec::new(),
+            verified_at: None,
+            release: Some(DashboardDesktopRelease {
+                status: DesktopReleaseStatus::Current,
+                checked_at: Some(Utc::now()),
+                latest_version: Some("2.40.0".to_owned()),
+                latest_build: Some("123".to_owned()),
+                download_url: None,
+                published_at: None,
+                minimum_system_version: None,
+                hardware_requirements: None,
+                download_size: None,
+                signature_present: None,
+                error: None,
+            }),
+        })
+    }
+
     fn calculated_billing(
         &self,
         _: &gateway_admin::model::observability::ProviderBillingInput,

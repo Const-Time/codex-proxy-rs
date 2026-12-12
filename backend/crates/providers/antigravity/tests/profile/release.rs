@@ -97,6 +97,18 @@ async fn desktop_metadata_selects_one_exact_target_and_updates_the_latest_identi
 }
 
 #[tokio::test]
+async fn manual_check_requires_the_latest_version_policy() {
+    use gateway_admin::ports::provider::ProviderAdminErrorKind;
+
+    let (profiles, _) = services(configuration("desktop", "macos", Some("2.39.0")));
+    let error = profiles.refresh_release().await.unwrap_err();
+    assert_eq!(error.kind(), ProviderAdminErrorKind::Invalid);
+    let profile = profiles.dashboard().await.unwrap();
+    assert_eq!(profile.version, "2.39.0");
+    assert!(profile.release.is_none());
+}
+
+#[tokio::test]
 async fn failed_check_retains_the_accepted_release_and_its_timestamp() {
     let configuration = configuration("cli", "linux", None);
     let target = Selection::parse(&configuration).unwrap().target();
@@ -108,4 +120,12 @@ async fn failed_check_retains_the_accepted_release_and_its_timestamp() {
     let retained = profiles.view(None).await.unwrap().release.unwrap();
     assert_eq!(retained.download_url, original.download_url);
     assert_eq!(retained.checked_at, original.checked_at);
+    let dashboard = profiles.dashboard().await.unwrap();
+    assert_eq!(dashboard.version, original.version);
+    let release = dashboard.release.unwrap();
+    assert_eq!(
+        release.status,
+        gateway_admin::model::observability::DesktopReleaseStatus::Failed,
+    );
+    assert_eq!(release.latest_version.as_deref(), Some("1.5.17"));
 }

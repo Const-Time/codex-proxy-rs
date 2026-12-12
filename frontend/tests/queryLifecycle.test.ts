@@ -161,6 +161,74 @@ test('dashboard cancels superseded trends and disposed requests, and skips hidde
   assert.equal(view.trendError.value, '')
 })
 
+test('manual artifact refresh updates only the selected provider and aborts when leaving the dashboard', async () => {
+  const providers = ['antigravity', 'openai', 'xai'] as const
+  function profile(provider: string, version: string) {
+    return { provider, version, release: { status: 'aligned' } }
+  }
+  const originals = providers.map(provider => profile(provider, '1.0.0'))
+  const fixed = { provider: 'fixed', version: '1.0.0' }
+  let summaryCalls = 0
+  let complete: (profile: ReturnType<typeof profile>) => void = () => {}
+  let reject: (error: Error) => void = () => {}
+  const requests: { provider: string, signal: AbortSignal }[] = []
+  const fixture = load<{ useDashboard: typeof import('../src/views/dashboard/composables/useDashboard.ts').useDashboard }>('../src/views/dashboard/composables/useDashboard.ts', {
+    '@lucide/vue': { Activity: {}, FileText: {}, Timer: {}, Users: {} },
+    '@vueuse/core': { useIntervalFn: () => ({ resume() {} }) },
+    '@/utils/number': { formatCompactNumber: String, formatInteger: String },
+    '@/utils/async': { errorMessage: (error: Error) => error.message },
+    '@/api': {
+      getDashboardSummary: async () => {
+        summaryCalls += 1
+        return { trend: { points: [] }, wireProfiles: [...originals, fixed] }
+      },
+      refreshDashboardWireProfile: (provider: string, signal: AbortSignal) => new Promise((resolve, rejectRequest) => {
+        requests.push({ provider, signal })
+        complete = resolve
+        reject = rejectRequest
+        signal.addEventListener('abort', () => rejectRequest(new Error('aborted')), { once: true })
+      }),
+    },
+  })
+  const view = fixture.module.useDashboard()
+  await view.refresh()
+  await view.refreshWireRelease('fixed')
+  assert.equal(requests.length, 0)
+  for (const provider of providers) {
+    const before = view.wireProfiles.value
+    const refresh = view.refreshWireRelease(provider)
+    await view.refreshWireRelease(provider)
+    await view.refresh()
+    assert.equal(view.releaseRefreshingProvider.value, provider)
+    const updated = profile(provider, '2.0.0')
+    complete(updated)
+    await refresh
+    for (const [index, previous] of before.entries())
+      assert.equal(view.wireProfiles.value[index], previous.provider === provider ? updated : previous)
+    assert.equal(view.releaseRefreshingProvider.value, '')
+  }
+  assert.equal(summaryCalls, 1)
+  assert.deepEqual(requests.map(request => request.provider), [...providers])
+
+  const unsuccessful = view.refreshWireRelease('xai')
+  const failed = { ...profile('xai', '2.0.0'), release: { status: 'check_failed', error: 'upstream unavailable' } }
+  complete(failed)
+  await unsuccessful
+  assert.equal(view.wireProfiles.value[2], failed)
+
+  const conflict = view.refreshWireRelease('openai')
+  reject(new Error('check in progress'))
+  await conflict
+  assert.equal(view.releaseRefreshError.value?.provider, 'openai')
+  assert.equal(view.releaseRefreshError.value?.message, 'check in progress')
+
+  const leaving = view.refreshWireRelease('antigravity')
+  fixture.dispose()
+  await leaving
+  assert.equal(requests.at(-1)?.signal.aborted, true)
+  assert.equal(view.releaseRefreshError.value, undefined)
+})
+
 test('usage cards cache selected metrics independently and never share another filter scope', async () => {
   const calls: Array<{ card: string, metric?: string, userId?: string }> = []
   const fixture = load<{ useUsageRecordsTable: typeof import('../src/views/usage/composables/useUsageRecordsTable.ts').useUsageRecordsTable }>('../src/views/usage/composables/useUsageRecordsTable.ts', {

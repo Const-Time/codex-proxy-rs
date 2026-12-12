@@ -143,7 +143,6 @@ async fn initialize_inner(
         artifact_cache,
         verified_profile,
     ));
-    let desktop_release_status = desktop_release.status();
     let repository = CodexCredentialRepository::new(Arc::clone(&accounts));
     let websocket_pool = Arc::new(CodexWebSocketPool::with_config(
         config.websocket_pool_config(),
@@ -245,7 +244,7 @@ async fn initialize_inner(
             catalog: Arc::clone(&catalog),
         },
         websocket_pool,
-        desktop_release_status,
+        Arc::clone(&desktop_release),
     ));
     let worker_contributions = provider::worker_contributions(
         refresh,

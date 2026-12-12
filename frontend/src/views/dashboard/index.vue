@@ -15,6 +15,9 @@ const {
   healthTimeline,
   accountUsage,
   wireProfiles,
+  releaseRefreshingProvider,
+  releaseRefreshError,
+  refreshWireRelease,
   usageRecords,
   poolSummary,
   capacityInfo,
@@ -40,11 +43,15 @@ const {
     :health-timeline="healthTimeline"
     :account-usage="accountUsage"
     :wire-profiles="wireProfiles"
+    show-release-refresh
+    :release-refreshing-provider="releaseRefreshingProvider"
+    :release-refresh-error="releaseRefreshError"
     :usage-records="usageRecords"
     :pool-summary="poolSummary"
     :capacity-info="capacityInfo"
     :rotation-strategy="rotationStrategy"
     @refresh="refresh"
+    @refresh-wire-release="refreshWireRelease"
     @trend-change="loadTrend"
   />
 </template>

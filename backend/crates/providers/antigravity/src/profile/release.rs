@@ -12,6 +12,7 @@ use futures::{
 };
 use gateway_core::task::{ScheduledTask, WorkerCycleContext, WorkerTaskError};
 use serde::Deserialize;
+use tokio::sync::Mutex;
 
 use super::selection::{Architecture, ClientKind, Platform, ReleaseTarget, valid_version};
 use crate::ConfigError;
@@ -51,6 +52,7 @@ pub(super) struct ReleaseSnapshot {
 pub struct ReleaseService {
     client: reqwest::Client,
     snapshots: RwLock<BTreeMap<ReleaseTarget, ReleaseSnapshot>>,
+    refresh_lock: Mutex<()>,
 }
 
 impl ReleaseService {
@@ -65,6 +67,7 @@ impl ReleaseService {
         Ok(Self {
             client,
             snapshots: RwLock::default(),
+            refresh_lock: Mutex::new(()),
         })
     }
 
@@ -116,7 +119,23 @@ impl ReleaseService {
         snapshot.next_check = Some(Instant::now() + interval);
     }
 
+    /// Forces a check for the saved target, even when its cached release is fresh.
+    /// The check stores its outcome in the snapshot consumed by the dashboard.
+    pub(super) async fn try_refresh_target(&self, target: ReleaseTarget) -> bool {
+        let Ok(_guard) = self.refresh_lock.try_lock() else {
+            return false;
+        };
+        let _ = match target.client {
+            ClientKind::Desktop => self.refresh_desktop(vec![target]).await,
+            ClientKind::Cli => self.refresh_cli(target).await,
+        };
+        true
+    }
+
     async fn refresh(&self) -> Result<(), WorkerTaskError> {
+        let Ok(_guard) = self.refresh_lock.try_lock() else {
+            return Ok(());
+        };
         let desktop = self.due(ClientKind::Desktop);
         let cli = self.due(ClientKind::Cli);
         let (desktop_result, cli_result) = tokio::join!(

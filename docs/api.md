@@ -1220,6 +1220,7 @@ GenAI 的分组模型别名通过 `generationConfig.thinkingConfig.thinkingLevel
 - `GET /api/admin/settings/antigravity/profile` 读取已保存配置及发布资料。
 - `GET /api/admin/settings/antigravity/profile/options` 读取平台预设。
 - `POST /api/admin/settings/antigravity/profile` 保存 `configuration` 对象中的 `client`、`platform`、`arch`、`versionMode` 和 `clientVersion`。添加 `?preview=true` 只预览。
+- `POST /api/admin/dashboard/wire-profiles/{provider}/refresh` 无需请求体，仅限管理员。`openai` 检查并核验 Codex Desktop 制品，`xai` 检查 Grok CLI 发布，`antigravity` 检查已保存的「跟随最新版」目标。返回与概览 `wireProfiles` 一致的单条画像。官方检查失败时返回 `release.status: "check_failed"`，并保留上次可用版本。同一 Provider 已在检查时返回 409。
 
 使用统计 `performance.points` 增加 `concurrencyAverage`、`concurrencyPeak`，其余字段保持兼容；统计口径为请求从开始到终结的重叠量，均值按持续时间加权，包含跨桶和跨查询起点的活动请求。
 

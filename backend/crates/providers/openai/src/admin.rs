@@ -63,7 +63,8 @@ use crate::credential::{
 };
 use crate::transport::CodexWebSocketPool;
 use crate::transport::profile::{
-    CodexDesktopReleaseSnapshot, CodexDesktopReleaseStatus, CodexWireProfile, CodexWireProfileState,
+    CodexDesktopReleaseError, CodexDesktopReleaseService, CodexDesktopReleaseSnapshot,
+    CodexWireProfile, CodexWireProfileState,
 };
 use crate::transport::{
     CodexProfileAvatar, CodexProfileStatistics, OpenAiBillingUsage, openai_billing_breakdown,
@@ -83,7 +84,7 @@ pub(crate) struct OpenAiAdminProvider {
     quota: Arc<CodexCredentialQuotaService>,
     catalog: Arc<CodexCredentialCatalogService>,
     websocket_pool: Arc<CodexWebSocketPool>,
-    desktop_release: CodexDesktopReleaseStatus,
+    desktop_release: Arc<CodexDesktopReleaseService>,
 }
 
 pub(crate) struct OpenAiAdminServices {
@@ -102,7 +103,7 @@ impl OpenAiAdminProvider {
         accounts: Arc<dyn ProviderAccountStore>,
         services: OpenAiAdminServices,
         websocket_pool: Arc<CodexWebSocketPool>,
-        desktop_release: CodexDesktopReleaseStatus,
+        desktop_release: Arc<CodexDesktopReleaseService>,
     ) -> Self {
         Self {
             provider_kind,
@@ -224,7 +225,7 @@ impl ProviderAdmin for OpenAiAdminProvider {
 
     fn dashboard_wire_profile(&self) -> Option<DashboardWireProfile> {
         let profile = self.profile.snapshot();
-        let release = self.desktop_release.snapshot();
+        let release = self.desktop_release.status().snapshot();
         let user_agent = profile.user_agent();
         let client_identity = format!("{}; {}", profile.originator, profile.desktop_version);
         let release = dashboard_desktop_release(&profile, release);
@@ -247,6 +248,17 @@ impl ProviderAdmin for OpenAiAdminProvider {
             verified_at: Some(profile.verified_at),
             release: Some(release),
         })
+    }
+
+    async fn refresh_client_release(&self) -> Result<DashboardWireProfile, ProviderAdminError> {
+        if let Err(CodexDesktopReleaseError::RefreshInProgress) =
+            self.desktop_release.refresh_from_admin().await
+        {
+            return Err(provider_admin_error(ProviderAdminErrorKind::Conflict)
+                .with_public_message("OpenAI 正在检查官方制品，请稍后重试"));
+        }
+        self.dashboard_wire_profile()
+            .ok_or_else(|| provider_admin_error(ProviderAdminErrorKind::Internal))
     }
 
     fn calculated_billing(

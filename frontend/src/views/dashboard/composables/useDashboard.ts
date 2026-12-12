@@ -3,7 +3,7 @@ import { Activity, FileText, Timer, Users } from '@lucide/vue'
 import { useIntervalFn } from '@vueuse/core'
 import { computed, onMounted, onScopeDispose, shallowRef } from 'vue'
 
-import { getDashboardSummary, getDashboardTrend } from '@/api'
+import { getDashboardSummary, getDashboardTrend, refreshDashboardWireProfile } from '@/api'
 import { errorMessage } from '@/utils/async'
 import { formatDateTime } from '@/utils/date'
 import { formatCompactNumber, formatInteger } from '@/utils/number'
@@ -15,6 +15,8 @@ export function useDashboard() {
   const trendLoading = shallowRef(false)
   const trendError = shallowRef('')
   const summaryError = shallowRef('')
+  const releaseRefreshError = shallowRef<{ provider: string, message: string }>()
+  const releaseRefreshingProvider = shallowRef('')
   const loading = shallowRef(false)
   const refreshing = shallowRef(false)
   const lastRefreshedAt = shallowRef('')
@@ -22,6 +24,7 @@ export function useDashboard() {
   let disposed = false
   let summaryAbort: AbortController | undefined
   let trendAbort: AbortController | undefined
+  let releaseAbort: AbortController | undefined
 
   const metrics = computed(() => snapshot.value.metrics)
   const healthTimeline = computed(() => snapshot.value.healthTimeline)
@@ -47,7 +50,7 @@ export function useDashboard() {
   )
 
   async function loadDashboardData() {
-    if (loading.value || refreshing.value)
+    if (loading.value || refreshing.value || releaseRefreshingProvider.value)
       return
     try {
       loading.value = true
@@ -59,7 +62,7 @@ export function useDashboard() {
   }
 
   async function refreshDashboardData() {
-    if (loading.value || refreshing.value)
+    if (loading.value || refreshing.value || releaseRefreshingProvider.value)
       return
     refreshing.value = true
     try {
@@ -67,6 +70,37 @@ export function useDashboard() {
     }
     finally {
       refreshing.value = false
+    }
+  }
+
+  async function refreshWireRelease(provider: string) {
+    if (loading.value || refreshing.value || releaseRefreshingProvider.value
+      || !wireProfiles.value.some(profile => profile.provider === provider && profile.release)) {
+      return
+    }
+
+    const controller = new AbortController()
+    releaseAbort = controller
+    releaseRefreshingProvider.value = provider
+    releaseRefreshError.value = undefined
+    try {
+      const profile = await refreshDashboardWireProfile(provider, controller.signal)
+      if (disposed || profile.provider !== provider)
+        return
+      snapshot.value = {
+        ...snapshot.value,
+        wireProfiles: snapshot.value.wireProfiles.map(current =>
+          current.provider === profile.provider ? profile : current,
+        ),
+      }
+    }
+    catch (error: unknown) {
+      if (!disposed)
+        releaseRefreshError.value = { provider, message: errorMessage(error, '检查并更新失败') }
+    }
+    finally {
+      releaseRefreshingProvider.value = ''
+      releaseAbort = undefined
     }
   }
 
@@ -107,6 +141,7 @@ export function useDashboard() {
       if (disposed || controller.signal.aborted)
         return
       summaryError.value = ''
+      releaseRefreshError.value = undefined
       snapshot.value = dashboardSnapshotView(summary)
       lastRefreshedAt.value = formatDateTime()
       if (isCurrentTrendRequest(requestId, trendKind)) {
@@ -142,6 +177,7 @@ export function useDashboard() {
     trendRequestId += 1
     summaryAbort?.abort()
     trendAbort?.abort()
+    releaseAbort?.abort()
   })
 
   return {
@@ -158,6 +194,9 @@ export function useDashboard() {
     healthTimeline,
     accountUsage,
     wireProfiles,
+    releaseRefreshingProvider,
+    releaseRefreshError,
+    refreshWireRelease,
     usageRecords,
     poolSummary,
     capacityInfo,
