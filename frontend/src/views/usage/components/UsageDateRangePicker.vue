@@ -4,24 +4,25 @@ import { computed, ref } from 'vue'
 import BaseButton from '@/components/base/BaseButton.vue'
 import BaseInput from '@/components/base/BaseInput.vue'
 import BaseSelect from '@/components/base/BaseSelect.vue'
+import { useUiClock } from '@/composables/useUiClock'
 import { usageTimeRangeOptions } from '../constants'
 import { customUsageRange, usageDateBounds } from '../utils/dateRange'
 
 const emit = defineEmits<{ apply: [range: [string, string]] }>()
 const model = defineModel<UsageTimeRange>({ required: true })
-const bounds = ref(usageDateBounds())
+const clock = useUiClock()
+const bounds = computed(() => usageDateBounds(clock.value))
 const start = ref(bounds.value.max)
 const end = ref(bounds.value.max)
-const valid = computed(() => customUsageRange(start.value, end.value) !== null)
+const valid = computed(() => customUsageRange(start.value, end.value, clock.value) !== null)
 function apply() {
-  bounds.value = usageDateBounds()
-  if (customUsageRange(start.value, end.value))
+  if (valid.value)
     emit('apply', [start.value, end.value])
 }
 </script>
 
 <template>
-  <div class="flex flex-wrap items-center gap-2" @focusin="bounds = usageDateBounds()">
+  <div class="flex flex-wrap items-center gap-2">
     <BaseSelect v-model="model" :options="usageTimeRangeOptions" class="w-34" aria-label="统计时间范围" />
     <template v-if="model === 'custom'">
       <BaseInput v-model="start" type="date" :min="bounds.min" :max="end || bounds.max" aria-label="开始日期" class="w-40" />

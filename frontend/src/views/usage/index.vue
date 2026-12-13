@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { UsageErrorOrigin, UsageRecordFilters } from '@/api'
 import { Eye } from '@lucide/vue'
+import { useDocumentVisibility } from '@vueuse/core'
 import { computed, defineAsyncComponent, nextTick, provide, ref, shallowRef, useTemplateRef, watch } from 'vue'
 
 import BaseCard from '@/components/base/BaseCard.vue'
@@ -10,6 +11,7 @@ import BaseSegmented from '@/components/base/BaseSegmented.vue'
 import BaseSelect from '@/components/base/BaseSelect.vue'
 import BaseTablePagination from '@/components/base/BaseTable/BaseTablePagination.vue'
 import ProviderFilterSegmented from '@/components/ProviderFilterSegmented.vue'
+import { useUiClock } from '@/composables/useUiClock'
 import UsageDateRangePicker from './components/UsageDateRangePicker.vue'
 import UsageFilters from './components/UsageFilters.vue'
 import UsageInsightsGrid from './components/UsageInsightsGrid.vue'
@@ -21,6 +23,7 @@ import { useUsageRecordDetail } from './composables/useUsageRecordDetail'
 import { useUsageRecordsTable } from './composables/useUsageRecordsTable'
 import { useUsageTimeRange } from './composables/useUsageTimeRange'
 import { usageRecordColumns } from './constants'
+import { calendarDate } from './utils/dateRange'
 import { errorOriginText } from './utils/opsErrorPresentation'
 
 const props = defineProps<{ personal?: boolean }>()
@@ -63,11 +66,10 @@ const errorOriginOptions = [
   { label: '全部来源', value: '' },
   ...errorOrigins.map(value => ({ label: errorOriginText(value), value })),
 ]
-const { timeRange, timeRangeParams, refreshTimeRangeEnd, customDates, setCustomRange }
+const { timeRange, timeRangeParams, timeRangeLabel, refreshTimeRangeEnd, refreshOnNewDay, customDates, setCustomRange }
   = useUsageTimeRange()
 
 const {
-  currentPage,
   providerQuery,
   usagePagination,
   loading,
@@ -103,14 +105,20 @@ watch(showDetailModal, (open) => {
 
 watch([timeRange, customDates], () => {
   refreshTimeRangeEnd()
-  currentPage.value = 1
   void loadUsageRecords()
+})
+
+const clock = useUiClock()
+const visibility = useDocumentVisibility()
+watch([() => calendarDate(clock.value), visibility], () => {
+  if (visibility.value === 'visible' && refreshOnNewDay())
+    void loadUsageRecords()
 })
 </script>
 
 <template>
   <div class="w-full">
-    <BasePageHeader :title="personal ? '使用记录' : '使用统计'" description="查看请求用量、性能趋势与调用错误记录">
+    <BasePageHeader :title="personal ? '使用记录' : '使用统计'" :description="timeRangeLabel">
       <template #actions>
         <UsageDateRangePicker v-model="timeRange" @apply="setCustomRange" />
         <ProviderFilterSegmented

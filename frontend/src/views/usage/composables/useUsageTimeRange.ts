@@ -1,9 +1,8 @@
-import type { Dayjs } from 'dayjs'
-import dayjs from 'dayjs'
+import type { UsagePreset } from '../utils/dateRange.ts'
 import { computed, shallowRef } from 'vue'
-import { calendarDate, customUsageRange } from '../utils/dateRange'
+import { calendarDate, customUsageRange, usageRange, usageRangeLabel } from '../utils/dateRange.ts'
 
-export type UsageTimeRange = 'today' | '7d' | '30d' | 'custom'
+export type UsageTimeRange = UsagePreset | 'custom'
 
 export interface UsageTimeRangeParams extends Record<string, string> {
   startTime: string
@@ -12,53 +11,43 @@ export interface UsageTimeRangeParams extends Record<string, string> {
 
 export function useUsageTimeRange(initialRange: UsageTimeRange = 'today') {
   const timeRange = shallowRef<UsageTimeRange>(initialRange)
-  const rangeEnd = shallowRef(dayjs())
-  const customDates = shallowRef<[string, string]>([calendarDate(new Date()), calendarDate(new Date())])
-  function rangeParams(end: Dayjs): UsageTimeRangeParams {
-    if (timeRange.value === 'custom') {
-      // A selected historical range stays fixed across midnight; validate new selections on apply.
-      const selectedEnd = customDates.value[1]
-      const start = dayjs(customDates.value[0]).startOf('day')
-      const nextDay = dayjs(selectedEnd).add(1, 'day').startOf('day')
-      return { startTime: start.toISOString(), endTime: (nextDay.isBefore(end) ? nextDay : end).toISOString() }
-    }
-    return buildTimeRange(timeRange.value, end)
+  const rangeEnd = shallowRef(new Date())
+  const today = calendarDate(rangeEnd.value)
+  const customDates = shallowRef<[string, string]>([today, today])
+  function rangeParams(end: Date): UsageTimeRangeParams {
+    return usageRange(timeRange.value === 'custom' ? customDates.value : timeRange.value, end)
   }
   const timeRangeParams = computed(() => rangeParams(rangeEnd.value))
+  const timeRangeLabel = computed(() => usageRangeLabel(timeRangeParams.value))
+
   function setCustomRange(range: [string, string]) {
     if (customUsageRange(...range))
       customDates.value = range
   }
 
   function refreshTimeRangeEnd() {
-    rangeEnd.value = dayjs()
+    rangeEnd.value = new Date()
   }
 
-  function latestTimeRangeParams() {
-    return rangeParams(dayjs())
+  function refreshOnNewDay() {
+    const now = new Date()
+    const previousDay = calendarDate(rangeEnd.value)
+    if (calendarDate(now) === previousDay)
+      return false
+    // Finish the last partial day once, then leave historical queries and pagination alone.
+    if (timeRange.value === 'custom' && customDates.value[1] < previousDay)
+      return false
+    rangeEnd.value = now
+    return true
   }
 
   return {
     timeRange,
     timeRangeParams,
+    timeRangeLabel,
     customDates,
     setCustomRange,
     refreshTimeRangeEnd,
-    latestTimeRangeParams,
-  }
-}
-
-function buildTimeRange(range: UsageTimeRange, end: Dayjs): UsageTimeRangeParams {
-  if (range === 'today') {
-    return {
-      startTime: end.startOf('day').toISOString(),
-      endTime: end.toISOString(),
-    }
-  }
-
-  const days = range === '30d' ? 29 : 6
-  return {
-    startTime: end.subtract(days, 'day').startOf('day').toISOString(),
-    endTime: end.toISOString(),
+    refreshOnNewDay,
   }
 }

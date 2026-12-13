@@ -930,6 +930,9 @@ errorCode, errorMessage, startedAt, completedAt, expiresAt, createdAt, updatedAt
 | `GET` | `/api/admin/usage/insights/diagnostics` | 按维度聚合诊断 |
 | `GET` | `/api/admin/operations/errors` | 运维错误分页列表；管理员可叠加 `accountSearch` 和 `errorOrigin` |
 
+「使用记录」和「使用统计」按北京时间（UTC+8）选择日期，与图表、请求明细和日额度重置一致。「今天」从当天 00:00 统计到查询时刻，最近 7 天和 30 天均包含今天。自定义范围包含所选结束日，最晚统计到查询时刻。
+页面将起止时间转换为 UTC 后发送，范围包含 `startTime`，不含 `endTime`。例如查询北京时间 12 月 13 日全天，对应 UTC 12 月 12 日 16:00 至 12 月 13 日 16:00。
+
 `accountSearch` 匹配请求或运维事件保存的账号名称、邮箱中的字面片段，区分大小写。`errorOrigin` 可选 `upstream`、`proxy`、`connection`、`unknown`。
 
 `/api/admin/usage/insights/overview` 可选 `card=health|performance|cost`，不传时保留完整响应。
