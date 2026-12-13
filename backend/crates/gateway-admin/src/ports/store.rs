@@ -647,12 +647,17 @@ pub trait ObservabilityStore: Send + Sync {
 
     async fn dashboard_trend(&self, range: TimeRange) -> AdminStoreResult<Vec<RequestMetricPoint>>;
 
-    async fn usage_trend(
+    async fn dashboard_period_totals(
+        &self,
+        range: TimeRange,
+    ) -> AdminStoreResult<crate::model::observability::DashboardTotals>;
+
+    async fn usage_insight_data(
         &self,
         range: TimeRange,
         filter: UsageFilter,
         selection: crate::model::observability::UsageInsightSelection,
-    ) -> AdminStoreResult<Vec<RequestMetricPoint>>;
+    ) -> AdminStoreResult<crate::model::observability::UsageInsightData>;
 
     /// 流式返回可由 Provider 重新校验的已计算费用事实，不保证顺序。
     /// 查询及解码错误由流返回；调用方应逐条聚合，避免收集整个区间。

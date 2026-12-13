@@ -588,11 +588,12 @@ pub struct DashboardRuntimeSlots {
     pub used_slots: Option<u64>,
 }
 
-/// 仪表盘卡片脚注展示的全历史累计。
+/// 仪表盘累计或独立对比时段内的请求与用量。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DashboardTotals {
     pub request_count: u64,
     pub input_tokens: u64,
+    pub output_tokens: u64,
     pub cached_tokens: u64,
     pub total_tokens: u64,
     pub billing_usd: Option<DecimalAmount>,
@@ -940,6 +941,15 @@ pub struct UsageOverview {
     pub requests: RequestMetrics,
     pub attempts: AttemptMetrics,
     pub providers: Vec<ProviderObservation>,
+}
+
+/// 同一筛选下的整段与分桶统计，不包含仅用于消费摘要的账本总额。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageInsightData {
+    pub requests: RequestMetrics,
+    pub attempts: AttemptMetrics,
+    pub providers: Vec<ProviderObservation>,
+    pub trend: Vec<RequestMetricPoint>,
 }
 
 /// 用量摘要的用例结果。

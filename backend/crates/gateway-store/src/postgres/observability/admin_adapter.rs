@@ -1,6 +1,7 @@
 //! Pg 观测 adapter：实现 `ObservabilityRepository` 与 `AdminObservabilityStore`。
 
 use futures::{StreamExt, TryStreamExt, stream::BoxStream};
+use gateway_admin::model::observability::UsageInsightSelection;
 use gateway_admin::ports::store::UsageCalculatedBillingStream;
 use gateway_core::provider_ports::ProviderCooldownPort;
 use std::sync::Arc;
@@ -21,7 +22,55 @@ pub struct PgObservabilityRepository {
     query_budget: ObservabilityQueryBudget,
 }
 
+#[derive(Default)]
+struct UsageDetails {
+    attempts: AttemptMetrics,
+    providers: Vec<ProviderObservation>,
+    bucket_costs: BTreeMap<DateTime<Utc>, Vec<CurrencyCostTotal>>,
+}
+
 impl PgObservabilityRepository {
+    async fn usage_details(
+        &self,
+        range: ObservabilityRange,
+        filter: &UsageRecordFilter,
+        selection: UsageInsightSelection,
+        buckets: bool,
+    ) -> StoreResult<UsageDetails> {
+        if !selection.costs() {
+            return Ok(UsageDetails::default());
+        }
+        let costs = self
+            .query_budget
+            .run(
+                "load usage request costs",
+                request_costs(&self.pool, range, filter, buckets),
+            )
+            .await?;
+        let attempts = self
+            .query_budget
+            .run(
+                "load usage attempt metrics",
+                attempt_metrics(&self.pool, range, filter, costs.total),
+            )
+            .await?;
+        let providers = if selection == UsageInsightSelection::All {
+            self.query_budget
+                .run(
+                    "load usage provider observations",
+                    provider_observations(&self.pool, range, filter),
+                )
+                .await?
+        } else {
+            Vec::new()
+        };
+        Ok(UsageDetails {
+            attempts,
+            providers,
+            bucket_costs: costs.by_bucket,
+        })
+    }
+
     #[must_use]
     pub fn new(
         pool: PgPool,
@@ -134,7 +183,7 @@ impl ObservabilityRepository for PgObservabilityRepository {
         let (totals, (provider_accounts, _)) = futures::try_join!(
             self.query_budget.run(
                 "load dashboard lifetime totals",
-                dashboard_totals(&self.pool)
+                dashboard_totals(&self.pool, None)
             ),
             self.account_status_snapshot(observed_at),
         )?;
@@ -174,18 +223,31 @@ impl ObservabilityRepository for PgObservabilityRepository {
             .await
     }
 
-    async fn usage_trend(
+    async fn usage_insight_data(
         &self,
         range: ObservabilityRange,
         filter: UsageRecordFilter,
-        selection: gateway_admin::model::observability::UsageInsightSelection,
-    ) -> StoreResult<Vec<RequestMetricPoint>> {
-        self.query_budget
-            .run(
-                "load usage request trend",
-                request_metric_series(&self.pool, range, &filter, selection),
-            )
-            .await
+        selection: UsageInsightSelection,
+    ) -> StoreResult<UsageInsightData> {
+        filter.validate()?;
+        let ((requests, mut trend), mut details) = futures::try_join!(
+            self.query_budget.run(
+                "load usage request metrics and trend",
+                request_metric_series(&self.pool, range, &filter, Some(selection)),
+            ),
+            self.usage_details(range, &filter, selection, true),
+        )?;
+        for point in &mut trend {
+            if let Some(costs) = details.bucket_costs.remove(&point.bucket_start) {
+                point.costs = costs;
+            }
+        }
+        Ok(UsageInsightData {
+            requests: requests.ok_or_else(|| postgres_unavailable("missing usage totals"))?,
+            attempts: details.attempts,
+            providers: details.providers,
+            trend,
+        })
     }
 
     fn usage_calculated_billing_facts(
@@ -236,7 +298,7 @@ impl ObservabilityRepository for PgObservabilityRepository {
         &self,
         range: ObservabilityRange,
         filter: UsageRecordFilter,
-        selection: gateway_admin::model::observability::UsageInsightSelection,
+        selection: UsageInsightSelection,
     ) -> StoreResult<UsageOverview> {
         filter.validate()?;
         let requests = self
@@ -246,27 +308,7 @@ impl ObservabilityRepository for PgObservabilityRepository {
                 selected_request_metrics(&self.pool, range, &filter, selection),
             )
             .await?;
-        let attempts = if selection.costs() {
-            self.query_budget
-                .run(
-                    "load usage attempt metrics",
-                    attempt_metrics(&self.pool, range, &filter),
-                )
-                .await?
-        } else {
-            AttemptMetrics::default()
-        };
-        let providers =
-            if selection == gateway_admin::model::observability::UsageInsightSelection::All {
-                self.query_budget
-                    .run(
-                        "load usage provider observations",
-                        provider_observations(&self.pool, range, &filter),
-                    )
-                    .await?
-            } else {
-                Vec::new()
-            };
+        let details = self.usage_details(range, &filter, selection, false).await?;
         Ok(UsageOverview {
             total_cost_usd: if selection.costs() {
                 self.query_budget
@@ -280,8 +322,8 @@ impl ObservabilityRepository for PgObservabilityRepository {
             },
             range,
             requests,
-            attempts,
-            providers,
+            attempts: details.attempts,
+            providers: details.providers,
         })
     }
 
@@ -400,19 +442,47 @@ impl AdminObservabilityStore for PgAdminObservabilityStore {
             .collect()
     }
 
-    async fn usage_trend(
+    async fn dashboard_period_totals(
+        &self,
+        range: admin_observability::TimeRange,
+    ) -> AdminStoreResult<admin_observability::DashboardTotals> {
+        let totals = self
+            .repository
+            .query_budget
+            .run(
+                "load dashboard comparison period",
+                dashboard_totals(&self.repository.pool, Some(store_range(range)?)),
+            )
+            .await
+            .map_err(observability_error)?;
+        admin_dashboard_totals(totals)
+    }
+
+    async fn usage_insight_data(
         &self,
         range: admin_observability::TimeRange,
         filter: admin_observability::UsageFilter,
-        selection: gateway_admin::model::observability::UsageInsightSelection,
-    ) -> AdminStoreResult<Vec<admin_observability::RequestMetricPoint>> {
-        self.repository
-            .usage_trend(store_range(range)?, store_usage_filter(filter), selection)
+        selection: UsageInsightSelection,
+    ) -> AdminStoreResult<admin_observability::UsageInsightData> {
+        let data = self
+            .repository
+            .usage_insight_data(store_range(range)?, store_usage_filter(filter), selection)
             .await
-            .map_err(observability_error)?
-            .into_iter()
-            .map(admin_request_metric_point)
-            .collect()
+            .map_err(observability_error)?;
+        Ok(admin_observability::UsageInsightData {
+            requests: admin_request_metrics(data.requests)?,
+            attempts: admin_attempt_metrics(data.attempts)?,
+            providers: data
+                .providers
+                .into_iter()
+                .map(admin_provider_observation)
+                .collect(),
+            trend: data
+                .trend
+                .into_iter()
+                .map(admin_request_metric_point)
+                .collect::<AdminStoreResult<_>>()?,
+        })
     }
 
     fn usage_calculated_billing_facts(
@@ -488,7 +558,7 @@ impl AdminObservabilityStore for PgAdminObservabilityStore {
         &self,
         range: admin_observability::TimeRange,
         filter: admin_observability::UsageFilter,
-        selection: gateway_admin::model::observability::UsageInsightSelection,
+        selection: UsageInsightSelection,
     ) -> AdminStoreResult<admin_observability::UsageOverview> {
         let overview = self
             .repository

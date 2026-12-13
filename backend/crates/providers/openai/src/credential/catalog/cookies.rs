@@ -144,6 +144,12 @@ impl CookiePublication<'_> {
         if let Some(snapshot) = cache.snapshot.as_mut() {
             snapshot.transfer_cookies(&self.old, &self.next);
         }
+        if let Some(tag) = cache.pending_etags.remove(&self.old) {
+            cache.pending_etags.entry(self.next.clone()).or_insert(tag);
+        }
+        if let Some(tag) = cache.inflight_etags.remove(&self.old) {
+            cache.inflight_etags.entry(self.next.clone()).or_insert(tag);
+        }
         if cache.active_publications > 0 {
             cache
                 .cookie_moves

@@ -136,6 +136,7 @@ pub(crate) fn admin_dashboard_totals(
     Ok(admin_observability::DashboardTotals {
         request_count: totals.request_count,
         input_tokens: totals.input_tokens,
+        output_tokens: totals.output_tokens,
         cached_tokens: totals.cached_tokens,
         total_tokens: totals.total_tokens,
         billing_usd: admin_optional_decimal_amount(totals.billing_usd)?,

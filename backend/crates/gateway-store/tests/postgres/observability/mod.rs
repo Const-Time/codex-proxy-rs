@@ -1194,7 +1194,7 @@ async fn admin_observability_adapter_preserves_utc_queries_metrics_costs_and_det
     );
 
     let trend = store
-        .usage_trend(
+        .usage_insight_data(
             range,
             admin_observability::UsageFilter {
                 outcome: Some(admin_observability::RequestOutcome::Succeeded),
@@ -1203,7 +1203,8 @@ async fn admin_observability_adapter_preserves_utc_queries_metrics_costs_and_det
             Default::default(),
         )
         .await
-        .expect("admin usage trend");
+        .expect("admin usage trend")
+        .trend;
     assert_eq!(
         trend
             .iter()
@@ -2095,9 +2096,10 @@ async fn personal_usage_is_scoped_for_lists_details_totals_and_trends() {
             );
         }
         let trend = repo
-            .usage_trend(range, filter, Default::default())
+            .usage_insight_data(range, filter, Default::default())
             .await
-            .unwrap();
+            .unwrap()
+            .trend;
         assert_eq!(
             trend.iter().map(|p| p.metrics.request_count).sum::<u64>(),
             count
@@ -2639,9 +2641,10 @@ async fn request_concurrency_weights_overlap_and_preserves_filters() {
         ..Default::default()
     };
     let points = repo
-        .usage_trend(range, filter, Default::default())
+        .usage_insight_data(range, filter, Default::default())
         .await
-        .unwrap();
+        .unwrap()
+        .trend;
     assert_eq!(points.len(), 2);
     assert_eq!(
         (
@@ -2661,7 +2664,7 @@ async fn request_concurrency_weights_overlap_and_preserves_filters() {
     sqlx::query("update model_requests set started_at=$1,completed_at=$1+interval '15 minutes' where id='req_observe_success'").bind(start).execute(&db.pool).await.unwrap();
     sqlx::query("update model_requests set started_at=$1+interval '15 minutes',deadline_at=$1+interval '30 minutes',completed_at=$1+interval '30 minutes' where id='concurrency-2'").bind(start).execute(&db.pool).await.unwrap();
     let contiguous = repo
-        .usage_trend(
+        .usage_insight_data(
             range,
             UsageRecordFilter {
                 model: Some("concurrency".into()),
@@ -2670,14 +2673,15 @@ async fn request_concurrency_weights_overlap_and_preserves_filters() {
             Default::default(),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .trend;
     assert!(
         contiguous
             .iter()
             .all(|p| p.metrics.concurrency_avg_milli == 1000 && p.metrics.concurrency_peak == 1)
     );
     let partial = repo
-        .usage_trend(
+        .usage_insight_data(
             ObservabilityRange::new(
                 start + TimeDelta::minutes(12),
                 start + TimeDelta::minutes(22),
@@ -2690,14 +2694,15 @@ async fn request_concurrency_weights_overlap_and_preserves_filters() {
             Default::default(),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .trend;
     assert!(
         partial
             .iter()
             .all(|p| p.metrics.concurrency_avg_milli == 1000 && p.metrics.concurrency_peak == 1)
     );
     let empty = repo
-        .usage_trend(
+        .usage_insight_data(
             range,
             UsageRecordFilter {
                 model: Some("missing-model".into()),
@@ -2706,12 +2711,58 @@ async fn request_concurrency_weights_overlap_and_preserves_filters() {
             Default::default(),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .trend;
     assert!(
         empty
             .iter()
             .all(|p| p.metrics.concurrency_peak == 0 && p.metrics.concurrency_avg_milli == 0)
     );
+}
+
+#[tokio::test]
+async fn insight_totals_compute_exact_percentiles_across_uneven_buckets() {
+    use gateway_admin::model::observability::{
+        UsageInsightSelection as S, UsagePerformanceMetric as M,
+    };
+    let Some(db) = TestDatabase::create("uneven_metric_buckets").await else {
+        return;
+    };
+    let start = "2026-12-01T00:00:00Z"
+        .parse::<chrono::DateTime<Utc>>()
+        .unwrap();
+    seed_observability_facts(&db.pool, start - TimeDelta::hours(1))
+        .await
+        .unwrap();
+    clone_request_facts(&db.pool, "req_observe_success", 100, start,
+        "jsonb_build_object('id', 'percentile_'||n, 'started_at',$3+case when n=100 then interval '30 minutes' else interval '0' end,
+        'deadline_at',$3+interval '1 hour', 'completed_at',$3+interval '31 minutes',
+        'latency_ms',case when n=100 then 10000 else 1000 end)").await;
+    let repo = observability_repository(&db.pool);
+    let range = ObservabilityRange::new(start, start + TimeDelta::minutes(45)).unwrap();
+    let data = repo
+        .usage_insight_data(range, Default::default(), S::Performance(M::Total))
+        .await
+        .unwrap();
+    assert_eq!(data.trend.len(), 3);
+    assert_eq!(data.requests.request_count, 100);
+    assert_eq!(
+        data.requests.latency_percentiles.p95_ms.unwrap().as_f64(),
+        1000.0
+    );
+    assert_eq!(data.trend[0].metrics.request_count, 99);
+    assert_eq!(data.trend[1].metrics.request_count, 0);
+    assert_eq!(data.trend[1].metrics.latency_percentiles.p95_ms, None);
+    assert_eq!(
+        data.trend[2]
+            .metrics
+            .latency_percentiles
+            .p95_ms
+            .unwrap()
+            .as_f64(),
+        10000.0
+    );
+    db.close().await;
 }
 
 #[tokio::test]
@@ -2745,10 +2796,14 @@ async fn selected_insight_metrics_match_full_results_without_unselected_costs_or
             .usage_summary(range, filter.clone(), S::All)
             .await
             .unwrap();
-        let all_points = repo
-            .usage_trend(range, filter.clone(), S::All)
+        let insights = repo
+            .usage_insight_data(range, filter.clone(), S::All)
             .await
             .unwrap();
+        assert_eq!(insights.requests, full.requests);
+        assert_eq!(insights.attempts, full.attempts);
+        assert_eq!(insights.providers, full.providers);
+        let all_points = insights.trend;
         for selection in [
             S::Health,
             S::Cost,
@@ -2789,10 +2844,14 @@ async fn selected_insight_metrics_match_full_results_without_unselected_costs_or
                     Default::default()
                 );
             }
-            let points = repo
-                .usage_trend(range, filter.clone(), selection)
+            let insights = repo
+                .usage_insight_data(range, filter.clone(), selection)
                 .await
                 .unwrap();
+            assert_eq!(insights.requests, card.requests);
+            assert_eq!(insights.attempts, card.attempts);
+            assert_eq!(insights.providers, card.providers);
+            let points = insights.trend;
             assert_eq!(points.len(), all_points.len());
             for (point, full) in points.iter().zip(&all_points) {
                 assert_eq!(point.bucket_start, full.bucket_start);

@@ -292,6 +292,68 @@ async fn quota_forecast_pairs_completed_usage_and_preserves_missing_pending_and_
 }
 
 #[tokio::test]
+async fn forecast_buckets_include_undocumented_ties_and_carry_forward_later_usage() {
+    let Some(db) = TestDatabase::create("forecast_sparse").await else {
+        return;
+    };
+    let id = "acct_forecast_sparse";
+    PgProviderAccountRepository::new(db.pool.clone())
+        .insert_provider_account(account(id, "sparse"))
+        .await
+        .unwrap();
+    let start = "2026-09-12T00:00:00Z"
+        .parse::<chrono::DateTime<Utc>>()
+        .unwrap();
+    // 128 one-minute buckets, two with evidence. Rows after a sample in its own
+    // bucket must only contribute to later samples and to the full-cycle total.
+    for (name, second, tokens) in [
+        ("before", 1, 1),
+        ("marker", 5, 2),
+        ("tie", 5, 4),
+        ("tail", 8, 8),
+        ("gap", 82, 16),
+        ("next_marker", 125, 32),
+        ("end", 153, 64),
+    ] {
+        seed_model_request(
+            &db.pool,
+            ModelRequestSeed {
+                request_id: name,
+                account_id: id,
+                provider_kind: "openai",
+                model: "synthetic",
+                total_tokens: tokens,
+                cost_amount: "1",
+                started_at: start + TimeDelta::seconds(second),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    sqlx::query("update model_requests set provider_observation_json = '{}'::jsonb where id in ('marker','next_marker')")
+        .execute(&db.pool).await.unwrap();
+    let history = admin_account_store(&db.pool)
+        .load_quota_forecast_history(&AccountUsageWindowQuery {
+            account_id: id.into(),
+            key: "week".into(),
+            range: TimeRange {
+                start,
+                end: start + TimeDelta::minutes(MAX_FORECAST_HISTORY_POINTS as i64),
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(history.points.len(), 2);
+    assert_eq!(history.points[0].usage.tokens, 7);
+    assert_eq!(history.points[0].usage.usd, 3.0);
+    assert_eq!(history.points[1].usage.tokens, 63);
+    assert_eq!(history.points[1].usage.usd, 6.0);
+    assert_eq!(history.usage.tokens, 127);
+    assert_eq!(history.usage.usd, 7.0);
+    db.close().await;
+}
+
+#[tokio::test]
 async fn quota_forecast_bounds_documents_without_sampling_away_token_totals() {
     let Some(database) = TestDatabase::create("quota_forecast_bound").await else {
         return;

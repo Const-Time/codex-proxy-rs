@@ -1,7 +1,7 @@
 //! 统一账号目录与跨 Provider 动态分派。
 use crate::model::provider_credentials::ProviderQuotaReadRequest;
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc, time::Duration as StdDuration};
 
 mod forecast;
 mod reset_credit_automation;
@@ -22,8 +22,8 @@ use crate::{
         accounts::{
             AccountConnectionTestEvent, AccountConnectionTestEventStream, AccountListQuery,
             AccountPageItem, AccountUpdateResult, AccountUsage, AccountUsageWindowQuery,
-            AccountsUpdateResult, BatchUpdateAccounts, CodexUsageAccount, CodexUsageAccountSummary,
-            UpdateAccount,
+            AccountUsageWindowResult, AccountsUpdateResult, BatchUpdateAccounts, CodexUsageAccount,
+            CodexUsageAccountSummary, UpdateAccount,
         },
         observability::TimeRange,
         provider_credentials::{
@@ -42,7 +42,7 @@ use crate::{
 
 use super::{
     commit_credential_refresh, map_provider_error, map_store_error, publish_committed,
-    validate_prepared_rotation,
+    recent_queries::RecentQueries, validate_prepared_rotation,
 };
 
 const CONNECTION_TEST_INPUT: &str = "Reply with exactly OK.";
@@ -173,7 +173,38 @@ pub trait AccountsService: Send + Sync {
     ) -> Result<AccountConnectionTestEventStream, AdminError>;
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct QuotaSnapshotKey {
+    account_id: String,
+    created_at: chrono::DateTime<Utc>,
+    provider: ProviderKind,
+    revision: u64,
+    plan: Option<String>,
+    observed_at: Option<chrono::DateTime<Utc>>,
+}
+
+impl QuotaSnapshotKey {
+    fn new(item: &AccountPageItem, quota: &ProviderQuota) -> Self {
+        Self {
+            account_id: item.account.id.clone(),
+            created_at: item.account.created_at,
+            provider: item.account.provider_kind.clone(),
+            revision: item.account.credential_revision.get(),
+            plan: quota.plan_type.clone(),
+            observed_at: quota.observed_at,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct WindowBatch {
+    snapshots: Vec<QuotaSnapshotKey>,
+    windows: Vec<AccountUsageWindowQuery>,
+}
+
 pub(crate) struct DefaultAccountsService {
+    window_usage: RecentQueries<WindowBatch, Vec<AccountUsageWindowResult>>,
+    forecasts: RecentQueries<forecast::ForecastKey, forecast::ForecastResult>,
     accounts: Arc<dyn AccountStore>,
     account_runtime: Arc<dyn AccountRuntimeStore>,
     settings: Arc<dyn SettingsStore>,
@@ -274,13 +305,15 @@ impl DefaultAccountsService {
             snapshot,
             probe,
             reset_credit_locks: Arc::new(futures::lock::Mutex::new(BTreeMap::new())),
+            window_usage: RecentQueries::new(16, StdDuration::from_secs(2)),
+            forecasts: RecentQueries::new(512, StdDuration::from_secs(10)),
         }
     }
 
     pub(crate) async fn sync_quota_observations(&self) -> Result<(), AdminError> {
         let mut page = 1;
         loop {
-            let batch = self
+            let mut batch = self
                 .accounts
                 .list_accounts(
                     AccountListQuery {
@@ -297,41 +330,22 @@ impl DefaultAccountsService {
                 )
                 .await
                 .map_err(|e| map_store_error(e, "subscription accounts"))?;
-            for item in &batch.items {
-                let Ok(provider) = self.providers.require(&item.account.provider_kind) else {
-                    continue;
-                };
-                let account_id = ProviderAccountId::new(item.account.id.clone())
-                    .map_err(|_| AdminError::internal("invalid account id"))?;
-                match provider
-                    .quota(ProviderQuotaRequest {
-                        account_id,
-                        refresh: false,
-                        rolling_usage: None,
-                    })
-                    .await
+            let last_page = batch.items.is_empty() || u64::from(page) * 100 >= batch.total;
+            // Subscription resets only consume persisted weekly boundaries. Forecasts
+            // are read-only projections of request history, not samples to persist.
+            batch.items.retain(|item| !item.account.groups.is_empty());
+            let quotas = Self::read_quotas(&self.providers, &batch.items, &BTreeMap::new()).await;
+            for (item, quota) in batch.items.iter().zip(&quotas) {
+                if quota.observed_at.is_some()
+                    && let Err(error) = self
+                        .accounts
+                        .observe_subscription_quota(&item.account.id, quota)
+                        .await
                 {
-                    Ok(mut quota) => {
-                        // Sample persisted provider observations without querying upstream or
-                        // waiting for an administrator to load the account directory.
-                        if let Err(error) = self.attach_quota_estimates(item, &mut quota).await {
-                            tracing::warn!(account_id = %item.account.id, %error, "background quota estimate unavailable; will retry");
-                        }
-                        if !item.account.groups.is_empty()
-                            && let Err(error) = self
-                                .accounts
-                                .observe_subscription_quota(&item.account.id, &quota)
-                                .await
-                        {
-                            tracing::warn!(account_id = %item.account.id, %error, "subscription quota synchronization failed; will retry");
-                        }
-                    }
-                    Err(_) => {
-                        tracing::warn!(account_id = %item.account.id, "subscription quota observation unavailable")
-                    }
+                    tracing::warn!(account_id = %item.account.id, %error, "subscription quota synchronization failed; will retry");
                 }
             }
-            if batch.items.is_empty() || u64::from(page) * 100 >= batch.total {
+            if last_page {
                 break;
             }
             page += 1;
@@ -404,8 +418,18 @@ impl DefaultAccountsService {
         let usage = if windows.is_empty() {
             Vec::new()
         } else {
-            self.accounts
-                .load_account_usage_by_windows(&windows)
+            let key = WindowBatch {
+                snapshots: accounts
+                    .iter()
+                    .zip(quotas.iter())
+                    .map(|(item, quota)| QuotaSnapshotKey::new(item, quota))
+                    .collect(),
+                windows,
+            };
+            self.window_usage
+                .get_or_try_init(&key, || {
+                    self.accounts.load_account_usage_by_windows(&key.windows)
+                })
                 .await
                 .map_err(|error| map_store_error(error, "quota window usage"))?
         };
@@ -503,17 +527,21 @@ impl DefaultAccountsService {
         let total_slots = account
             .concurrency_limit
             .map_or(settings.max_concurrent_per_account, |limit| limit.get());
-        let rolling_usage = self
-            .accounts
-            .load_account_usage(rolling_range, &ids)
-            .await
-            .map_err(|error| map_store_error(error, "rolling account usage"))?;
-        let rolling_usage = rolling_usage.into_iter().next();
+        let rolling_usage = if provider.needs_rolling_quota_usage() {
+            self.accounts
+                .load_account_usage(rolling_range, &ids)
+                .await
+                .map_err(|error| map_store_error(error, "rolling account usage"))?
+                .into_iter()
+                .next()
+        } else {
+            None
+        };
         let mut quota = provider
             .quota(ProviderQuotaRequest {
                 account_id: account_id.clone(),
                 refresh: refresh_quota,
-                rolling_usage: rolling_usage.clone(),
+                rolling_usage,
             })
             .await
             .map_err(|error| map_provider_error(error, "provider quota"))?;
@@ -522,6 +550,17 @@ impl DefaultAccountsService {
             .await
             .map_err(|e| map_store_error(e, "subscription quota"))?;
         let mut stored = if refresh_quota {
+            self.window_usage
+                .invalidate(|batch| {
+                    batch
+                        .snapshots
+                        .iter()
+                        .any(|snapshot| snapshot.account_id == account_id.as_str())
+                })
+                .await;
+            self.forecasts
+                .invalidate(|key| key.snapshot.account_id == account_id.as_str())
+                .await;
             self.load_account(account_id).await?
         } else {
             stored
@@ -580,11 +619,24 @@ impl AccountsService for DefaultAccountsService {
             .iter()
             .map(|item| item.account.id.clone())
             .collect::<Vec<_>>();
-        let rolling_usage = self
-            .accounts
-            .load_account_usage(rolling_range, &ids)
-            .await
-            .map_err(|error| map_store_error(error, "rolling account usage"))?;
+        let rolling_ids: Vec<_> = page
+            .items
+            .iter()
+            .filter(|item| {
+                self.providers
+                    .require(&item.account.provider_kind)
+                    .is_ok_and(|provider| provider.needs_rolling_quota_usage())
+            })
+            .map(|item| item.account.id.clone())
+            .collect();
+        let rolling_usage = if rolling_ids.is_empty() {
+            Vec::new()
+        } else {
+            self.accounts
+                .load_account_usage(rolling_range, &rolling_ids)
+                .await
+                .map_err(|error| map_store_error(error, "rolling account usage"))?
+        };
         let rolling_usage = rolling_usage
             .into_iter()
             .map(|usage| (usage.account_id.clone(), usage))

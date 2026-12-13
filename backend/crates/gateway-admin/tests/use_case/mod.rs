@@ -672,13 +672,20 @@ impl ObservabilityStore for UnavailableStore {
         Err(unavailable("dashboard trend"))
     }
 
-    async fn usage_trend(
+    async fn dashboard_period_totals(
+        &self,
+        _range: TimeRange,
+    ) -> AdminStoreResult<gateway_admin::model::observability::DashboardTotals> {
+        Err(unavailable("dashboard period totals"))
+    }
+
+    async fn usage_insight_data(
         &self,
         _: TimeRange,
         _: UsageFilter,
-        _selection: gateway_admin::model::observability::UsageInsightSelection,
-    ) -> AdminStoreResult<Vec<RequestMetricPoint>> {
-        Err(unavailable("usage trend"))
+        _: gateway_admin::model::observability::UsageInsightSelection,
+    ) -> AdminStoreResult<gateway_admin::model::observability::UsageInsightData> {
+        Err(unavailable("usage insights"))
     }
 
     fn usage_calculated_billing_facts(

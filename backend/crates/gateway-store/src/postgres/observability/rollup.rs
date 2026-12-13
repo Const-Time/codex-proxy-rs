@@ -127,6 +127,49 @@ fn aggregates() -> String {
         coalesce(sum(mr.billed_cost_amount) filter (where {group_fact} and mr.cost_currency='USD' and mr.cost_amount is not null),0) as group_billing_usd")
 }
 
+/// A clean, fully covered hour can replace raw rows. Partition its complement into
+/// contiguous half-open ranges so initial backfill still scans the raw range once.
+/// Both sides of the union must use the same statement snapshot.
+pub(super) fn push_ranges(query: &mut QueryBuilder<Postgres>) {
+    query.push(format!(", covered as (
+        select h.bucket_start from usage_hourly_covered h cross join bounds b
+        where h.bucket_start >= b.first and h.bucket_start + interval '1 hour' <= b.last
+          and h.bucket_start < date_bin(interval '1 hour', now(), {EPOCH}) - interval '1 hour'
+          and not exists(select 1 from usage_hourly_dirty d where d.bucket_start=h.bucket_start)
+    ), raw_ranges as (
+        select first, last from (
+            select lag(boundary + interval '1 hour', 1, b.first) over (order by boundary) as first,
+                   boundary as last
+              from (select bucket_start as boundary from covered union all select last from bounds) edges
+              cross join bounds b
+        ) gaps where first < last
+    )"));
+}
+
+pub(super) async fn fetch_rollup_row(
+    pool: &PgPool,
+    query: &mut QueryBuilder<Postgres>,
+) -> StoreResult<sqlx::postgres::PgRow> {
+    // Estimated gap counts can trigger expensive JIT for a handful of rows.
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|_| postgres_unavailable("begin hybrid usage query"))?;
+    sqlx::query("set local jit = off")
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| postgres_unavailable("plan hybrid usage query"))?;
+    let row = query
+        .build()
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|_| postgres_unavailable("read hybrid usage query"))?;
+    tx.commit()
+        .await
+        .map_err(|_| postgres_unavailable("complete hybrid usage query"))?;
+    Ok(row)
+}
+
 pub(crate) async fn card_summary(
     pool: &PgPool,
     range: ObservabilityRange,
@@ -148,29 +191,18 @@ pub(crate) async fn card_summary(
     if !covered {
         return Ok(None);
     }
-    // Eligible whole hours and the raw remainder share one statement snapshot. Dirty/missing
-    // hours always read raw facts, even while an asynchronous correction/backfill is pending.
     let mut query = QueryBuilder::<Postgres>::new("with bounds as (select ");
     query
         .push_bind(range.start)
         .push("::timestamptz as first, ")
         .push_bind(range.end)
-        .push(
-            "::timestamptz as last), covered as (
-        select h.bucket_start from usage_hourly_covered h cross join bounds b
-        where h.bucket_start >= b.first and h.bucket_start + interval '1 hour' <= b.last
-        and h.bucket_start < ",
-        );
-    query.push(format!("date_bin(interval '1 hour', now(), {EPOCH}) - interval '1 hour'
-        and not exists(select 1 from usage_hourly_dirty d where d.bucket_start=h.bucket_start)),
-        raw_hours as (select greatest(h,b.first) as first, least(h+interval '1 hour',b.last) as last
-        from bounds b cross join lateral generate_series(date_bin(interval '1 hour',b.first,{EPOCH}), b.last, interval '1 hour') h
-        where h < b.last and not exists(select 1 from covered c where c.bucket_start=h)),
-        rows as (select mr.request_count, mr.success_count, mr.input_tokens, mr.output_tokens, mr.cached_tokens,
+        .push("::timestamptz as last)");
+    push_ranges(&mut query);
+    query.push(", rows as (select mr.request_count, mr.success_count, mr.input_tokens, mr.output_tokens, mr.cached_tokens,
             mr.cache_write_tokens, mr.total_tokens, mr.latency_sum, mr.latency_count, mr.billing_usd, mr.usage_billing_usd, mr.group_billing_usd
-        from usage_hourly_stats mr join covered c using(bucket_start) where true"));
+        from usage_hourly_stats mr join covered c using(bucket_start) where true");
     push_usage_filter(&mut query, filter, "mr");
-    query.push(format!(" union all select facts.* from raw_hours r cross join lateral (
+    query.push(format!(" union all select facts.* from raw_ranges r cross join lateral (
         select {} from model_requests mr left join user_group_charge_events charge on charge.request_id=mr.id
         where mr.started_at>=r.first and mr.started_at<r.last", aggregates()));
     push_usage_filter(&mut query, filter, "mr");
@@ -179,24 +211,7 @@ pub(crate) async fn card_summary(
         coalesce(sum(cached_tokens),0)::bigint as cached_tokens, coalesce(sum(cache_write_tokens),0)::bigint as cache_write_tokens,
         coalesce(sum(total_tokens),0)::bigint as total_tokens, coalesce(sum(latency_sum),0)::bigint as latency_sum,
         coalesce(sum(latency_count),0)::bigint as latency_count, coalesce(sum(billing_usd),0)::text as amount from rows");
-    // The planner estimates many missing hours before initial backfill. JIT compilation
-    // can dominate an otherwise tiny hybrid read; disable it only for this transaction.
-    let mut tx = pool
-        .begin()
-        .await
-        .map_err(|_| postgres_unavailable("begin hybrid usage cards"))?;
-    sqlx::query("set local jit = off")
-        .execute(&mut *tx)
-        .await
-        .map_err(|_| postgres_unavailable("plan hybrid usage cards"))?;
-    let row = query
-        .build()
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|_| postgres_unavailable("read hybrid usage cards"))?;
-    tx.commit()
-        .await
-        .map_err(|_| postgres_unavailable("complete hybrid usage cards"))?;
+    let row = fetch_rollup_row(pool, &mut query).await?;
     let count = unsigned(&row, "latency_count")?;
     Ok(Some(UsageCardSummary {
         total_cost_usd: DecimalAmount::from_str(&get::<String>(&row, "amount")?)?,

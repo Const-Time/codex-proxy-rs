@@ -226,6 +226,10 @@ impl FakeProviderAdmin {
 
 #[async_trait]
 impl ProviderAdmin for FakeProviderAdmin {
+    fn needs_rolling_quota_usage(&self) -> bool {
+        self.kind.as_str() == "xai"
+    }
+
     fn quota_forecast_observation(
         &self,
         document: &ProviderDocument,
@@ -519,6 +523,8 @@ pub(super) struct FakeAccountStore {
         BTreeMap<String, gateway_admin::model::reset_credit_automation::ResetCreditAutomation>,
     >,
     estimate_observations: Mutex<Vec<String>>,
+    rolling_queries: Mutex<Vec<Vec<String>>>,
+    window_calls: Mutex<usize>,
     subscription_observations: Mutex<Vec<String>>,
     quota_notify: tokio::sync::Notify,
     fail_estimate_for: Mutex<Option<String>>,
@@ -547,6 +553,8 @@ impl FakeAccountStore {
             reset_events: Mutex::default(),
             accounts: Mutex::new(vec![account]),
             estimate_observations: Mutex::new(Vec::new()),
+            rolling_queries: Mutex::default(),
+            window_calls: Mutex::default(),
             subscription_observations: Mutex::new(Vec::new()),
             quota_notify: tokio::sync::Notify::new(),
             fail_estimate_for: Mutex::new(None),
@@ -753,8 +761,9 @@ impl AccountStore for FakeAccountStore {
     async fn load_account_usage(
         &self,
         _: TimeRange,
-        _: &[String],
+        ids: &[String],
     ) -> AdminStoreResult<Vec<AccountUsage>> {
+        self.rolling_queries.lock().unwrap().push(ids.to_owned());
         Ok(Vec::new())
     }
 
@@ -762,6 +771,7 @@ impl AccountStore for FakeAccountStore {
         &self,
         windows: &[AccountUsageWindowQuery],
     ) -> AdminStoreResult<Vec<AccountUsageWindowResult>> {
+        *self.window_calls.lock().unwrap() += 1;
         *self
             .quota_window_queries
             .lock()
@@ -2839,7 +2849,7 @@ pub(super) fn import_settings() -> gateway_admin::model::accounts::AccountImport
 }
 
 #[tokio::test]
-async fn accounts_background_worker_samples_without_a_page_or_extra_upstream_queries() {
+async fn background_worker_checks_grouped_subscriptions_without_wasted_forecasts() {
     use gateway_admin::model::account_groups::{AccountGroupColor, AccountGroupRef};
     use gateway_core::{
         lifecycle::CancellationToken,
@@ -2852,21 +2862,21 @@ async fn accounts_background_worker_samples_without_a_page_or_extra_upstream_que
     let mut first = account_record("openai");
     provider.set_quota(forecast_quota(Utc::now() - TimeDelta::minutes(1), 25.0));
     first.created_at -= TimeDelta::days(10);
-    first.id = "acct_sample_failure".to_owned();
+    first.id = "acct_subscription_failure".to_owned();
     let mut second = account_record("openai");
     second.created_at -= TimeDelta::days(10);
-    second.id = "acct_subscription_failure".to_owned();
+    second.id = "acct_subscription_ok".to_owned();
     second.groups.push(AccountGroupRef {
         id: AccountGroupId::new("grp_00000000000000000000000000000088").unwrap(),
         name: "background".to_owned(),
         color: AccountGroupColor::parse("#112233FF").unwrap(),
         enabled: true,
     });
+    first.groups.clone_from(&second.groups);
     let mut third = account_record("openai");
     third.created_at -= TimeDelta::days(10);
     third.id = "acct_ungrouped".to_owned();
     store.set_accounts(vec![first, second, third]);
-    *store.fail_estimate_for.lock().unwrap() = Some("acct_sample_failure".to_owned());
     *store.fail_subscription_for.lock().unwrap() = Some("acct_subscription_failure".to_owned());
     let mut bundle = super::AdminHarness::new()
         .accounts(store.clone())
@@ -2893,9 +2903,7 @@ async fn accounts_background_worker_samples_without_a_page_or_extra_upstream_que
     let worker = tokio::spawn(async move { task.run(worker_cancellation).await });
     let observed = tokio::time::timeout(std::time::Duration::from_secs(3), async {
         loop {
-            if store.estimate_observations.lock().unwrap().len() == 3
-                && store.subscription_observations.lock().unwrap().len() == 1
-            {
+            if store.subscription_observations.lock().unwrap().len() == 2 {
                 break;
             }
             store.quota_notify.notified().await;
@@ -2908,21 +2916,14 @@ async fn accounts_background_worker_samples_without_a_page_or_extra_upstream_que
         .expect("worker cancellation")
         .expect("join worker")
         .expect("worker result");
-    observed.expect("all accounts sampled despite failures");
-    assert_eq!(
-        *store.estimate_observations.lock().unwrap(),
-        [
-            "acct_sample_failure",
-            "acct_subscription_failure",
-            "acct_ungrouped"
-        ]
-    );
+    observed.expect("grouped accounts checked despite failures");
+    assert!(store.estimate_observations.lock().unwrap().is_empty());
     assert_eq!(
         *store.subscription_observations.lock().unwrap(),
-        ["acct_subscription_failure"]
+        ["acct_subscription_failure", "acct_subscription_ok"]
     );
     let requests = provider.quota_requests();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 2);
     assert!(
         requests
             .iter()
@@ -2956,7 +2957,7 @@ fn forecast_quota(observed: chrono::DateTime<Utc>, percent: f64) -> ProviderQuot
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn quota_forecast_uses_paired_blocks_and_preserves_independent_cost_coverage() {
     use gateway_admin::model::quota_forecast_sampling::{
         QuotaForecastHistory, QuotaForecastHistoryPoint, QuotaForecastUsage,
@@ -3009,10 +3010,13 @@ async fn quota_forecast_uses_paired_blocks_and_preserves_independent_cost_covera
         pending_request_count: 0,
     };
     let services = accounts_service(provider.clone(), store.clone()).await;
+    // Each fixture changes historical rows without changing the Provider snapshot.
+    // Advance beyond the display cache to test each revision independently.
     for missing in [false, true] {
         history.usage.unavailable_cost_count = u64::from(missing);
         history.usage.missing_billed_count = u64::from(missing);
         *store.forecast_history.lock().unwrap() = history.clone();
+        tokio::time::advance(std::time::Duration::from_secs(11)).await;
         let page = services
             .accounts()
             .list(AccountListQuery {
@@ -3087,6 +3091,7 @@ async fn quota_forecast_uses_paired_blocks_and_preserves_independent_cost_covera
             _ => unreachable!(),
         }
         *store.forecast_history.lock().unwrap() = case;
+        tokio::time::advance(std::time::Duration::from_secs(11)).await;
         let page = services
             .accounts()
             .list(AccountListQuery {
@@ -3161,6 +3166,7 @@ async fn quota_forecast_uses_paired_blocks_and_preserves_independent_cost_covera
                     .as_object().unwrap().clone(),
             ));
             *store.forecast_history.lock().unwrap() = history.clone();
+            tokio::time::advance(std::time::Duration::from_secs(11)).await;
             let page = services
                 .accounts()
                 .list(AccountListQuery {
@@ -3195,6 +3201,7 @@ async fn quota_forecast_uses_paired_blocks_and_preserves_independent_cost_covera
                 .clone(),
         ));
         *store.forecast_history.lock().unwrap() = history.clone();
+        tokio::time::advance(std::time::Duration::from_secs(11)).await;
         let page = services
             .accounts()
             .list(AccountListQuery {
@@ -3214,6 +3221,133 @@ async fn quota_forecast_uses_paired_blocks_and_preserves_independent_cost_covera
             .and_then(|estimate| estimate.estimated_tokens);
         assert_eq!(estimated_tokens, expected_tokens);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn quota_display_coalesces_matching_queries_and_refreshes_on_observation_change() {
+    let observed = Utc::now() - TimeDelta::minutes(1);
+    let provider = FakeProviderAdmin::new("openai", events());
+    let mut quota = forecast_quota(observed, 46.0);
+    provider.set_quota(quota.clone());
+    let store = FakeAccountStore::new("openai", events());
+    let mut account = account_record("openai");
+    account.created_at = observed - TimeDelta::days(10);
+    let id = ProviderAccountId::new(account.id.clone()).unwrap();
+    store.set_accounts(vec![account.clone()]);
+    let services = accounts_service(provider.clone(), store.clone()).await;
+    let load = || {
+        services.accounts().list(AccountListQuery {
+            page: 1,
+            page_size: gateway_admin::model::PageSize::new(20).unwrap(),
+            provider_kind: None,
+            group_filter: None,
+            search: None,
+            status: None,
+            sort: None,
+        })
+    };
+    let counts = || {
+        (
+            *store.window_calls.lock().unwrap(),
+            store.estimate_observations.lock().unwrap().len(),
+        )
+    };
+    let (a, b) = tokio::join!(load(), load());
+    assert_eq!(a.unwrap().items[0].quota, b.unwrap().items[0].quota);
+    assert_eq!(counts(), (1, 1));
+    services.accounts().quota(&id, false).await.unwrap();
+    assert_eq!(counts(), (1, 1));
+    tokio::time::advance(std::time::Duration::from_secs(3)).await;
+    load().await.unwrap();
+    assert_eq!(counts(), (2, 1));
+    quota.observed_at = Some(observed + TimeDelta::seconds(1));
+    provider.set_quota(quota.clone());
+    load().await.unwrap();
+    assert_eq!(counts(), (3, 2));
+    quota.windows[0].used_percent = Some(50.0);
+    provider.set_quota(quota.clone());
+    load().await.unwrap();
+    assert_eq!(counts(), (3, 3));
+    account.credential_revision = revision(account.credential_revision.get() + 1);
+    store.set_accounts(vec![account]);
+    load().await.unwrap();
+    assert_eq!(counts(), (4, 4));
+    services.accounts().quota(&id, true).await.unwrap();
+    assert_eq!(counts(), (5, 5));
+    assert!(store.rolling_queries.lock().unwrap().is_empty());
+    tokio::time::advance(std::time::Duration::from_secs(11)).await;
+    *store.fail_estimate_for.lock().unwrap() = Some(id.as_str().to_owned());
+    let partial = load().await.unwrap();
+    assert!(
+        partial.items[0].quota.windows[0]
+            .estimate_hint
+            .as_deref()
+            .unwrap()
+            .contains("暂时无法读取")
+    );
+    *store.fail_estimate_for.lock().unwrap() = None;
+    load().await.unwrap();
+    assert_eq!(counts(), (6, 7), "failed calculations must be retryable");
+}
+
+#[tokio::test]
+async fn concurrent_forecast_waiter_can_take_over_after_first_page_is_cancelled() {
+    let observed = Utc::now() - TimeDelta::minutes(1);
+    let provider = FakeProviderAdmin::new("openai", events());
+    provider.set_quota(forecast_quota(observed, 46.0));
+    let store = FakeAccountStore::new("openai", events());
+    let mut account = account_record("openai");
+    account.created_at = observed - TimeDelta::days(10);
+    let id = ProviderAccountId::new(account.id.clone()).unwrap();
+    store.set_accounts(vec![account]);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *store.forecast_gate.lock().unwrap() = Some(gate.clone());
+    let services = accounts_service(provider, store.clone()).await;
+    let mut first = Box::pin(services.accounts().quota(&id, false));
+    let mut second = Box::pin(services.accounts().quota(&id, false));
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(futures::poll!(&mut second).is_pending());
+    assert_eq!(store.estimate_observations.lock().unwrap().len(), 1);
+    drop(first);
+    gate.add_permits(1);
+    tokio::time::timeout(std::time::Duration::from_secs(1), second)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(store.estimate_observations.lock().unwrap().len(), 2);
+    assert_eq!(*store.window_calls.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn rolling_usage_is_loaded_only_for_providers_that_consume_it() {
+    let store = FakeAccountStore::new("openai", events());
+    let mut xai = account_record("xai");
+    xai.id = "acct_rolling".into();
+    store.set_accounts(vec![account_record("openai"), xai]);
+    let services = super::AdminHarness::new()
+        .accounts(store.clone())
+        .settings(Arc::new(StaticSettingsStore::default()))
+        .provider(FakeProviderAdmin::new("openai", events()))
+        .provider(FakeProviderAdmin::new("xai", events()))
+        .build()
+        .await;
+    services
+        .accounts()
+        .list(AccountListQuery {
+            page: 1,
+            page_size: gateway_admin::model::PageSize::new(20).unwrap(),
+            provider_kind: None,
+            group_filter: None,
+            search: None,
+            status: None,
+            sort: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        *store.rolling_queries.lock().unwrap(),
+        vec![vec!["acct_rolling".to_owned()]]
+    );
 }
 
 #[tokio::test]

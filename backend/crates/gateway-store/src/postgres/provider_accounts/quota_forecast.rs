@@ -72,8 +72,9 @@ pub(super) async fn load_history(
 
 fn history_sql() -> String {
     let completed_usage = completed_usage_fact_predicate("mr");
-    // 一个语句共享 MVCC 快照。用 RANGE 帧让相同完成时间的点拥有相同累计值，
-    // 避免并发请求的任意行顺序制造不同分子；未完成请求只进入待决计数。
+    // 一个语句共享 MVCC 快照。每桶只取最后一个有文档的观测点，把该桶用量拆为
+    // 截至观测时刻（含同时完成的请求）和之后两段。仅对这些小计计算累计值，
+    // 没有文档的桶也计入后续观测和周期总量；未完成请求只进入待决计数。
     format!(
         "with scoped as materialized (
             select mr.id, mr.started_at, mr.completed_at,
@@ -88,7 +89,9 @@ fn history_sql() -> String {
              where mr.provider_account_ref = $1
                and mr.started_at >= $2 and mr.started_at < $3
         ), facts as materialized (
-            select *,
+            select id, started_at, completed_at, has_document, settled,
+                case when settled then least($4 - 1, floor(extract(epoch from (completed_at - $2))
+                  / greatest(1, extract(epoch from ($3::timestamptz - $2::timestamptz)) / $4)))::integer end as bucket,
                 (included and settled)::integer as request_count,
                 case when included and settled then coalesce(total_tokens,
                   coalesce(input_tokens, 0) + coalesce(output_tokens, 0)) else 0 end as tokens,
@@ -104,10 +107,22 @@ fn history_sql() -> String {
                 (included and settled and (not known_cost or billed_cost_amount is null))::integer as missing_billed,
                 (not included and settled)::integer as excluded
               from scoped
+        ), selected as materialized (
+            select distinct on (bucket) bucket, id, started_at, completed_at
+              from facts where has_document and settled
+             order by bucket, completed_at desc, id desc
+        ), parts as materialized (
+            select f.bucket, (f.completed_at <= s.completed_at) is true as through_sample,
+                sum(request_count) as request_count, sum(tokens) as tokens,
+                sum(inputs) as inputs, sum(outputs) as outputs, sum(cached) as cached,
+                sum(missing_tokens) as missing_tokens, sum(known_costs) as known_costs,
+                sum(missing_costs) as missing_costs, sum(usd) as usd,
+                sum(billed_usd) as billed_usd, sum(missing_billed) as missing_billed,
+                sum(excluded) as excluded, count(*) filter (where settled is not true) as pending_count
+              from facts f left join selected s using (bucket)
+             group by f.bucket, through_sample
         ), cumulative as (
-            select id, started_at, completed_at, has_document,
-                least($4 - 1, floor(extract(epoch from (completed_at - $2))
-                  / greatest(1, extract(epoch from ($3::timestamptz - $2::timestamptz)) / $4))) as bucket,
+            select bucket, through_sample,
                 sum(request_count) over w as request_count,
                 sum(tokens) over w as tokens,
                 sum(inputs) over w as input_tokens,
@@ -120,19 +135,17 @@ fn history_sql() -> String {
                 sum(billed_usd) over w as billed_usd,
                 sum(missing_billed) over w as missing_billed_count,
                 sum(excluded) over w as excluded_request_count
-              from facts where settled
-              window w as (order by completed_at range between unbounded preceding and current row)
-        ), selected as (
-            select distinct on (bucket) * from cumulative
-             where has_document order by bucket, completed_at desc, id desc
+              from parts
+              window w as (order by bucket, through_sample desc rows unbounded preceding)
         )
         select false as is_total, s.started_at, s.completed_at,
-            s.request_count::bigint, s.tokens::bigint, s.input_tokens::bigint,
-            s.output_tokens::bigint, s.cached_tokens::bigint, s.missing_token_count::bigint,
-            s.known_cost_count::bigint, s.unavailable_cost_count::bigint,
-            s.usd::double precision, s.billed_usd::double precision, s.missing_billed_count::bigint, s.excluded_request_count::bigint,
+            c.request_count::bigint, c.tokens::bigint, c.input_tokens::bigint,
+            c.output_tokens::bigint, c.cached_tokens::bigint, c.missing_token_count::bigint,
+            c.known_cost_count::bigint, c.unavailable_cost_count::bigint,
+            c.usd::double precision, c.billed_usd::double precision, c.missing_billed_count::bigint, c.excluded_request_count::bigint,
             0::bigint as pending_count, mr.provider_observation_json as document
-          from selected s join model_requests mr on mr.id = s.id
+          from cumulative c join selected s using (bucket) join model_requests mr on mr.id = s.id
+         where c.through_sample
         union all
         select true, $3, $3,
             coalesce(sum(request_count), 0)::bigint, coalesce(sum(tokens), 0)::bigint,
@@ -141,8 +154,8 @@ fn history_sql() -> String {
             coalesce(sum(known_costs), 0)::bigint, coalesce(sum(missing_costs), 0)::bigint,
             coalesce(sum(usd), 0)::double precision,
             coalesce(sum(billed_usd), 0)::double precision, coalesce(sum(missing_billed), 0)::bigint, coalesce(sum(excluded), 0)::bigint,
-            count(*) filter (where settled is not true), null::jsonb
-          from facts
+            coalesce(sum(pending_count), 0)::bigint, null::jsonb
+          from parts
         order by completed_at, is_total"
     )
 }

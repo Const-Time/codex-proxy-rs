@@ -144,6 +144,50 @@ async fn send_fast(provider: &Arc<CodexProvider>, request: &str) {
 }
 
 #[tokio::test]
+async fn confirmed_cookie_revisions_carry_applied_pending_and_claimed_model_tags() {
+    let store = Arc::new(MemoryAccountStore::default());
+    let id = "acct_provider_contract";
+    create_account(&store, id).await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/codex/models"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("etag", "\"v1\"")
+                .set_body_json(json!({"models":[{"slug":"gpt-5.4","display_name":"Test"}]})),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+    let (_, selector, catalog) = cookie_services(&store, server.uri());
+    catalog.refresh_catalogs().await.unwrap();
+    let origin = url::Url::parse(&server.uri()).unwrap();
+    let mut account = store.account(id).unwrap();
+    assert!(catalog.observe_response_etag(&account, "\"v2\"").unwrap());
+    for value in ["pending", "inflight"] {
+        selector
+            .capture_response_cookies(
+                &account,
+                &origin,
+                &[format!("cf_clearance={value}; Path=/; Max-Age=3600")],
+            )
+            .await
+            .unwrap();
+        let next = store.account(id).unwrap();
+        assert_ne!(next.revision(), account.revision());
+        assert!(!catalog.observe_response_etag(&next, "\"v1\"").unwrap());
+        assert!(!catalog.observe_response_etag(&next, "\"v2\"").unwrap());
+        if value == "pending" {
+            assert!(catalog.wait_for_etag_refresh().await);
+        }
+        account = next;
+    }
+    catalog.refresh().await.unwrap();
+    assert!(!catalog.observe_response_etag(&account, "\"v2\"").unwrap());
+    server.verify().await;
+}
+
+#[tokio::test]
 async fn cookie_capture_and_recovery_keep_confirmed_fast_without_refetching() {
     use provider_openai::credential::CodexAccountFailure;
 

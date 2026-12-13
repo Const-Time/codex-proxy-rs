@@ -2,6 +2,81 @@ use super::*;
 use gateway_core::account::AccountCatalogObservation;
 
 #[tokio::test]
+async fn identical_catalog_keeps_toasted_document_but_refreshes_metadata() {
+    let Some(db) = TestDatabase::create("catalog_reuse_document").await else {
+        return;
+    };
+    let repo = PgProviderAccountRepository::new(db.pool.clone());
+    let id = ProviderAccountId::new("acct_reuse").unwrap();
+    repo.insert_provider_account(account(id.as_str(), "catalog-reuse"))
+        .await
+        .unwrap();
+    let a = repo.get_account(&id).await.unwrap().unwrap();
+    let mut observation = AccountCatalogObservation {
+        account_id: id,
+        revision: a.revision(),
+        plan: a.plan_type().map(str::to_owned),
+        etag: Some("\"v1\"".into()),
+        observed_at: SystemTime::now(),
+    };
+    // Incompressible data forces an external TOAST value, as in large native catalogs.
+    let mut document: Vec<u8> = sqlx::query_scalar(
+        "select decode(string_agg(md5(i::text), '' order by i), 'hex') from generate_series(1,8192) i"
+    ).fetch_one(&db.pool).await.unwrap();
+    assert!(
+        repo.save_account_catalog(&observation, &document)
+            .await
+            .unwrap()
+    );
+    let toast_id = || {
+        sqlx::query_scalar::<_, Option<i64>>(
+        "select pg_column_toast_chunk_id(document)::bigint from provider_account_model_catalogs where account_id='acct_reuse'"
+    ).fetch_one(&db.pool)
+    };
+    let supported: bool = sqlx::query_scalar(
+        "select exists(select from pg_proc where proname='pg_column_toast_chunk_id')",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let first = if supported {
+        Some(toast_id().await.unwrap().unwrap())
+    } else {
+        None
+    };
+    observation.observed_at += std::time::Duration::from_secs(1);
+    observation.etag = Some("\"v2\"".to_owned());
+    assert!(
+        repo.save_account_catalog(&observation, &document)
+            .await
+            .unwrap()
+    );
+    if supported {
+        assert_eq!(toast_id().await.unwrap(), first);
+    }
+    let restored = repo.load_account_catalogs(a.provider()).await.unwrap();
+    assert_eq!(restored[0].accounts[0].etag, observation.etag);
+    assert_eq!(restored[0].document.as_ref(), document.as_slice());
+    document[0] ^= 1;
+    observation.observed_at += std::time::Duration::from_secs(1);
+    assert!(
+        repo.save_account_catalog(&observation, &document)
+            .await
+            .unwrap()
+    );
+    if supported {
+        assert_ne!(toast_id().await.unwrap(), first);
+    }
+    assert_eq!(
+        repo.load_account_catalogs(a.provider()).await.unwrap()[0]
+            .document
+            .as_ref(),
+        document.as_slice()
+    );
+    db.close().await;
+}
+
+#[tokio::test]
 async fn model_catalogs_restore_grouped_documents_with_revision_plan_and_delete_fences() {
     let Some(db) = TestDatabase::create("model_catalog_fences").await else {
         return;

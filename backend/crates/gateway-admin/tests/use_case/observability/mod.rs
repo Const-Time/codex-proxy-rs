@@ -77,13 +77,25 @@ async fn concurrent_insights_share_work_only_for_the_same_authorized_filter() {
             .unwrap();
     }
     assert_eq!(store.usage_summary_calls.load(Ordering::Relaxed), 3);
+    for _ in 0..2 {
+        services
+            .observability()
+            .usage_insights(
+                range,
+                filter.clone(),
+                gateway_admin::model::observability::UsageInsightSelection::Health,
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(store.usage_summary_calls.load(Ordering::Relaxed), 4);
     tokio::time::sleep(StdDuration::from_millis(2100)).await;
     services
         .observability()
         .usage_insights(range, filter, Default::default())
         .await
         .unwrap();
-    assert_eq!(store.usage_summary_calls.load(Ordering::Relaxed), 4);
+    assert_eq!(store.usage_summary_calls.load(Ordering::Relaxed), 5);
 }
 
 #[test]
@@ -753,7 +765,7 @@ async fn usage_insights_should_reject_partial_costs_when_billing_stream_fails() 
         },
     }]);
     store.billing_stream_fails.store(true, Ordering::SeqCst);
-    let services = observability_services_with_calculated_billing(store).await;
+    let services = observability_services_with_calculated_billing(store.clone()).await;
     assert!(
         services
             .observability()
@@ -761,6 +773,12 @@ async fn usage_insights_should_reject_partial_costs_when_billing_stream_fails() 
             .await
             .is_err()
     );
+    store.billing_stream_fails.store(false, Ordering::SeqCst);
+    services
+        .observability()
+        .usage_insights(range, UsageFilter::default(), Default::default())
+        .await
+        .expect("a transient billing failure must not poison the shared result");
 }
 
 struct FixtureObservabilityStore {
@@ -888,13 +906,36 @@ impl ObservabilityStore for FixtureObservabilityStore {
         Ok(self.trend.lock().expect("trend").clone())
     }
 
-    async fn usage_trend(
+    async fn dashboard_period_totals(
         &self,
-        _: TimeRange,
-        _: UsageFilter,
-        _selection: gateway_admin::model::observability::UsageInsightSelection,
-    ) -> AdminStoreResult<Vec<RequestMetricPoint>> {
-        Ok(self.trend.lock().expect("trend").clone())
+        range: TimeRange,
+    ) -> AdminStoreResult<gateway_admin::model::observability::DashboardTotals> {
+        self.summary_ranges.lock().unwrap().push(range);
+        let overview = self.overview.lock().unwrap();
+        let r = &overview.requests;
+        Ok(gateway_admin::model::observability::DashboardTotals {
+            request_count: r.request_count,
+            input_tokens: r.input_tokens,
+            output_tokens: r.output_tokens,
+            cached_tokens: r.cached_tokens,
+            total_tokens: r.total_tokens,
+            billing_usd: None,
+        })
+    }
+
+    async fn usage_insight_data(
+        &self,
+        range: TimeRange,
+        filter: UsageFilter,
+        selection: gateway_admin::model::observability::UsageInsightSelection,
+    ) -> AdminStoreResult<gateway_admin::model::observability::UsageInsightData> {
+        let overview = self.usage_summary(range, filter, selection).await?;
+        Ok(gateway_admin::model::observability::UsageInsightData {
+            requests: overview.requests,
+            attempts: overview.attempts,
+            providers: overview.providers,
+            trend: self.trend.lock().expect("trend").clone(),
+        })
     }
 
     fn usage_calculated_billing_facts(

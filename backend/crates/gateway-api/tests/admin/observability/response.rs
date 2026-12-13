@@ -392,6 +392,7 @@ async fn dashboard_summary_should_use_lifetime_totals_for_card_footers() {
         totals: DashboardTotals {
             request_count: 42,
             input_tokens: 800,
+            output_tokens: 40,
             cached_tokens: 200,
             total_tokens: 840,
             billing_usd: None,

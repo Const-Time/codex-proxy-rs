@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, HashMap, btree_map::Entry},
     str::FromStr,
     sync::Arc,
-    time::{Duration as StdDuration, Instant},
+    time::Duration as StdDuration,
 };
 
 use async_trait::async_trait;
@@ -21,10 +21,10 @@ use crate::{
             DiagnosticsItem, DiagnosticsResult, HealthStatus, HealthTimeline, HealthTimelinePoint,
             OpsErrorPage, OpsErrorQuery, ProviderBillingInput, RequestMetricPoint, RequestMetrics,
             TimeRange, Trend, TrendKind, TrendPoint, TrendSummary, UsageBilling,
-            UsageCalculatedBillingFact, UsageDetail, UsageFilter, UsageInsights, UsageInsightsCost,
-            UsageInsightsCostPoint, UsageInsightsHealth, UsageInsightsHealthPoint,
-            UsageInsightsPerformance, UsageInsightsPerformancePoint, UsageOverview, UsagePage,
-            UsageQuery, UsageSummary, china_day_start,
+            UsageCalculatedBillingFact, UsageDetail, UsageFilter, UsageInsightData,
+            UsageInsightSelection, UsageInsights, UsageInsightsCost, UsageInsightsCostPoint,
+            UsageInsightsHealth, UsageInsightsHealthPoint, UsageInsightsPerformance,
+            UsageInsightsPerformancePoint, UsagePage, UsageQuery, UsageSummary, china_day_start,
         },
         provider_credentials::ProviderQuotaRequest,
     },
@@ -34,7 +34,7 @@ use crate::{
     },
 };
 
-use super::{map_provider_error, map_store_error};
+use super::{map_provider_error, map_store_error, recent_queries::RecentQueries};
 
 mod errors;
 
@@ -64,45 +64,6 @@ impl DashboardQueryKey {
     }
 }
 
-struct DashboardQueryEntry {
-    created_at: Instant,
-    result: Arc<tokio::sync::OnceCell<Result<DashboardResult, AdminError>>>,
-}
-
-#[derive(Default)]
-struct DashboardQueryCache {
-    entries: tokio::sync::Mutex<HashMap<DashboardQueryKey, DashboardQueryEntry>>,
-}
-
-struct UsageSummaryEntry {
-    range: TimeRange,
-    filter: UsageFilter,
-    created_at: Instant,
-    result: Arc<tokio::sync::OnceCell<Result<UsageOverview, AdminError>>>,
-}
-
-impl DashboardQueryCache {
-    async fn result_cell(
-        &self,
-        key: DashboardQueryKey,
-    ) -> Arc<tokio::sync::OnceCell<Result<DashboardResult, AdminError>>> {
-        let now = Instant::now();
-        let mut entries = self.entries.lock().await;
-        entries.retain(|_, entry| {
-            now.duration_since(entry.created_at) < DASHBOARD_QUERY_CACHE_RETENTION
-        });
-        Arc::clone(
-            &entries
-                .entry(key)
-                .or_insert_with(|| DashboardQueryEntry {
-                    created_at: now,
-                    result: Arc::new(tokio::sync::OnceCell::new()),
-                })
-                .result,
-        )
-    }
-}
-
 /// API 消费的观测控制面服务。
 #[async_trait]
 pub trait ObservabilityService: Send + Sync {
@@ -128,7 +89,7 @@ pub trait ObservabilityService: Send + Sync {
         &self,
         range: TimeRange,
         filter: UsageFilter,
-        selection: crate::model::observability::UsageInsightSelection,
+        selection: UsageInsightSelection,
     ) -> Result<UsageInsights, AdminError>;
     async fn diagnostics(
         &self,
@@ -144,8 +105,8 @@ pub(crate) struct DefaultObservabilityService {
     accounts: Arc<dyn AccountStore>,
     settings: Arc<dyn SettingsStore>,
     providers: ProviderAdminRegistry,
-    dashboard_queries: DashboardQueryCache,
-    usage_summaries: tokio::sync::Mutex<Vec<UsageSummaryEntry>>,
+    dashboard_queries: RecentQueries<DashboardQueryKey, DashboardResult>,
+    usage_insights: RecentQueries<(TimeRange, UsageFilter, UsageInsightSelection), UsageInsights>,
 }
 
 impl DefaultObservabilityService {
@@ -161,48 +122,45 @@ impl DefaultObservabilityService {
             accounts,
             settings,
             providers,
-            dashboard_queries: DashboardQueryCache::default(),
-            usage_summaries: tokio::sync::Mutex::new(Vec::new()),
+            dashboard_queries: RecentQueries::new(32, DASHBOARD_QUERY_CACHE_RETENTION),
+            usage_insights: RecentQueries::new(64, DASHBOARD_QUERY_CACHE_RETENTION),
         }
     }
 
-    async fn shared_usage_summary(
+    async fn shared_usage_insights(
         &self,
         range: TimeRange,
         filter: UsageFilter,
-    ) -> Result<UsageOverview, AdminError> {
-        let cell = {
-            let mut entries = self.usage_summaries.lock().await;
-            entries.retain(|entry| entry.created_at.elapsed() < DASHBOARD_QUERY_CACHE_RETENTION);
-            if let Some(entry) = entries
-                .iter()
-                .find(|entry| entry.range == range && entry.filter == filter)
-            {
-                entry.result.clone()
-            } else {
-                let cell = Arc::new(tokio::sync::OnceCell::new());
-                // Full filters include the authenticated owner; never share across principals.
-                // Bound memory even when every caller supplies a different range.
-                if entries.len() >= 64 {
-                    entries.remove(0);
-                }
-                entries.push(UsageSummaryEntry {
-                    range,
-                    filter: filter.clone(),
-                    created_at: Instant::now(),
-                    result: cell.clone(),
-                });
-                cell
-            }
-        };
-        cell.get_or_init(|| async {
-            self.store
-                .usage_summary(range, filter, Default::default())
-                .await
-                .map_err(|error| map_store_error(error, "usage summary"))
-        })
-        .await
-        .clone()
+        selection: UsageInsightSelection,
+    ) -> Result<UsageInsights, AdminError> {
+        // Full filters include the authenticated owner; never share across principals.
+        let key = (range, filter, selection);
+        let (_, filter, _) = &key;
+        self.usage_insights
+            .get_or_try_init(&key, || async {
+                let (data, standard_costs) = futures::try_join!(
+                    async {
+                        self.store
+                            .usage_insight_data(range, filter.clone(), selection)
+                            .await
+                            .map_err(|error| map_store_error(error, "usage insights"))
+                    },
+                    async {
+                        if selection.costs() {
+                            recover_standard_costs(
+                                &self.providers,
+                                self.store
+                                    .usage_calculated_billing_facts(range, filter.clone()),
+                            )
+                            .await
+                        } else {
+                            Ok(UsageCostScenarios::default())
+                        }
+                    },
+                )?;
+                build_usage_insights(data, standard_costs)
+            })
+            .await
     }
 
     async fn load_dashboard_summary(
@@ -215,12 +173,11 @@ impl DefaultObservabilityService {
             start: today_start - Duration::days(1),
             end: today_start,
         };
-        let (mut observation, settings, runtime_slots, yesterday_overview) = futures::try_join!(
+        let (mut observation, settings, runtime_slots, yesterday_requests) = futures::try_join!(
             self.store.dashboard_summary(range, observed_at),
             self.settings.load_runtime_settings(),
             self.store.dashboard_runtime_slots(observed_at),
-            self.store
-                .usage_summary(yesterday_range, UsageFilter::default(), Default::default()),
+            self.store.dashboard_period_totals(yesterday_range),
         )
         .map_err(|error| map_store_error(error, "dashboard"))?;
         self.enrich_list_billing(&mut observation.recent_requests);
@@ -235,7 +192,6 @@ impl DefaultObservabilityService {
         let today =
             dashboard_period_metrics(&observation.trend, today_start, observation.range.end);
         // The selected chart can start today; yesterday must be queried independently.
-        let yesterday_requests = yesterday_overview.requests;
         let yesterday = DashboardPeriodMetrics {
             request_count: yesterday_requests.request_count,
             input_tokens: yesterday_requests.input_tokens,
@@ -314,14 +270,12 @@ impl ObservabilityService for DefaultObservabilityService {
         range: TimeRange,
         kind: TrendKind,
     ) -> Result<DashboardResult, AdminError> {
-        let cell = self
+        let mut result = self
             .dashboard_queries
-            .result_cell(DashboardQueryKey::new(range))
-            .await;
-        let mut result = cell
-            .get_or_init(|| self.load_dashboard_summary(range))
-            .await
-            .clone()?;
+            .get_or_try_init(&DashboardQueryKey::new(range), || {
+                self.load_dashboard_summary(range)
+            })
+            .await?;
         result.trend = trend(kind, result.observation.trend.clone())?;
         Ok(result)
     }
@@ -381,41 +335,9 @@ impl ObservabilityService for DefaultObservabilityService {
         &self,
         range: TimeRange,
         filter: UsageFilter,
-        selection: crate::model::observability::UsageInsightSelection,
+        selection: UsageInsightSelection,
     ) -> Result<UsageInsights, AdminError> {
-        let aggregates = async {
-            futures::try_join!(
-                async {
-                    if selection == crate::model::observability::UsageInsightSelection::All {
-                        self.shared_usage_summary(range, filter.clone()).await
-                    } else {
-                        self.store
-                            .usage_summary(range, filter.clone(), selection)
-                            .await
-                            .map_err(|error| map_store_error(error, "usage card summary"))
-                    }
-                },
-                async {
-                    self.store
-                        .usage_trend(range, filter.clone(), selection)
-                        .await
-                        .map_err(|error| map_store_error(error, "usage insights"))
-                },
-            )
-        };
-        let ((overview, trend), standard_costs) = futures::try_join!(aggregates, async {
-            if selection.costs() {
-                recover_standard_costs(
-                    &self.providers,
-                    self.store
-                        .usage_calculated_billing_facts(range, filter.clone()),
-                )
-                .await
-            } else {
-                Ok(UsageCostScenarios::default())
-            }
-        },)?;
-        build_usage_insights(overview, trend, standard_costs)
+        self.shared_usage_insights(range, filter, selection).await
     }
 
     async fn diagnostics(
@@ -495,10 +417,10 @@ impl ObservabilityService for DefaultObservabilityService {
 }
 
 fn build_usage_insights(
-    overview: UsageOverview,
-    trend: Vec<RequestMetricPoint>,
+    overview: UsageInsightData,
     standard_costs: UsageCostScenarios,
 ) -> Result<UsageInsights, AdminError> {
+    let trend = overview.trend;
     let granularity = trend.first().map_or(
         crate::model::observability::Granularity::FifteenMinutes,
         |point| point.granularity,

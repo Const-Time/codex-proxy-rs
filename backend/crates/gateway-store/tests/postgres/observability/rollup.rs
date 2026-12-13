@@ -2,6 +2,111 @@ use super::*;
 use gateway_store::postgres::PgUsageRollupRepository;
 
 #[tokio::test]
+async fn dashboard_totals_mix_clean_missing_dirty_and_recent_hours_without_ledger_charges() {
+    let Some(db) = TestDatabase::create("dashboard_rollup").await else {
+        return;
+    };
+    let now = Utc::now();
+    let hour =
+        chrono::DateTime::from_timestamp(now.timestamp().div_euclid(3600) * 3600, 0).unwrap();
+    let repo = observability_repository(&db.pool);
+    let range = ObservabilityRange::new(hour, now + TimeDelta::seconds(1)).unwrap();
+    let load = || repo.dashboard_summary(range, now);
+    let empty = load().await.unwrap().totals;
+    assert_eq!(empty.request_count, 0);
+    assert_eq!(empty.billing_usd, None);
+    seed_observability_facts(
+        &db.pool,
+        hour - TimeDelta::hours(9) + TimeDelta::minutes(30),
+    )
+    .await
+    .unwrap();
+    clone_request_facts(&db.pool, "req_observe_success", 4, hour,
+        "jsonb_build_object('id','mix_'||n,'started_at',$3-(n-1)*interval '2 hours','deadline_at',$3+interval '1 minute','completed_at',$3)").await;
+    sqlx::raw_sql(
+        "insert into users(id,username,password_hash,created_at,updated_at)
+        values ('alice','alice','hash',now(),now());
+        insert into user_group_charge_events(request_id,user_id,account_group_id,client_api_key_ref,
+            amount_usd,raw_amount_usd,billing_multiplier,completed_at)
+        values ('mix_4','alice','history-group','key_observe',99,99,1,now())",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let raw = load().await.unwrap().totals;
+    assert_eq!(
+        (
+            raw.request_count,
+            raw.input_tokens,
+            raw.cached_tokens,
+            raw.total_tokens
+        ),
+        (7, 500, 200, 600)
+    );
+    assert_eq!(raw.billing_usd.as_ref().unwrap().as_str(), "6.25");
+    assert_eq!(raw.output_tokens, 100);
+    let admin = admin_observability_store(&db.pool);
+    let period = admin_observability::TimeRange {
+        start: hour - TimeDelta::hours(6),
+        end: hour - TimeDelta::hours(2),
+    };
+    let comparison = admin.dashboard_period_totals(period).await.unwrap();
+    assert_eq!(
+        (
+            comparison.request_count,
+            comparison.input_tokens,
+            comparison.output_tokens
+        ),
+        (2, 200, 40)
+    );
+    assert_eq!(comparison.billing_usd.as_ref().unwrap().as_str(), "2.5");
+    let worker = PgUsageRollupRepository::new(db.pool.clone());
+    worker.refresh_batch(now).await.unwrap();
+    assert_eq!(load().await.unwrap().totals, raw);
+    assert_eq!(
+        admin.dashboard_period_totals(period).await.unwrap(),
+        comparison
+    );
+    // Missing coverage in the middle, an updated slot and a deleted request
+    // must all be visible before the next hourly refresh.
+    sqlx::query("delete from usage_hourly_covered where bucket_start=$1")
+        .bind(hour - TimeDelta::hours(4))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "update model_requests set input_tokens=77, total_tokens=97 where id='mix_2';
+                   delete from model_requests where id='req_observe_success'",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        admin.dashboard_period_totals(period).await.unwrap(),
+        comparison
+    );
+    let changed = load().await.unwrap().totals;
+    assert_eq!(
+        (
+            changed.request_count,
+            changed.input_tokens,
+            changed.cached_tokens,
+            changed.total_tokens
+        ),
+        (6, 377, 160, 457)
+    );
+    assert_eq!(changed.billing_usd.as_ref().unwrap().as_str(), "5");
+    worker.refresh_batch(now).await.unwrap();
+    assert_eq!(load().await.unwrap().totals, changed);
+    sqlx::query("delete from model_requests")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(load().await.unwrap().totals, empty);
+    db.close().await;
+}
+
+#[tokio::test]
 async fn hourly_rollups_upgrade_backfills_existing_history_without_changing_facts() {
     let Some(db) = TestDatabase::create_at_version("hourly_upgrade", 42).await else {
         return;
@@ -70,6 +175,11 @@ async fn hourly_rollups_measure_large_history() {
         .await
         .unwrap();
     let raw_ms = start.elapsed().as_millis();
+    let repo = observability_repository(&db.pool);
+    let today = ObservabilityRange::new(hour, now + TimeDelta::seconds(1)).unwrap();
+    let start = std::time::Instant::now();
+    let totals = repo.dashboard_summary(today, now).await.unwrap().totals;
+    let dashboard_raw_ms = start.elapsed().as_millis();
     let worker = PgUsageRollupRepository::new(db.pool.clone());
     while worker.refresh_batch(now).await.unwrap() > 0 {}
     // Measure the steady-state planner as after autoanalyze, not its empty-table estimates.
@@ -84,6 +194,15 @@ async fn hourly_rollups_measure_large_history() {
         .unwrap();
     let rolled_ms = start.elapsed().as_millis();
     assert_eq!(raw, rolled);
+    let start = std::time::Instant::now();
+    assert_eq!(
+        repo.dashboard_summary(today, now).await.unwrap().totals,
+        totals
+    );
+    let dashboard_rolled_ms = start.elapsed().as_millis();
+    eprintln!(
+        "DASHBOARD_BENCH: 100000 historical requests; raw_ms={dashboard_raw_ms}; hybrid_ms={dashboard_rolled_ms}; exact_totals=PASS"
+    );
     let rows: i64 = sqlx::query_scalar("select count(*) from usage_hourly_stats")
         .fetch_one(&db.pool)
         .await

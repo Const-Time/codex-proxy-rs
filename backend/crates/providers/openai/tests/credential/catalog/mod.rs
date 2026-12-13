@@ -246,7 +246,7 @@ async fn partial_etag_refresh_retries_until_every_scope_recovers() {
     plan_response(&server, "acct_pro", 503, &[]).await;
     plan_response(&server, "acct_team", 200, &["team-model"]).await;
     let service = service_with_catalog_cache(&store, server.uri(), catalog_cache());
-    service.observe_response_etag("new-version").unwrap();
+    service.observe_response_etag(&pro, "new-version").unwrap();
     service.wait_for_etag_refresh().await;
     assert!(service.refresh().await.is_err());
     assert!(service.cached().unwrap().is_some());
@@ -261,7 +261,7 @@ async fn partial_etag_refresh_retries_until_every_scope_recovers() {
         service.observed_model_support(&pro, "pro-model").unwrap(),
         Some(true)
     );
-    assert!(!service.observe_response_etag("new-version").unwrap());
+    assert!(!service.observe_response_etag(&pro, "new-version").unwrap());
     assert!(
         tokio::time::timeout(Duration::from_millis(50), service.wait_for_etag_refresh())
             .await
@@ -529,7 +529,7 @@ async fn client_catalog_is_account_and_version_scoped_and_keeps_original_objects
 async fn client_catalog_coalesces_reads_and_invalidates_on_etag_expiry_and_explicit_reset() {
     let store = Arc::new(MemoryAccountStore::default());
     let account = seed_account(&store, "acct_client_cache").await;
-    let scope = client_scope(&[account]);
+    let scope = client_scope(std::slice::from_ref(&account));
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/codex/models"))
@@ -555,14 +555,18 @@ async fn client_catalog_coalesces_reads_and_invalidates_on_etag_expiry_and_expli
         .client_model_catalog(&scope, "0.154.0")
         .await
         .expect("after reset");
-    assert!(service.observe_response_etag("catalog-new").expect("ETag"));
+    assert!(
+        service
+            .observe_response_etag(&account, "catalog-new")
+            .expect("ETag")
+    );
     service
         .client_model_catalog(&scope, "0.154.0")
         .await
         .expect("after ETag");
     assert!(
         !service
-            .observe_response_etag("catalog-new")
+            .observe_response_etag(&account, "catalog-new")
             .expect("same ETag")
     );
     service
@@ -1120,19 +1124,145 @@ async fn account_entitlements_keep_the_discovering_account_across_plans() {
     server.verify().await;
 }
 
+async fn catalog_with_etag(server: &MockServer, account: &str, tag: &str) {
+    Mock::given(method("GET"))
+        .and(path("/codex/models"))
+        .and(header("chatgpt-account-id", format!("chatgpt-{account}")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("etag", tag)
+                .set_body_json(
+                    serde_json::json!({"models":[{"slug":"same","display_name":"same"}]}),
+                ),
+        )
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn restored_account_etags_do_not_ping_pong_or_refresh_unrelated_scopes() {
+    let store = Arc::new(MemoryAccountStore::default());
+    let a = seed_account(&store, "acct_a").await;
+    let b = seed_account(&store, "acct_b").await;
+    let server = MockServer::start().await;
+    catalog_with_etag(&server, "acct_a", "\"a1\"").await;
+    catalog_with_etag(&server, "acct_b", "\"b1\"").await;
+    let initial = service_with_catalog_cache(&store, server.uri(), catalog_cache());
+    initial.synchronize().await.unwrap();
+    assert!(!initial.observe_response_etag(&a, "\"a1\"").unwrap());
+    assert!(!initial.observe_response_etag(&b, "\"b1\"").unwrap());
+    server.reset().await;
+    let service = service_with_catalog_cache(&store, server.uri(), catalog_cache());
+    service.restored_snapshot().await.unwrap();
+    assert!(!service.wait_for_etag_refresh().await);
+    let prior_b = service.read_account_catalog(&b).await.unwrap();
+    let generation = service.catalog_generation();
+    for _ in 0..100 {
+        assert!(!service.observe_response_etag(&a, "\"a1\"").unwrap());
+        assert!(!service.observe_response_etag(&b, "\"b1\"").unwrap());
+    }
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(30),
+            service.wait_for_etag_refresh()
+        )
+        .await
+        .is_err()
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    // Even a tag already known on B is new for A. A later hint must survive the first claim.
+    assert!(service.observe_response_etag(&a, "\"b1\"").unwrap());
+    assert!(service.wait_for_etag_refresh().await);
+    assert!(!service.observe_response_etag(&a, "\"b1\"").unwrap());
+    assert!(service.observe_response_etag(&a, "\"a3\"").unwrap());
+    catalog_with_etag(&server, "acct_a", "\"b1\"").await;
+    service.refresh().await.unwrap();
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    assert_eq!(service.read_account_catalog(&b).await.unwrap(), prior_b);
+    assert_eq!(service.catalog_generation(), generation);
+
+    server.reset().await;
+    catalog_with_etag(&server, "acct_a", "\"a3\"").await;
+    assert!(service.wait_for_etag_refresh().await);
+    service.refresh().await.unwrap();
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    assert!(!service.observe_response_etag(&a, "\"a3\"").unwrap());
+    assert!(!service.observe_response_etag(&b, "\"b1\"").unwrap());
+    assert_eq!(service.read_account_catalog(&b).await.unwrap(), prior_b);
+}
+
+#[tokio::test]
+async fn partial_etag_failure_only_retries_the_failed_account() {
+    let store = Arc::new(MemoryAccountStore::default());
+    let a = seed_account(&store, "acct_a").await;
+    let b = seed_account(&store, "acct_b").await;
+    let server = MockServer::start().await;
+    let service = service_with_catalog_cache(&store, server.uri(), catalog_cache());
+    plan_response(&server, "acct_a", 503, &[]).await;
+    catalog_with_etag(&server, "acct_b", "\"b1\"").await;
+    assert!(service.observe_response_etag(&a, "\"a1\"").unwrap());
+    assert!(service.observe_response_etag(&b, "\"b1\"").unwrap());
+    assert!(service.wait_for_etag_refresh().await);
+    assert!(service.refresh().await.is_err());
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    server.reset().await;
+    assert!(!service.observe_response_etag(&b, "\"b1\"").unwrap());
+    assert!(service.wait_for_etag_refresh().await);
+    catalog_with_etag(&server, "acct_a", "\"a1\"").await;
+    service.refresh().await.unwrap();
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    assert!(!service.observe_response_etag(&a, "\"a1\"").unwrap());
+}
+
+#[tokio::test]
+async fn an_unrelated_account_in_backoff_cannot_acknowledge_a_failed_etag() {
+    let store = Arc::new(MemoryAccountStore::default());
+    let a = seed_account(&store, "acct_a").await;
+    let b = seed_account(&store, "acct_b").await;
+    let server = MockServer::start().await;
+    let service = service_with_catalog_cache(&store, server.uri(), catalog_cache());
+    catalog_with_etag(&server, "acct_a", "\"a1\"").await;
+    catalog_with_etag(&server, "acct_b", "\"b1\"").await;
+    service.synchronize().await.unwrap();
+    server.reset().await;
+    plan_response(&server, "acct_a", 503, &[]).await;
+    plan_response(&server, "acct_b", 503, &[]).await;
+    assert!(service.refresh().await.is_err());
+    assert!(service.observe_response_etag(&a, "\"a2\"").unwrap());
+    assert!(service.wait_for_etag_refresh().await);
+    assert!(service.refresh().await.is_err());
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    server.reset().await;
+    catalog_with_etag(&server, "acct_a", "\"a2\"").await;
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            service.wait_for_etag_refresh()
+        )
+        .await
+        .unwrap()
+    );
+    service.refresh().await.unwrap();
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    assert!(!service.observe_response_etag(&a, "\"a2\"").unwrap());
+    assert!(!service.observe_response_etag(&b, "\"b1\"").unwrap());
+}
+
 #[tokio::test]
 async fn response_etag_change_is_deduplicated_and_queued_once() {
     let store = Arc::new(MemoryAccountStore::default());
+    let account = seed_account(&store, "acct_etag").await;
     let service = service(&store);
 
     assert!(
         service
-            .observe_response_etag("\"models-v2\"")
+            .observe_response_etag(&account, "\"models-v2\"")
             .expect("new ETag")
     );
     assert!(
         !service
-            .observe_response_etag("\"models-v2\"")
+            .observe_response_etag(&account, "\"models-v2\"")
             .expect("duplicate ETag")
     );
     tokio::time::timeout(
@@ -1146,11 +1276,13 @@ async fn response_etag_change_is_deduplicated_and_queued_once() {
 #[tokio::test]
 async fn periodic_catalog_refresh_does_not_complete_an_etag_refresh_it_did_not_claim() {
     let store = Arc::new(MemoryAccountStore::default());
+    let account = seed_account(&store, "acct_etag").await;
+    store.delete_account(account.id()).await.unwrap();
     let service = service(&store);
 
     assert!(
         service
-            .observe_response_etag("\"models-v2\"")
+            .observe_response_etag(&account, "\"models-v2\"")
             .expect("new ETag")
     );
     tokio::time::timeout(
@@ -1175,13 +1307,16 @@ async fn periodic_catalog_refresh_does_not_complete_an_etag_refresh_it_did_not_c
     );
 }
 
-#[test]
-fn invalid_response_etag_is_rejected_without_touching_the_catalog() {
+#[tokio::test]
+async fn invalid_response_etag_is_rejected_without_touching_the_catalog() {
     let store = Arc::new(MemoryAccountStore::default());
+    let account = seed_account(&store, "acct_etag").await;
+    store.delete_account(account.id()).await.unwrap();
+    let account = seed_account(&store, "acct_etag").await;
     let service = service(&store);
 
     let error = service
-        .observe_response_etag("invalid\netag")
+        .observe_response_etag(&account, "invalid\netag")
         .expect_err("invalid ETag");
 
     assert!(matches!(error, CodexCredentialCatalogError::InvalidEtag));

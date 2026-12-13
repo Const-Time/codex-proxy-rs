@@ -824,6 +824,10 @@ impl ProviderAdmin for XaiAdminProvider {
         prepared_rotation(prepared, command.account.provider_kind)
     }
 
+    fn needs_rolling_quota_usage(&self) -> bool {
+        true
+    }
+
     async fn quota(
         &self,
         request: ProviderQuotaRequest,

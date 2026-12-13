@@ -162,6 +162,68 @@ fn performance_projection(selection: UsageInsightSelection, fact: &str) -> Strin
     )
 }
 
+fn push_request_metrics(
+    query: &mut QueryBuilder<Postgres>,
+    range: ObservabilityRange,
+    filter: &UsageRecordFilter,
+    selection: UsageInsightSelection,
+) {
+    // 结果计数覆盖范围内全部请求（成功率/失败率的分母分子）；用量、缓存、
+    // 延迟与成本聚合仅统计用量事实（已完整交付客户端的成功响应）。
+    // Keep the narrow projection below the aggregate. OFFSET 0 prevents the
+    // planner from inlining the delivery predicate into every FILTER expression.
+    let completed = completed_usage_fact_predicate("mr");
+    let performance_projection = performance_projection(selection, "is_usage");
+    query.push(format!(
+        "count(*)::bigint as request_count,
+                count(*) filter (where outcome = 'succeeded')::bigint as success_count,
+                count(*) filter (where outcome = 'failed')::bigint as failure_count,
+                count(*) filter (where outcome = 'cancelled')::bigint as cancelled_count,
+                count(*) filter (where outcome = 'incomplete')::bigint as incomplete_count,
+                count(*) filter (where client_status_code between 400 and 499)::bigint
+                  as caller_error_count,
+                coalesce(sum(input_tokens) filter (where is_usage), 0)::bigint as input_tokens,
+                coalesce(sum(output_tokens) filter (where is_usage), 0)::bigint as output_tokens,
+                coalesce(sum(cached_tokens) filter (where is_usage), 0)::bigint as cached_tokens,
+                coalesce(sum(cache_write_tokens) filter (where is_usage), 0)::bigint
+                  as cache_write_tokens,
+                coalesce(sum(reasoning_tokens) filter (where is_usage), 0)::bigint
+                  as reasoning_tokens,
+                coalesce(sum(total_tokens) filter (where is_usage), 0)::bigint as total_tokens,
+                coalesce(sum(first_token_ms) filter (where is_usage), 0)::bigint
+                  as first_token_latency_sum,
+                count(first_token_ms) filter (where is_usage)::bigint as first_token_latency_count,
+                coalesce(sum(latency_ms) filter (where is_usage), 0)::bigint as latency_sum,
+                count(latency_ms) filter (where is_usage)::bigint as latency_count,
+                max(latency_ms) filter (where is_usage)::bigint as max_latency_ms,
+                min(latency_ms) filter (where is_usage)::bigint as min_latency_ms,
+                count(*) filter (where is_usage and input_tokens is not null)::bigint
+                  as cache_eligible_request_count,
+                count(*) filter (where is_usage and input_tokens is not null
+                                   and cached_tokens > 0)::bigint
+                  as cache_hit_request_count,
+                {performance_projection},
+                count(*) filter (where is_usage and cost_source = 'provider_reported')::bigint
+                  as provider_reported_count,
+                count(*) filter (where is_usage and cost_source = 'calculated')::bigint
+                  as calculated_count,
+                count(*) filter (where is_usage and cost_source = 'unavailable')::bigint
+                  as unavailable_count
+         from (select mr.started_at, mr.outcome, mr.client_status_code, mr.input_tokens,
+                      mr.output_tokens, mr.cached_tokens, mr.cache_write_tokens, mr.reasoning_tokens,
+                      mr.total_tokens, mr.first_token_ms, mr.latency_ms, mr.cost_source,
+                      mr.admission_decision_ms, mr.account_selection_wait_ms,
+                      mr.capacity_total_slots, mr.capacity_used_slots, ({completed}) as is_usage
+                 from model_requests mr where mr.started_at >= "
+    ));
+    query.push_bind(range.start);
+    query.push(" and mr.started_at < ");
+    query.push_bind(range.end);
+    push_unrecovered_request_filter(query, "mr");
+    push_usage_filter(query, filter, "mr");
+    query.push(" offset 0) mr");
+}
+
 pub(crate) async fn selected_request_metrics(
     pool: &PgPool,
     range: ObservabilityRange,
@@ -169,46 +231,8 @@ pub(crate) async fn selected_request_metrics(
     selection: UsageInsightSelection,
 ) -> StoreResult<RequestMetrics> {
     filter.validate()?;
-    // 结果计数覆盖范围内全部请求（成功率/失败率的分母分子）；用量、缓存、
-    // 延迟与成本聚合仅统计用量事实（已完整交付客户端的成功响应）。
-    let fact = completed_usage_fact_predicate("mr");
-    let performance_projection = performance_projection(selection, &fact);
-    let mut query = QueryBuilder::<Postgres>::new(format!(
-        "select count(*)::bigint as request_count,
-                count(*) filter (where outcome = 'succeeded')::bigint as success_count,
-                count(*) filter (where outcome = 'failed')::bigint as failure_count,
-                count(*) filter (where outcome = 'cancelled')::bigint as cancelled_count,
-                count(*) filter (where outcome = 'incomplete')::bigint as incomplete_count,
-                count(*) filter (where client_status_code between 400 and 499)::bigint
-                  as caller_error_count,
-                coalesce(sum(input_tokens) filter (where {fact}), 0)::bigint as input_tokens,
-                coalesce(sum(output_tokens) filter (where {fact}), 0)::bigint as output_tokens,
-                coalesce(sum(cached_tokens) filter (where {fact}), 0)::bigint as cached_tokens,
-                coalesce(sum(cache_write_tokens) filter (where {fact}), 0)::bigint
-                  as cache_write_tokens,
-                coalesce(sum(reasoning_tokens) filter (where {fact}), 0)::bigint
-                  as reasoning_tokens,
-                coalesce(sum(total_tokens) filter (where {fact}), 0)::bigint as total_tokens,
-                coalesce(sum(first_token_ms) filter (where {fact}), 0)::bigint
-                  as first_token_latency_sum,
-                count(first_token_ms) filter (where {fact})::bigint as first_token_latency_count,
-                coalesce(sum(latency_ms) filter (where {fact}), 0)::bigint as latency_sum,
-                count(latency_ms) filter (where {fact})::bigint as latency_count,
-                max(latency_ms) filter (where {fact})::bigint as max_latency_ms,
-                min(latency_ms) filter (where {fact})::bigint as min_latency_ms,
-                count(*) filter (where {fact} and input_tokens is not null)::bigint
-                  as cache_eligible_request_count,
-                count(*) filter (where {fact} and input_tokens is not null
-                                   and cached_tokens > 0)::bigint
-                  as cache_hit_request_count,
-                {performance_projection}
-         from model_requests mr where mr.started_at >= "
-    ));
-    query.push_bind(range.start);
-    query.push(" and mr.started_at < ");
-    query.push_bind(range.end);
-    push_unrecovered_request_filter(&mut query, "mr");
-    push_usage_filter(&mut query, filter, "mr");
+    let mut query = QueryBuilder::<Postgres>::new("select ");
+    push_request_metrics(&mut query, range, filter, selection);
     let row = query
         .build()
         .fetch_one(pool)
@@ -217,41 +241,55 @@ pub(crate) async fn selected_request_metrics(
     request_metrics_from_row(&row)
 }
 
-pub(crate) async fn dashboard_totals(pool: &PgPool) -> StoreResult<DashboardTotals> {
-    // 卡片脚注的“总计”覆盖全部历史；只聚合页面实际展示的字段，避免重复计算
-    // 当前区间指标所需的延迟分位数。
+pub(crate) async fn dashboard_totals(
+    pool: &PgPool,
+    range: Option<ObservabilityRange>,
+) -> StoreResult<DashboardTotals> {
+    // 首页累计与昨天对比共用同一统计口径。费用取自已交付的请求，不含分组账本。
     let fact = completed_usage_fact_predicate("mr");
-    let mut query = QueryBuilder::<Postgres>::new(format!(
-        "select count(*)::bigint as request_count,
+    let mut query = QueryBuilder::<Postgres>::new("with bounds as (select ");
+    if let Some(range) = range {
+        query
+            .push_bind(range.start)
+            .push("::timestamptz as first, ")
+            .push_bind(range.end)
+            .push("::timestamptz as last)");
+    } else {
+        query.push("'-infinity'::timestamptz as first, 'infinity'::timestamptz as last)");
+    }
+    rollup::push_ranges(&mut query);
+    query.push(format!(
+        ", totals as (
+         select request_count, input_tokens, output_tokens, cached_tokens, total_tokens, usage_billing_usd
+           from usage_hourly_stats join covered using (bucket_start)
+         union all
+         select facts.* from raw_ranges r cross join lateral (
+         select count(*)::bigint as request_count,
                 coalesce(sum(input_tokens) filter (where {fact}), 0)::bigint as input_tokens,
+                coalesce(sum(output_tokens) filter (where {fact}), 0)::bigint as output_tokens,
                 coalesce(sum(cached_tokens) filter (where {fact}), 0)::bigint as cached_tokens,
                 coalesce(sum(total_tokens) filter (where {fact}), 0)::bigint as total_tokens,
-                sum(billed_cost_amount) filter (where {fact} and cost_currency = 'USD')::text
-                  as billing_usd
+                sum(billed_cost_amount) filter (where {fact} and cost_currency = 'USD') as usage_billing_usd
            from model_requests mr
-          where mr.recovered_at is null"
+          where mr.recovered_at is null and mr.started_at >= r.first and mr.started_at < r.last
+         ) facts)
+         select coalesce(sum(request_count),0)::bigint as request_count,
+                coalesce(sum(input_tokens),0)::bigint as input_tokens,
+                coalesce(sum(output_tokens),0)::bigint as output_tokens,
+                coalesce(sum(cached_tokens),0)::bigint as cached_tokens,
+                coalesce(sum(total_tokens),0)::bigint as total_tokens,
+                sum(usage_billing_usd)::text as billing_usd
+           from totals"
     ));
-    let row = query
-        .build()
-        .fetch_one(pool)
-        .await
-        .map_err(|_| postgres_unavailable("load dashboard totals"))?;
+    let row = rollup::fetch_rollup_row(pool, &mut query).await?;
     Ok(DashboardTotals {
         request_count: unsigned(&row, "request_count")?,
         input_tokens: unsigned(&row, "input_tokens")?,
+        output_tokens: unsigned(&row, "output_tokens")?,
         cached_tokens: unsigned(&row, "cached_tokens")?,
         total_tokens: unsigned(&row, "total_tokens")?,
         billing_usd: optional_decimal(&row, "billing_usd")?,
     })
-}
-
-pub(crate) async fn request_metric_series(
-    pool: &PgPool,
-    range: ObservabilityRange,
-    filter: &UsageRecordFilter,
-    selection: UsageInsightSelection,
-) -> StoreResult<Vec<RequestMetricPoint>> {
-    request_metric_series_inner(pool, range, filter, selection, true).await
 }
 
 pub(crate) async fn dashboard_request_metric_series(
@@ -259,77 +297,42 @@ pub(crate) async fn dashboard_request_metric_series(
     range: ObservabilityRange,
     filter: &UsageRecordFilter,
 ) -> StoreResult<Vec<RequestMetricPoint>> {
-    request_metric_series_inner(pool, range, filter, UsageInsightSelection::All, false).await
+    Ok(request_metric_series(pool, range, filter, None).await?.1)
 }
 
-async fn request_metric_series_inner(
+/// Dashboard only needs buckets. Insights also need the exact global percentiles,
+/// which cannot be recovered from percentiles calculated on individual buckets.
+pub(crate) async fn request_metric_series(
     pool: &PgPool,
     range: ObservabilityRange,
     filter: &UsageRecordFilter,
-    selection: UsageInsightSelection,
-    load_costs: bool,
-) -> StoreResult<Vec<RequestMetricPoint>> {
+    selection: Option<UsageInsightSelection>,
+) -> StoreResult<(Option<RequestMetrics>, Vec<RequestMetricPoint>)> {
     filter.validate()?;
     let granularity = granularity_for(range);
-    // 与 request_metrics 同一契约：结果计数覆盖全部请求，用量/延迟/成本
-    // 聚合仅统计用量事实。
-    let fact = completed_usage_fact_predicate("mr");
-    let performance_projection = performance_projection(selection, &fact);
     let mut query = QueryBuilder::<Postgres>::new("select date_bin(");
     query.push_bind(granularity.sql_interval());
-    query.push(format!(
-        "::interval, mr.started_at, timestamptz '1970-01-01 00:00:00+00') as bucket_start,
-                count(*)::bigint as request_count,
-                count(*) filter (where outcome = 'succeeded')::bigint as success_count,
-                count(*) filter (where outcome = 'failed')::bigint as failure_count,
-                count(*) filter (where outcome = 'cancelled')::bigint as cancelled_count,
-                count(*) filter (where outcome = 'incomplete')::bigint as incomplete_count,
-                count(*) filter (where client_status_code between 400 and 499)::bigint
-                  as caller_error_count,
-                coalesce(sum(input_tokens) filter (where {fact}), 0)::bigint as input_tokens,
-                coalesce(sum(output_tokens) filter (where {fact}), 0)::bigint as output_tokens,
-                coalesce(sum(cached_tokens) filter (where {fact}), 0)::bigint as cached_tokens,
-                coalesce(sum(cache_write_tokens) filter (where {fact}), 0)::bigint
-                  as cache_write_tokens,
-                coalesce(sum(reasoning_tokens) filter (where {fact}), 0)::bigint
-                  as reasoning_tokens,
-                coalesce(sum(total_tokens) filter (where {fact}), 0)::bigint as total_tokens,
-                coalesce(sum(first_token_ms) filter (where {fact}), 0)::bigint
-                  as first_token_latency_sum,
-                count(first_token_ms) filter (where {fact})::bigint as first_token_latency_count,
-                coalesce(sum(latency_ms) filter (where {fact}), 0)::bigint as latency_sum,
-                count(latency_ms) filter (where {fact})::bigint as latency_count,
-                max(latency_ms) filter (where {fact})::bigint as max_latency_ms,
-                min(latency_ms) filter (where {fact})::bigint as min_latency_ms,
-                count(*) filter (where {fact} and input_tokens is not null)::bigint
-                  as cache_eligible_request_count,
-                count(*) filter (where {fact} and input_tokens is not null
-                                   and cached_tokens > 0)::bigint
-                  as cache_hit_request_count,
-                {performance_projection},
-                count(*) filter (where {fact} and cost_source = 'provider_reported')::bigint
-                  as provider_reported_count,
-                count(*) filter (where {fact} and cost_source = 'calculated')::bigint
-                  as calculated_count,
-                count(*) filter (where {fact} and cost_source = 'unavailable')::bigint
-                  as unavailable_count
-         from model_requests mr where mr.started_at >= "
-    ));
-    query.push_bind(range.start);
-    query.push(" and mr.started_at < ");
-    query.push_bind(range.end);
-    push_unrecovered_request_filter(&mut query, "mr");
-    push_usage_filter(&mut query, filter, "mr");
-    query.push(" group by bucket_start order by bucket_start");
+    query
+        .push("::interval, mr.started_at, timestamptz '1970-01-01 00:00:00+00') as bucket_start, ");
+    push_request_metrics(&mut query, range, filter, selection.unwrap_or_default());
+    query.push(if selection.is_some() {
+        " group by grouping sets ((bucket_start), ())"
+    } else {
+        " group by bucket_start"
+    });
     let rows = query
         .build()
         .fetch_all(pool)
         .await
         .map_err(|_| postgres_unavailable("load request metric series"))?;
 
+    let mut totals = None;
     let mut points = BTreeMap::new();
     for row in rows {
-        let bucket_start = get(&row, "bucket_start")?;
+        let Some(bucket_start) = get::<Option<DateTime<Utc>>>(&row, "bucket_start")? else {
+            totals = Some(request_metrics_from_row(&row)?);
+            continue;
+        };
         points.insert(
             bucket_start,
             RequestMetricPoint {
@@ -341,16 +344,8 @@ async fn request_metric_series_inner(
             },
         );
     }
-    if load_costs && selection.costs() {
-        let bucket_costs = request_costs_by_bucket(pool, range, filter, granularity).await?;
-        for (bucket, costs) in bucket_costs {
-            if let Some(point) = points.get_mut(&bucket) {
-                point.costs = costs;
-            }
-        }
-    }
     let mut points = fill_metric_gaps(range, granularity, points)?;
-    if load_costs && selection.performance(UsagePerformanceMetric::Concurrency) {
+    if selection.is_some_and(|s| s.performance(UsagePerformanceMetric::Concurrency)) {
         let concurrency = request_concurrency(pool, range, filter, granularity).await?;
         for point in &mut points {
             if let Some((average, peak)) = concurrency.get(&point.bucket_start) {
@@ -359,7 +354,7 @@ async fn request_metric_series_inner(
             }
         }
     }
-    Ok(points)
+    Ok((totals, points))
 }
 
 pub(crate) fn calculated_usage_billing_facts(
@@ -407,19 +402,30 @@ pub(crate) fn calculated_usage_billing_facts(
     })
 }
 
-pub(crate) async fn request_costs_by_bucket(
+#[derive(Default)]
+pub(crate) struct RequestCosts {
+    pub total: Vec<CurrencyCostTotal>,
+    pub by_bucket: BTreeMap<DateTime<Utc>, Vec<CurrencyCostTotal>>,
+}
+
+pub(crate) async fn request_costs(
     pool: &PgPool,
     range: ObservabilityRange,
     filter: &UsageRecordFilter,
-    granularity: ObservationGranularity,
-) -> StoreResult<BTreeMap<DateTime<Utc>, Vec<CurrencyCostTotal>>> {
-    let mut query = QueryBuilder::<Postgres>::new("select date_bin(");
-    query.push_bind(granularity.sql_interval());
+    buckets: bool,
+) -> StoreResult<RequestCosts> {
+    let mut query = QueryBuilder::<Postgres>::new("select ");
+    if buckets {
+        query
+            .push("date_bin(")
+            .push_bind(granularity_for(range).sql_interval())
+            .push("::interval, mr.started_at, timestamptz '1970-01-01 00:00:00+00')");
+    } else {
+        query.push("null::timestamptz");
+    }
     query.push(
-        "::interval, mr.started_at, timestamptz '1970-01-01 00:00:00+00') as bucket_start,
-                mr.cost_currency, sum(mr.billed_cost_amount)::text as amount
-         from model_requests mr
-         where mr.started_at >= ",
+        " as bucket_start, mr.cost_currency, sum(mr.billed_cost_amount)::text as amount
+         from model_requests mr where mr.started_at >= ",
     );
     query.push_bind(range.start);
     query.push(" and mr.started_at < ");
@@ -427,18 +433,25 @@ pub(crate) async fn request_costs_by_bucket(
     query.push(" and mr.cost_amount is not null and mr.cost_currency is not null");
     push_completed_usage_fact_filter(&mut query, "mr");
     push_usage_filter(&mut query, filter, "mr");
-    query.push(" group by bucket_start, mr.cost_currency order by bucket_start, mr.cost_currency");
+    if buckets {
+        query
+            .push(" group by grouping sets ((bucket_start, mr.cost_currency), (mr.cost_currency))");
+    } else {
+        query.push(" group by mr.cost_currency");
+    }
+    query.push(" order by bucket_start, mr.cost_currency");
     let rows = query
         .build()
         .fetch_all(pool)
         .await
         .map_err(|_| postgres_unavailable("load request costs by bucket"))?;
-    let mut result = BTreeMap::<DateTime<Utc>, Vec<CurrencyCostTotal>>::new();
+    let mut result = RequestCosts::default();
     for row in rows {
-        result
-            .entry(get(&row, "bucket_start")?)
-            .or_default()
-            .push(cost_from_row(&row)?);
+        let costs = match get::<Option<DateTime<Utc>>>(&row, "bucket_start")? {
+            Some(bucket) => result.by_bucket.entry(bucket).or_default(),
+            None => &mut result.total,
+        };
+        costs.push(cost_from_row(&row)?);
     }
     Ok(result)
 }
@@ -447,6 +460,7 @@ pub(crate) async fn attempt_metrics(
     pool: &PgPool,
     range: ObservabilityRange,
     filter: &UsageRecordFilter,
+    costs: Vec<CurrencyCostTotal>,
 ) -> StoreResult<AttemptMetrics> {
     filter.validate()?;
     let completed_usage = completed_usage_fact_predicate("mr");
@@ -558,34 +572,8 @@ pub(crate) async fn attempt_metrics(
         auth_failure_count: unsigned(&row, "auth_failure_count")?,
         provider_5xx_count: unsigned(&row, "provider_5xx_count")?,
         cost_coverage: coverage_from_row(&row)?,
-        costs: request_costs(pool, range, filter).await?,
+        costs,
     })
-}
-
-pub(crate) async fn request_costs(
-    pool: &PgPool,
-    range: ObservabilityRange,
-    filter: &UsageRecordFilter,
-) -> StoreResult<Vec<CurrencyCostTotal>> {
-    let mut query = QueryBuilder::<Postgres>::new(
-        "select mr.cost_currency, sum(mr.billed_cost_amount)::text as amount
-         from model_requests mr where mr.started_at >= ",
-    );
-    query.push_bind(range.start);
-    query.push(" and mr.started_at < ");
-    query.push_bind(range.end);
-    query.push(" and mr.cost_amount is not null and mr.cost_currency is not null");
-    push_completed_usage_fact_filter(&mut query, "mr");
-    push_usage_filter(&mut query, filter, "mr");
-    query.push(" group by mr.cost_currency order by mr.cost_currency");
-    query
-        .build()
-        .fetch_all(pool)
-        .await
-        .map_err(|_| postgres_unavailable("load request costs"))?
-        .iter()
-        .map(cost_from_row)
-        .collect()
 }
 
 /// Actual user consumption includes billable interrupted requests and retries.

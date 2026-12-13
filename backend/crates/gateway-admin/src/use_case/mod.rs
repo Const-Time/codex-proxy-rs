@@ -15,6 +15,7 @@ pub(crate) mod plugin_quota;
 pub(crate) mod plugin_resources;
 pub mod provider_credentials;
 pub mod proxies;
+mod recent_queries;
 pub mod settings;
 pub mod system;
 

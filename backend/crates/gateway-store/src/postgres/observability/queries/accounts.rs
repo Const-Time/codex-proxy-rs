@@ -1,6 +1,7 @@
 //! Provider 账号用量查询族。
 
 use super::super::*;
+use crate::postgres::usage_facts::{AccountUsageScope, account_usage_rollups};
 
 pub(crate) async fn provider_account_usage(
     pool: &PgPool,
@@ -16,10 +17,9 @@ pub(crate) async fn provider_account_usage(
     let completed = super::super::super::usage_facts::completed_usage_fact_predicate("mr");
     let mut statement = QueryBuilder::<Postgres>::new(format!(
         "with matched as (
-           select pa.id, pa.provider_kind, pa.authentication_kind, pa.name, pa.email,
-                  pa.plan_type, mr.id as request_id,
+           select pa.id as account_id, mr.id as request_id,
                   coalesce(mr.upstream_model_id, mr.requested_model_id) as model,
-                  case when ({completed}) then mr.cost_currency end as cost_currency, mr.outcome, mr.input_tokens, mr.output_tokens,
+                  mr.cost_currency as currency, mr.outcome, mr.input_tokens, mr.output_tokens,
                   mr.cached_tokens, mr.cache_write_tokens, mr.reasoning_tokens,
                   mr.image_input_tokens, mr.image_output_tokens,
                   mr.image_generation_succeeded, mr.total_tokens, mr.cost_source,
@@ -38,39 +38,13 @@ pub(crate) async fn provider_account_usage(
         statement.push_bind(account_ids.clone());
         statement.push("::text[])");
     }
+    // Join descriptive metadata only after reducing request rows to model/currency totals.
+    statement.push(" offset 0), ");
+    statement.push(account_usage_rollups(AccountUsageScope::Directory));
     statement.push(
-        "), aggregated as (
-           select id, provider_kind, authentication_kind, name, email, plan_type,
-                  model, cost_currency,
-                  grouping(model)::integer as model_grouping,
-                  grouping(cost_currency)::integer as currency_grouping,
-                  count(request_id) filter (where is_completed_usage)::bigint as request_count,
-                  case when grouping(model) = 0 then count(request_id) filter (where outcome = 'succeeded') else count(request_id) filter (where is_completed_usage) end::bigint
-                    as success_count,
-                  count(request_id) filter (where outcome = 'succeeded' or (outcome in ('failed','incomplete') and (client_status_code is null or client_status_code not between 400 and 499)))::bigint as health_request_count,
-                  sum(input_tokens) filter (where is_completed_usage)::bigint as input_tokens,
-                  sum(output_tokens) filter (where is_completed_usage)::bigint as output_tokens,
-                  sum(cached_tokens) filter (where is_completed_usage)::bigint as cached_tokens,
-                  sum(cache_write_tokens) filter (where is_completed_usage)::bigint as cache_write_tokens,
-                  sum(reasoning_tokens) filter (where is_completed_usage)::bigint as reasoning_tokens,
-                  sum(image_input_tokens) filter (where is_completed_usage)::bigint as image_input_tokens,
-                  sum(image_output_tokens) filter (where is_completed_usage)::bigint as image_output_tokens,
-                  count(request_id) filter (where is_completed_usage and image_generation_succeeded is true)::bigint
-                    as image_request_count,
-                  count(request_id) filter (where is_completed_usage and image_generation_succeeded is false)::bigint
-                    as image_request_failed_count,
-                  sum(total_tokens) filter (where is_completed_usage)::bigint as total_tokens,
-                  count(request_id) filter (where is_completed_usage and cost_source = 'provider_reported')::bigint
-                    as provider_reported_count,
-                  count(request_id) filter (where is_completed_usage and cost_source = 'calculated')::bigint
-                    as calculated_count,
-                  count(request_id) filter (where is_completed_usage and cost_source = 'unavailable')::bigint
-                    as unavailable_count,
-                  max(started_at) filter (where is_completed_usage) as last_used_at,
-                  sum(cost_amount) filter (where is_completed_usage)::text as amount, sum(billed_cost_amount) filter (where is_completed_usage)::text as billed_amount
-             from matched
-            group by id, provider_kind, authentication_kind, name, email, plan_type,
-                     grouping sets ((), (cost_currency), (model), (model, cost_currency))
+        ", aggregated as (
+           select pa.id, pa.provider_kind, pa.authentication_kind, pa.name, pa.email, pa.plan_type, t.*
+             from usage_totals t join provider_accounts pa on pa.id=t.account_id
          ), selected_accounts as (
            select id,
                   row_number() over (order by last_used_at desc nulls last, name, id)

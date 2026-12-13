@@ -3,9 +3,97 @@
 
 use super::*;
 use crate::model::{
-    provider_credentials::QuotaIntervalEstimate,
-    quota_forecast_sampling::{QuotaForecastMethod, QuotaForecastPoint, select_forecast_sample},
+    provider_credentials::{ProviderQuotaWindowRole, QuotaIntervalEstimate},
+    quota_forecast_sampling::{
+        QuotaForecastHistory, QuotaForecastMethod, QuotaForecastPoint, QuotaForecastSample,
+        select_forecast_sample,
+    },
 };
+
+#[derive(Clone, PartialEq)]
+pub(super) struct ForecastKey {
+    pub(super) snapshot: QuotaSnapshotKey,
+    query: AccountUsageWindowQuery,
+    reset_at: chrono::DateTime<Utc>,
+    duration: Duration,
+    limit_id: Option<String>,
+    role: Option<ProviderQuotaWindowRole>,
+    percent: f64,
+}
+
+#[derive(Clone)]
+pub(super) struct ForecastResult {
+    sample: QuotaForecastSample,
+    plan_changed: bool,
+}
+
+impl ForecastKey {
+    fn sample(
+        &self,
+        history: QuotaForecastHistory,
+        provider: &dyn crate::ports::provider::ProviderAdmin,
+        window: &ProviderQuotaWindow,
+    ) -> ForecastResult {
+        let observed = self.query.range.end;
+        let mut points = Vec::new();
+        let mut plan_changed = false;
+        for point in history.points {
+            let Some(fact) =
+                provider.quota_forecast_observation(&point.provider_observation, window)
+            else {
+                continue;
+            };
+            let Some(start) = fact.reset_at.checked_sub_signed(self.duration) else {
+                continue;
+            };
+            if point.completed_at >= observed
+                || point.started_at < self.query.range.start
+                || point.completed_at < start
+                || point.completed_at >= fact.reset_at
+            {
+                continue;
+            }
+            // 响应头中的套餐字段是可选的；缺失不代表发生套餐变更。
+            // 只有两端都明确报告套餐且不同，才切断配对样本。
+            let changed_plan = self
+                .snapshot
+                .plan
+                .as_deref()
+                .zip(fact.plan_type.as_deref())
+                .is_some_and(|(current, previous)| !current.eq_ignore_ascii_case(previous));
+            if changed_plan {
+                points.clear();
+                plan_changed = true;
+                continue;
+            }
+            points.push(QuotaForecastPoint {
+                started_at: point.started_at,
+                observed_at: point.completed_at,
+                reset_at: fact.reset_at,
+                used_percent: fact.used_percent,
+                usage: point.usage,
+            });
+        }
+        let sample = select_forecast_sample(
+            window.key.clone(),
+            self.query.range.start,
+            QuotaForecastPoint {
+                started_at: observed,
+                observed_at: observed,
+                reset_at: self.reset_at,
+                used_percent: self.percent,
+                usage: history.usage,
+            },
+            points,
+            history.pending_request_count,
+            plan_changed,
+        );
+        ForecastResult {
+            sample,
+            plan_changed,
+        }
+    }
+}
 
 impl DefaultAccountsService {
     pub(super) async fn attach_quota_estimates(
@@ -18,6 +106,7 @@ impl DefaultAccountsService {
             .require(&item.account.provider_kind)
             .map_err(|error| map_provider_error(error, "forecast provider"))?;
         let now = Utc::now();
+        let snapshot = QuotaSnapshotKey::new(item, quota);
         for window in &mut quota.windows {
             window.estimated_quota = None;
             window.estimate_hint = None;
@@ -45,63 +134,30 @@ impl DefaultAccountsService {
                 continue;
             }
             query.range.end = observed;
-            let history = self
-                .accounts
-                .load_quota_forecast_history(&query)
-                .await
-                .map_err(|error| map_store_error(error, "forecast paired usage"))?;
-            let mut points = Vec::new();
-            let mut plan_changed = false;
-            for point in history.points {
-                let Some(fact) =
-                    provider.quota_forecast_observation(&point.provider_observation, window)
-                else {
-                    continue;
-                };
-                let Some(start) = fact.reset_at.checked_sub_signed(window_duration) else {
-                    continue;
-                };
-                if point.completed_at >= observed
-                    || point.started_at < query.range.start
-                    || point.completed_at < start
-                    || point.completed_at >= fact.reset_at
-                {
-                    continue;
-                }
-                // 响应头中的套餐字段是可选的；缺失不代表发生套餐变更。
-                // 只有两端都明确报告套餐且不同，才切断配对样本。
-                let changed_plan = quota
-                    .plan_type
-                    .as_deref()
-                    .zip(fact.plan_type.as_deref())
-                    .is_some_and(|(current, previous)| !current.eq_ignore_ascii_case(previous));
-                if changed_plan {
-                    points.clear();
-                    plan_changed = true;
-                    continue;
-                }
-                points.push(QuotaForecastPoint {
-                    started_at: point.started_at,
-                    observed_at: point.completed_at,
-                    reset_at: fact.reset_at,
-                    used_percent: fact.used_percent,
-                    usage: point.usage,
-                });
-            }
-            let sample = select_forecast_sample(
-                window.key.clone(),
-                query.range.start,
-                QuotaForecastPoint {
-                    started_at: observed,
-                    observed_at: observed,
-                    reset_at,
-                    used_percent: percent,
-                    usage: history.usage,
-                },
-                points,
-                history.pending_request_count,
+            let key = ForecastKey {
+                snapshot: snapshot.clone(),
+                query,
+                reset_at,
+                duration: window_duration,
+                limit_id: window.limit_id.clone(),
+                role: window.role,
+                percent,
+            };
+            // Keep only the derived sample, never the raw Provider documents.
+            let ForecastResult {
+                sample,
                 plan_changed,
-            );
+            } = self
+                .forecasts
+                .get_or_try_init(&key, || async {
+                    let history = self
+                        .accounts
+                        .load_quota_forecast_history(&key.query)
+                        .await
+                        .map_err(|error| map_store_error(error, "forecast paired usage"))?;
+                    Ok::<_, AdminError>(key.sample(history, provider.as_ref(), window))
+                })
+                .await?;
             let cycle_based = sample.method == QuotaForecastMethod::Cumulative;
             if sample.discontinuous || (plan_changed && cycle_based) {
                 window.estimate_hint = Some("额度或套餐发生变化，正在重新积累配对样本".to_owned());

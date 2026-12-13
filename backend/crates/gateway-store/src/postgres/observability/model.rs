@@ -490,6 +490,7 @@ impl ProviderAccountUsageQuery {
 pub struct DashboardTotals {
     pub request_count: u64,
     pub input_tokens: u64,
+    pub output_tokens: u64,
     pub cached_tokens: u64,
     pub total_tokens: u64,
     pub billing_usd: Option<DecimalAmount>,
@@ -717,6 +718,15 @@ pub struct UsageOverview {
     pub providers: Vec<ProviderObservation>,
 }
 
+/// 同一筛选下的整段与分桶统计，不包含仅用于消费摘要的账本总额。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageInsightData {
+    pub requests: RequestMetrics,
+    pub attempts: AttemptMetrics,
+    pub providers: Vec<ProviderObservation>,
+    pub trend: Vec<RequestMetricPoint>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiagnosticObservation {
     pub key: String,
@@ -811,12 +821,12 @@ pub trait ObservabilityRepository: Send + Sync {
         &self,
         range: ObservabilityRange,
     ) -> StoreResult<Vec<RequestMetricPoint>>;
-    async fn usage_trend(
+    async fn usage_insight_data(
         &self,
         range: ObservabilityRange,
         filter: UsageRecordFilter,
         selection: gateway_admin::model::observability::UsageInsightSelection,
-    ) -> StoreResult<Vec<RequestMetricPoint>>;
+    ) -> StoreResult<UsageInsightData>;
     fn usage_calculated_billing_facts(
         &self,
         range: ObservabilityRange,

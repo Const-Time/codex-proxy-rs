@@ -53,3 +53,78 @@ pub(crate) fn push_completed_usage_fact_filter(query: &mut QueryBuilder<Postgres
 pub(crate) fn push_unrecovered_request_filter(query: &mut QueryBuilder<Postgres>, alias: &str) {
     query.push(format!(" and {alias}.recovered_at is null"));
 }
+
+/// 账号排行和额度窗口都需要账号、模型、币种、模型与币种四种投影。
+/// 先按最细粒度做一次累加，再对小计分组，避免在所有请求上重复四次聚合。
+pub(super) enum AccountUsageScope {
+    Directory,
+    QuotaWindow,
+}
+
+pub(super) fn account_usage_rollups(scope: AccountUsageScope) -> String {
+    let (dimensions, total_tokens) = match scope {
+        AccountUsageScope::Directory => (
+            "account_id",
+            "sum(total_tokens) filter (where is_completed_usage)",
+        ),
+        // 额度窗口允许输入与输出合计兜底，账号排行保留原始 total_tokens 的空值语义。
+        AccountUsageScope::QuotaWindow => (
+            "account_id, window_key",
+            "coalesce(sum(coalesce(total_tokens, coalesce(input_tokens, 0) + coalesce(output_tokens, 0)))
+                 filter (where is_completed_usage), 0)",
+        ),
+    };
+    format!(
+        "by_model_currency as (
+            select {dimensions}, model,
+                case when is_completed_usage then currency end as cost_currency,
+                count(request_id) filter (where is_completed_usage) as request_count,
+                count(request_id) filter (where outcome = 'succeeded') as success_count,
+                count(request_id) filter (where outcome = 'succeeded' or
+                    (outcome in ('failed','incomplete') and (client_status_code is null or client_status_code not between 400 and 499))) as health_request_count,
+                sum(input_tokens) filter (where is_completed_usage) as input_tokens,
+                sum(output_tokens) filter (where is_completed_usage) as output_tokens,
+                sum(cached_tokens) filter (where is_completed_usage) as cached_tokens,
+                sum(cache_write_tokens) filter (where is_completed_usage) as cache_write_tokens,
+                sum(reasoning_tokens) filter (where is_completed_usage) as reasoning_tokens,
+                sum(image_input_tokens) filter (where is_completed_usage) as image_input_tokens,
+                sum(image_output_tokens) filter (where is_completed_usage) as image_output_tokens,
+                count(request_id) filter (where is_completed_usage and image_generation_succeeded is true) as image_request_count,
+                count(request_id) filter (where is_completed_usage and image_generation_succeeded is false) as image_request_failed_count,
+                {total_tokens} as total_tokens,
+                count(request_id) filter (where is_completed_usage and cost_source = 'provider_reported') as provider_reported_count,
+                count(request_id) filter (where is_completed_usage and cost_source = 'calculated') as calculated_count,
+                count(request_id) filter (where is_completed_usage and cost_source = 'unavailable') as unavailable_count,
+                max(started_at) filter (where is_completed_usage) as last_used_at,
+                sum(cost_amount) filter (where is_completed_usage) as amount,
+                sum(billed_cost_amount) filter (where is_completed_usage) as billed_amount
+            from matched
+            group by {dimensions}, model, cost_currency
+         ), usage_totals as (
+            select {dimensions}, model, cost_currency,
+                grouping(model)::integer as model_grouping,
+                grouping(cost_currency)::integer as currency_grouping,
+                sum(request_count)::bigint as request_count,
+                case when grouping(model) = 0 then sum(success_count)
+                     else sum(request_count) end::bigint as success_count,
+                sum(health_request_count)::bigint as health_request_count,
+                sum(input_tokens)::bigint as input_tokens,
+                sum(output_tokens)::bigint as output_tokens,
+                sum(cached_tokens)::bigint as cached_tokens,
+                sum(cache_write_tokens)::bigint as cache_write_tokens,
+                sum(reasoning_tokens)::bigint as reasoning_tokens,
+                sum(image_input_tokens)::bigint as image_input_tokens,
+                sum(image_output_tokens)::bigint as image_output_tokens,
+                sum(image_request_count)::bigint as image_request_count,
+                sum(image_request_failed_count)::bigint as image_request_failed_count,
+                sum(total_tokens)::bigint as total_tokens,
+                sum(provider_reported_count)::bigint as provider_reported_count,
+                sum(calculated_count)::bigint as calculated_count,
+                sum(unavailable_count)::bigint as unavailable_count,
+                max(last_used_at) as last_used_at,
+                sum(amount)::text as amount, sum(billed_amount)::text as billed_amount
+            from by_model_currency
+            group by {dimensions}, grouping sets ((), (cost_currency), (model), (model, cost_currency))
+         )"
+    )
+}

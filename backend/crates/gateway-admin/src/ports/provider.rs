@@ -237,6 +237,12 @@ pub trait ProviderAdmin: Send + Sync {
         Ok(None)
     }
 
+    /// Only providers that explicitly use a rolling 24-hour usage projection
+    /// should require this extra aggregate when displaying their quotas.
+    fn needs_rolling_quota_usage(&self) -> bool {
+        false
+    }
+
     async fn quota(
         &self,
         request: ProviderQuotaRequest,

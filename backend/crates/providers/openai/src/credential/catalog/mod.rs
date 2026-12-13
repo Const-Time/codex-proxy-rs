@@ -139,10 +139,20 @@ pub struct CodexCredentialCatalogSnapshot {
 
 #[derive(Clone, PartialEq, Eq)]
 struct CatalogScopeSnapshot {
+    etag: Option<String>,
+    // A successful refresh can acknowledge the Responses hint even when the
+    // catalog endpoint omits its own ETag or reports it in another format.
+    response_etag: Option<String>,
     models: Vec<String>,
     accounts: BTreeSet<ProviderAccountId>,
     observed_at: SystemTime,
     content: Arc<Vec<CodexCatalogModel>>,
+}
+
+impl CatalogScopeSnapshot {
+    fn recognizes_etag(&self, etag: &str) -> bool {
+        self.etag.as_deref() == Some(etag) || self.response_etag.as_deref() == Some(etag)
+    }
 }
 
 impl CodexCredentialCatalogSnapshot {
@@ -233,20 +243,29 @@ pub enum CodexCredentialCatalogError {
 }
 
 #[derive(Default)]
-struct CatalogEtagState {
-    applied: Option<String>,
-    pending: Option<String>,
-    inflight: Option<String>,
-}
-
-#[derive(Default)]
 struct CatalogCacheState {
+    pending_etags: BTreeMap<CodexCatalogScope, String>,
+    inflight_etags: BTreeMap<CodexCatalogScope, String>,
     revision: u64,
     generation: u64,
     cookie_updates: BTreeMap<CodexCatalogScope, tokio::sync::watch::Receiver<()>>,
     active_publications: usize,
     cookie_moves: Vec<(CodexCatalogScope, CodexCatalogScope)>,
     snapshot: Option<CodexCredentialCatalogSnapshot>,
+}
+
+impl CatalogCacheState {
+    fn recognizes_etag(&self, scope: &CodexCatalogScope, etag: &str) -> bool {
+        self.snapshot
+            .as_ref()
+            .and_then(|s| s.scope_catalogs.get(scope))
+            .is_some_and(|entry| entry.recognizes_etag(etag))
+            || self.pending_etags.get(scope).is_some_and(|tag| tag == etag)
+            || self
+                .inflight_etags
+                .get(scope)
+                .is_some_and(|tag| tag == etag)
+    }
 }
 
 type ClientCatalogResult = Result<Vec<ProviderModelDescriptor>, CodexCredentialCatalogError>;
@@ -259,7 +278,6 @@ struct FetchedAccountModels {
 
 struct FetchedCatalog {
     snapshot: CodexCredentialCatalogSnapshot,
-    etags: Vec<String>,
     refresh_error: Option<CodexCredentialCatalogError>,
 }
 
@@ -279,7 +297,6 @@ pub struct CodexCredentialCatalogService {
     cache: Arc<RwLock<CatalogCacheState>>,
     restored: Arc<OnceCell<()>>,
     refresh_lock: Arc<tokio::sync::Mutex<()>>,
-    etags: Arc<Mutex<CatalogEtagState>>,
     etag_notification: Arc<Notify>,
     refresh_backoff: Arc<Mutex<HashMap<String, CatalogRefreshBackoff>>>,
 }
@@ -301,7 +318,6 @@ impl CodexCredentialCatalogService {
             cache: Arc::new(RwLock::new(CatalogCacheState::default())),
             restored: Arc::new(OnceCell::new()),
             refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
-            etags: Arc::new(Mutex::new(CatalogEtagState::default())),
             etag_notification: Arc::new(Notify::new()),
             refresh_backoff: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -573,6 +589,8 @@ impl CodexCredentialCatalogService {
         snapshot.scope_catalogs.insert(
             scope,
             CatalogScopeSnapshot {
+                etag: fetched.etag,
+                response_etag: None,
                 models: catalog.models.clone(),
                 accounts: BTreeSet::from([account.id().clone()]),
                 observed_at: fetched.observed_at,
@@ -583,7 +601,6 @@ impl CodexCredentialCatalogService {
             revision,
             FetchedCatalog {
                 snapshot: snapshot_from_scopes(snapshot.scope_catalogs),
-                etags: Vec::new(),
                 refresh_error: None,
             },
         )?;
@@ -679,6 +696,8 @@ impl CodexCredentialCatalogService {
                 scopes.insert(
                     CodexCatalogScope::for_account(account)?,
                     CatalogScopeSnapshot {
+                        etag: observation.etag,
+                        response_etag: None,
                         models: model_ids(&content),
                         accounts: BTreeSet::from([account.id().clone()]),
                         observed_at: observation.observed_at,
@@ -717,7 +736,6 @@ impl CodexCredentialCatalogService {
                     models: union.into_values().collect(),
                     scope_catalogs: scopes,
                 },
-                etags: vec![],
                 refresh_error: None,
             },
         )?;
@@ -762,7 +780,20 @@ impl CodexCredentialCatalogService {
     ) -> Result<FetchedCatalog, CodexCredentialCatalogError> {
         let accounts = self.repository.list_for_provider().await?;
         self.wait_for_cookies(&accounts).await?;
-        let previous = self.cached()?;
+        // Read the catalog and the claimed versions under the same lock, so a
+        // confirmed cookie move cannot split these two views across revisions.
+        let (previous, claims) = {
+            let cache = self
+                .cache
+                .read()
+                .map_err(|_| CodexCredentialCatalogError::Cache)?;
+            let claims = if force {
+                cache.inflight_etags.clone()
+            } else {
+                BTreeMap::new()
+            };
+            (cache.snapshot.clone(), claims)
+        };
         let mut groups: Vec<_> = catalog_candidates_by_scope(accounts)?.into_iter().collect();
         groups.sort_by(|(_, left), (_, right)| left.id().cmp(right.id()));
         let client = CodexBackendClient::new(
@@ -773,107 +804,92 @@ impl CodexCredentialCatalogService {
         let mut union = BTreeMap::<String, CodexCatalogModel>::new();
         let mut union_order = Vec::new();
         let mut scope_catalogs = BTreeMap::new();
-        let mut etags = Vec::new();
         let mut last_error = None;
-        let mut deferred_scopes = 0;
         let mut fresh_scopes = 0;
         let client = &client;
         let previous_ref = previous.as_ref();
         let catalogs = stream::iter(groups)
-            .then(|entry| async {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                entry
-            })
-            .map(|(scope, account)| async move {
+            .then(|(scope, account)| {
                 let cached = previous_ref.and_then(|s| s.scope_catalogs.get(&scope));
-                if !force && self.catalog_refresh_deferred(&scope) {
-                    // 失败作用域按独立退避重试；保留旧目录证据继续参与探测
-                    let retained = cached.map(|entry| FetchedAccountModels {
-                        models: entry.content.as_ref().clone(),
-                        etag: None,
-                        observed_at: entry.observed_at,
-                    });
-                    return match retained {
-                        Some(fetched) => (scope, account, Ok(fetched), true),
-                        None => (
-                            scope,
-                            account,
-                            Err(CodexCredentialCatalogError::Upstream {
-                                detail: "model catalog refresh deferred".to_owned(),
-                            }),
-                            true,
-                        ),
-                    };
-                }
-                let result = if !force
-                    && let Some(entry) = cached.filter(|e| {
-                        e.observed_at
+                let claim = claims.get(&scope);
+                let requested = force
+                    && (claims.is_empty()
+                        || claim.is_some_and(|tag| {
+                            !cached.is_some_and(|entry| entry.recognizes_etag(tag))
+                        }));
+                let deferred = !requested && self.catalog_refresh_deferred(&scope);
+                let reuse = !requested
+                    && cached.is_some_and(|entry| {
+                        entry
+                            .observed_at
                             .elapsed()
                             .is_ok_and(|age| age < CATALOG_REFRESH_INTERVAL)
-                    }) {
-                    Ok(FetchedAccountModels {
-                        models: entry.content.as_ref().clone(),
-                        etag: None,
-                        observed_at: entry.observed_at,
-                    })
+                    });
+                async move {
+                    // Only throttle real network calls, not accounts with fresh evidence.
+                    if !deferred && !reuse {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    (scope, account, deferred, reuse)
+                }
+            })
+            .map(|(scope, account, deferred, reuse)| async move {
+                let result = if deferred || reuse {
+                    None
                 } else {
-                    self.fetch_account_models(client, &account, None, MODEL_CATALOG_TIMEOUT)
-                        .await
+                    Some(
+                        self.fetch_account_models(client, &account, None, MODEL_CATALOG_TIMEOUT)
+                            .await,
+                    )
                 };
-                (scope, account, result, false)
+                (scope, account, result, deferred)
             })
             .buffered(MAX_CONCURRENT_CATALOGS);
         futures::pin_mut!(catalogs);
         while let Some((scope, account, result, deferred)) = catalogs.next().await {
-            if deferred {
-                deferred_scopes += 1;
-            }
-            let accounts = BTreeSet::from([account.id().clone()]);
-            let fetched = match result {
-                Ok(fetched) => {
-                    if !deferred {
-                        fresh_scopes += 1;
-                        self.clear_catalog_failure(&scope);
-                        self.replace_account_catalog(&CodexAccountCatalog::new(
-                            scope.clone(),
-                            fetched.observed_at.into(),
-                            model_ids(&fetched.models),
-                        ))
-                        .await?;
+            let cached = previous_ref.and_then(|s| s.scope_catalogs.get(&scope));
+            let entry = match result {
+                Some(Ok(fetched)) => {
+                    fresh_scopes += 1;
+                    self.clear_catalog_failure(&scope);
+                    let models = model_ids(&fetched.models);
+                    self.replace_account_catalog(&CodexAccountCatalog::new(
+                        scope.clone(),
+                        fetched.observed_at.into(),
+                        models.clone(),
+                    ))
+                    .await?;
+                    CatalogScopeSnapshot {
+                        etag: fetched.etag,
+                        response_etag: claims.get(&scope).cloned(),
+                        models,
+                        accounts: BTreeSet::from([account.id().clone()]),
+                        observed_at: fetched.observed_at,
+                        content: Arc::new(fetched.models),
                     }
-                    fetched
                 }
-                Err(error) => {
-                    if !deferred {
-                        self.record_catalog_failure(&scope);
-                    }
-                    let retained = previous.as_ref().and_then(|snapshot| {
-                        snapshot
-                            .scope_catalogs
-                            .get(&scope)
-                            .map(|catalog| FetchedAccountModels {
-                                models: catalog.content.as_ref().clone(),
-                                etag: None,
-                                observed_at: catalog.observed_at,
-                            })
-                    });
+                Some(Err(error)) => {
+                    self.record_catalog_failure(&scope);
                     // Log only scope and classification: upstream text can contain secrets.
                     tracing::warn!(
                         scope = scope.as_str(),
-                        retained = retained.is_some(),
+                        retained = cached.is_some(),
                         "OpenAI model catalog scope refresh failed; preserving prior evidence or unknown support"
                     );
                     last_error = Some(error);
-                    let Some(retained) = retained else {
-                        continue;
-                    };
-                    // Retain only this exact scope, with current account membership below.
-                    // Do not refresh its Redis TTL/observedAt or borrow another plan's models.
-                    retained
+                    let Some(entry) = cached else { continue };
+                    entry.clone()
+                }
+                None => {
+                    if !deferred {
+                        fresh_scopes += 1;
+                    }
+                    // Do not extend Redis TTL, touch Postgres, or clone the model document.
+                    let Some(entry) = cached else { continue };
+                    entry.clone()
                 }
             };
-            let entitlement = model_ids(&fetched.models);
-            for model in &fetched.models {
+            for model in entry.content.iter() {
                 let id = model.request_model().as_str().to_owned();
                 match union.entry(id) {
                     Entry::Vacant(entry) => {
@@ -890,30 +906,18 @@ impl CodexCredentialCatalogService {
                     }
                 }
             }
-            scope_catalogs.insert(
-                scope,
-                CatalogScopeSnapshot {
-                    models: entitlement,
-                    accounts,
-                    observed_at: fetched.observed_at,
-                    content: Arc::new(fetched.models),
-                },
-            );
-            etags.extend(fetched.etag);
+            scope_catalogs.insert(scope, entry);
         }
+        // A failed targeted refresh must be retried even if every other account
+        // is in backoff. A completely deferred cold start has no valid catalog.
         if fresh_scopes == 0 {
-            // 全部作用域在退避中时直接复用上一份快照，避免把“等待重试”当成失败
-            if deferred_scopes > 0
-                && let Some(previous) = previous.as_ref()
-            {
-                return Ok(FetchedCatalog {
-                    snapshot: previous.clone(),
-                    etags: Vec::new(),
-                    refresh_error: None,
-                });
-            }
             if let Some(error) = last_error.as_ref() {
                 return Err(error.clone());
+            }
+            if scope_catalogs.is_empty() {
+                return Err(CodexCredentialCatalogError::Upstream {
+                    detail: "model catalog refresh deferred".to_owned(),
+                });
             }
         }
         let observed_at = SystemTime::now();
@@ -927,7 +931,6 @@ impl CodexCredentialCatalogService {
         };
         Ok(FetchedCatalog {
             snapshot,
-            etags,
             refresh_error: last_error,
         })
     }
@@ -1049,29 +1052,34 @@ impl CodexCredentialCatalogService {
         Ok(())
     }
 
-    /// 记录普通 Responses 响应声明的目录版本；相同版本只触发一次。
-    pub fn observe_response_etag(&self, etag: &str) -> Result<bool, CodexCredentialCatalogError> {
+    /// 版本只在本账号、凭据版本和套餐内比较。请求路径只发通知，不访问上游。
+    pub fn observe_response_etag(
+        &self,
+        account: &ProviderAccount,
+        etag: &str,
+    ) -> Result<bool, CodexCredentialCatalogError> {
         validate_response_etag(etag)?;
-        let changed = {
-            let mut state = self
-                .etags
-                .lock()
-                .map_err(|_| CodexCredentialCatalogError::Cache)?;
-            let already_observed = state.applied.as_deref() == Some(etag)
-                || state.pending.as_deref() == Some(etag)
-                || state.inflight.as_deref() == Some(etag);
-            if already_observed {
-                false
-            } else {
-                state.pending = Some(etag.to_owned());
-                true
-            }
-        };
-        if changed {
-            self.schedule_refresh();
-            self.etag_notification.notify_one();
+        let scope = CodexCatalogScope::for_account(account)?;
+        // Matching versions are the hot path and only require shared access.
+        if self
+            .cache
+            .read()
+            .map_err(|_| CodexCredentialCatalogError::Cache)?
+            .recognizes_etag(&scope, etag)
+        {
+            return Ok(false);
         }
-        Ok(changed)
+        let mut cache = self
+            .cache
+            .write()
+            .map_err(|_| CodexCredentialCatalogError::Cache)?;
+        if cache.recognizes_etag(&scope, etag) {
+            return Ok(false);
+        }
+        cache.pending_etags.insert(scope, etag.to_owned());
+        drop(cache);
+        self.schedule_refresh();
+        Ok(true)
     }
 
     /// 等待并认领一次需要强制刷新的 Provider 目录。
@@ -1090,12 +1098,18 @@ impl CodexCredentialCatalogService {
         self.refresh_inner(false).await
     }
 
-    /// 忽略当前 cache，按已认领的 ETag 变化强制生成一份完整新快照。
+    /// 已认领通知时只强制刷新对应账号。手工刷新仍可强制更新全部账号。
     pub async fn refresh(
         &self,
     ) -> Result<CodexCredentialCatalogSnapshot, CodexCredentialCatalogError> {
         let result = self.refresh_inner(true).await;
-        self.finish_etag_refresh(result.is_ok())?;
+        self.finish_etag_refresh(
+            result.is_err()
+                && !matches!(
+                    result,
+                    Err(CodexCredentialCatalogError::NoEligibleCredential)
+                ),
+        )?;
         result
     }
 
@@ -1116,65 +1130,46 @@ impl CodexCredentialCatalogService {
         let fetched = self.fetch_catalog(force).await?;
         let error = fetched.refresh_error.clone();
         let snapshot = self.commit_catalog(cache_revision, fetched)?;
-        // Healthy scopes can advance, but incomplete refreshes must not acknowledge
-        // an ETag or be reported as a successful background reconciliation.
+        // Healthy scopes acknowledge their own hints. Return any error so the
+        // daemon applies backoff before retrying the remaining scopes.
         match error {
             Some(error) => Err(error),
             None => Ok(snapshot),
         }
     }
 
-    fn record_applied_catalog_etags(
-        &self,
-        etags: impl IntoIterator<Item = String>,
-    ) -> Result<(), CodexCredentialCatalogError> {
-        let mut distinct = etags.into_iter().collect::<std::collections::BTreeSet<_>>();
-        if distinct.len() != 1 {
-            return Ok(());
-        }
-        let Some(etag) = distinct.pop_first() else {
-            return Ok(());
-        };
-        validate_response_etag(&etag)?;
-        self.etags
-            .lock()
-            .map_err(|_| CodexCredentialCatalogError::Cache)?
-            .applied = Some(etag);
-        Ok(())
-    }
-
     fn begin_pending_etag_refresh(&self) -> bool {
-        let Ok(mut state) = self.etags.lock() else {
+        let Ok(mut cache) = self.cache.write() else {
             return false;
         };
-        let Some(pending) = state.pending.take() else {
+        if cache.pending_etags.is_empty() || !cache.inflight_etags.is_empty() {
             return false;
-        };
-        state.inflight = Some(pending);
+        }
+        cache.inflight_etags = std::mem::take(&mut cache.pending_etags);
         true
     }
 
-    fn finish_etag_refresh(&self, succeeded: bool) -> Result<(), CodexCredentialCatalogError> {
-        let should_retry = {
-            let mut state = self
-                .etags
-                .lock()
-                .map_err(|_| CodexCredentialCatalogError::Cache)?;
-            let Some(etag) = state.inflight.take() else {
-                return Ok(());
-            };
-            if succeeded {
-                state.applied = Some(etag);
-                false
-            } else {
-                if state.pending.is_none() {
-                    state.pending = Some(etag);
+    fn finish_etag_refresh(&self, retry: bool) -> Result<(), CodexCredentialCatalogError> {
+        let mut cache = self
+            .cache
+            .write()
+            .map_err(|_| CodexCredentialCatalogError::Cache)?;
+        let claims = std::mem::take(&mut cache.inflight_etags);
+        if retry {
+            for (scope, tag) in claims {
+                // A partial publication can already have advanced healthy accounts.
+                if !cache
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.scope_catalogs.get(&scope))
+                    .is_some_and(|entry| entry.recognizes_etag(&tag))
+                {
+                    cache.pending_etags.entry(scope).or_insert(tag);
                 }
-                true
             }
-        };
-        if should_retry {
-            self.etag_notification.notify_one();
+        }
+        if !cache.pending_etags.is_empty() {
+            self.schedule_refresh();
         }
         Ok(())
     }
@@ -1205,9 +1200,6 @@ impl CodexCredentialCatalogService {
             cache.generation = cache.generation.saturating_add(1);
         }
         drop(cache);
-        if fetched.refresh_error.is_none() {
-            self.record_applied_catalog_etags(fetched.etags)?;
-        }
         Ok(snapshot)
     }
 }

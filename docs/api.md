@@ -638,15 +638,17 @@ OAuth start 使用：
 
 额度窗口的 `estimatedQuota` 为只读估算。优先配对同一套餐、同一重置周期的历史额度观测与已完成用量，
 形成至少 5 个百分点的连续分段，使用最近三个完整分段及尾段。不足时，仅对周期开始前接入的账号允许
-周期累计估算；中途接入、跨周期或比例明显回退后需重新积累有效样本。每次读取重新计算，不保留旧低估值。
+周期累计估算。中途接入、跨周期或比例明显回退后需重新积累有效样本。
+相同账号快照与查询条件下，服务端可复用 2 秒内的窗口用量、10 秒内的预测采样。
+凭据版本、观测时间或窗口边界改变后重新查询。手动刷新额度会使该账号的缓存失效。
 `generate=false` 的 OpenAI 预热不计入推理用量，但其额度观测可以参与配对；普通推理不能通过标记
 `request_kind=prewarm` 绕过用量统计。
 
 `estimatedQuota` 返回 `totalUsd` / `billedTotalUsd`、`estimatedTokens`、`remainingTokens`、
 `remainingUsd` / `remainingBilledUsd`，以及采样起止、`percentDelta`、`blockCount`、
-`lowSample`、`missingCostCount` 和 `incompleteTokens`。总量 = 样本用量 × 100 / 百分点增量，
-剩余量 = 样本用量 × (100 − 当前已用百分比) / 百分点增量。金额使用请求入账时的原始费用及历史倍率后
-计费；缺失费用时金额字段为 `null`，仍可独立返回 Token 估算。小于 10 个百分点或不足两个完整分段
+`lowSample`、`missingCostCount` 和 `incompleteTokens`。剩余量 = 样本用量 × (100 − 当前已用百分比) / 百分点增量。
+总量 = 本周期已知累计量 + 预计剩余量。原始费用和倍率后费用分别计算，缺失部分用完整性标记说明。
+没有已知费用时对应金额为 `null`，仍可独立返回 Token 估算。小于 10 个百分点或增量估算不足两个完整分段
 标记初步估算。所有值仅反映本服务已记录的使用组合，不代表上游承诺额度，也无法覆盖站外使用。
 
 ### OpenAI 官方个人资料统计
@@ -810,6 +812,15 @@ auditRetentionDays
 `rotationStrategy` 可取 `smart`、`quota_reset_priority`、`round_robin`、`sticky`。
 两个 `minCodex*Version` 字段为 `string | null`，只设置最低版本，不存在最大版本字段。
 
+| 保留设置 | 默认天数 | 最低天数 | 清理范围 |
+| --- | ---: | ---: | --- |
+| `usageRetentionDays` | 31 | 31 | 按完成时间清理已结束的请求，同时级联删除关联的运行事件 |
+| `opsEventRetentionDays` | 30 | 1 | 按创建时间清理独立运行事件，按截止时间清理会话状态探测记录 |
+| `auditRetentionDays` | 90 | 1 | 管理审计事件和操作日志 |
+
+Store 每小时分批清理，单批最多 5,000 行，各表共享每轮 12 批和 30 秒预算。到期记录可能在下一轮删除。
+运行中的请求不参与清理。分组扣费账本独立保存，文件日志使用部署时配置的保留期。
+
 Windows 离线包接口固定解析 Microsoft Store Product ID `9PLM9XGG6VKS` 的 Retail 包，不接受调用方提供
 产品 ID、上游地址、ring 或文件名。后端只返回通过包名、架构、Microsoft CDN host/path、scheme 和失效
 时间校验的 `x64` / `arm64` MSIX 直链，不代理安装包字节。Store 内容通道返回 HTTP/80 临时地址时保留
@@ -939,7 +950,8 @@ errorCode, errorMessage, startedAt, completedAt, expiresAt, createdAt, updatedAt
 指定卡片只返回 `granularity` 和对应的 `health`、`performance` 或 `cost` 对象。
 性能卡支持 `metric=total|firstToken|throughput|scheduling|concurrency`（默认 total）；其他卡片不接受 metric。
 账号、用户、分组、个人范围和时间筛选与原接口一致；仅计算所选分位数，并发扫描仅在选择 concurrency 时执行。
-前端卡片独立加载，切换性能指标按需查询，当前页面相同条件的成功结果复用 15 秒；手动刷新会清空该缓存。
+前端卡片独立加载，切换性能指标按需查询。当前页面相同条件的成功结果复用 15 秒，手动刷新清空页面缓存。
+服务端按用户范围、筛选条件、起止时间和卡片指标合并相同查询，成功结果最多复用 2 秒。
 
 用量查询可组合页码/游标、时间范围、Provider、Client Key、账号、模型、route、transport、状态码、
 request/response/upstream ID、outcome 与搜索文本。诊断 `dimension` 可取 `model`、`account`、
