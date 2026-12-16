@@ -127,7 +127,7 @@ WebSocket message 和 frame 不设置网关私有长度上限；协议可接受�
 | `GET` | `/v1/responses` | 通过 HTTP Upgrade 建立 Responses WebSocket |
 | `POST` | `/v1/alpha/search` | Codex standalone web search；JSON 请求与响应正文原样转发 |
 | `POST` | `/v1/images/generations` | 通过 OpenAI Provider 发起图像生成；JSON 请求与响应正文原样转发 |
-| `POST` | `/v1/images/edits` | 通过 OpenAI Provider 发起图像编辑；JSON 请求与响应正文原样转发 |
+| `POST` | `/v1/images/edits` | 图像编辑支持原生 JSON 和 multipart 上传，后者转换为 Images JSON |
 | `GET` | `/v1/models` | 返回当前 Client Key 账号范围内各 Provider 的可用公开模型并集；有两种响应形态，见下 |
 | `GET` | `/v1/models/{model_id}` | 返回 OpenAI 兼容的单模型详情 |
 
@@ -140,6 +140,14 @@ Codex 的 review 等子代理请求仍使用 `/v1/responses`，并通过 `x-open
 
 图片生成和编辑可以借用当前授权范围内支持该请求的账号。当原会话账号受图片模型或认证方式限制时，
 图片请求不会迁移 Responses 的根会话或子线程绑定。
+
+`POST /v1/images/edits` 的 multipart 表单中，`n`、`output_compression`、`partial_images` 和 GIF 编辑的
+`frame_count`、`frame_duration_ms` 按 JSON 数字转发。无法解析为数字时返回 `400 invalid_request`。
+`stream` 按 JSON 布尔值解析，其他文本字段保留原始字符串。上传的图片仍限 PNG、JPEG 和 WebP。
+
+OpenAI 出站请求中的 `prediction_source_thread_id` 按 Client Key 映射。同一来源线程在
+`forked_from_thread_id` 和预测元数据中使用相同的 ID，换号后保持稳定，不同 Key 分开映射。
+`prediction_source_turn_id` 保留客户端原值。
 
 `POST /v1/responses` 在鉴权后按 `Content-Encoding` 解压，再解析 JSON；支持单一 `gzip`、
 `deflate`（zlib 封装）和 `zstd`，缺省、空值或 `identity` 直接使用原始正文。gzip 多成员与 zstd

@@ -12,6 +12,7 @@ fn request(cache: &str) -> CodexResponsesRequest {
             "model":"gpt-test", "input":[{"role":"user","content":"don't rewrite me","session_id":SESSION}],
             "prompt_cache_key":cache,
             "client_metadata":{"session_id":SESSION,"thread_id":SESSION,"turn_id":TURN,
+                "prediction_source_thread_id":SESSION,"prediction_source_turn_id":TURN,
                 "window_id":format!("{SESSION}:00012"),"root_turn_id":TURN,
                 "context_window_id":TURN, "future":{"turn_id":"untouched"},
                 "x-codex-turn-metadata":json!({"session_id":SESSION,"thread_id":SESSION,"turn_id":TURN,"window_id":format!("{SESSION}:00012"),"cwd":"中文路径"}).to_string()}
@@ -100,6 +101,14 @@ fn convergence_is_stable_across_accounts_and_keeps_per_key_cache_isolation() {
     assert_ne!(a.prompt_cache_key(), other_client.prompt_cache_key());
     assert_ne!(a.client_turn_id, other_account.client_turn_id);
     assert_ne!(a.client_session_id, other_client.client_session_id);
+    for request in [&a, &other_account, &other_client] {
+        let metadata = request.client_metadata().unwrap();
+        assert_eq!(
+            metadata["prediction_source_thread_id"],
+            request.client_session_id.as_deref().unwrap()
+        );
+        assert_eq!(metadata["prediction_source_turn_id"], TURN);
+    }
     let (prefix, id) = a.prompt_cache_key().unwrap().split_once(':').unwrap();
     assert_eq!(prefix, "custom_namespace");
     assert_eq!(Uuid::parse_str(id).unwrap().get_version_num(), 7);

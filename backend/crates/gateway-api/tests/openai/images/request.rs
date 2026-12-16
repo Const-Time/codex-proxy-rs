@@ -38,8 +38,6 @@ fn multipart_body(parts: &[(&str, Option<&str>, &[u8])]) -> Vec<u8> {
 
 #[tokio::test]
 async fn multipart_edit_should_match_native_json_fields_and_image_bytes() {
-    let execution = ImageExecution::new();
-    let router = api_router(execution.clone()).await;
     let body = multipart_body(&[
         ("image", Some("first.bin"), PNG),
         ("prompt", None, "  保留空格\r\n\"和引号\"  ".as_bytes()),
@@ -84,6 +82,33 @@ async fn multipart_edit_should_match_native_json_fields_and_image_bytes() {
         "partial_images": 0,
         "stream": false,
     });
+    assert_edit_encodings_match(body, native_json, &[PNG, JPEG, WEBP]).await;
+}
+
+#[tokio::test]
+async fn gif_edit_should_forward_integer_frame_parameters_for_multipart_and_json() {
+    let form = multipart_body(&[
+        ("image[]", Some("reference.png"), PNG),
+        ("model", None, b"gpt-image-2.6-sunburst"),
+        ("prompt", None, b"Animate the reference image"),
+        ("output_format", None, b"gif"),
+        ("frame_count", None, b"9"),
+        ("frame_duration_ms", None, b"200"),
+    ]);
+    let expected = json!({
+        "images": [{"image_url": format!("data:image/png;base64,{}", STANDARD.encode(PNG))}],
+        "model": "gpt-image-2.6-sunburst",
+        "prompt": "Animate the reference image",
+        "output_format": "gif",
+        "frame_count": 9,
+        "frame_duration_ms": 200,
+    });
+    assert_edit_encodings_match(form, expected, &[PNG]).await;
+}
+
+async fn assert_edit_encodings_match(body: Vec<u8>, native_json: Value, original_images: &[&[u8]]) {
+    let execution = ImageExecution::new();
+    let router = api_router(execution.clone()).await;
     for (content_type, body) in [
         (CONTENT_TYPE, body),
         (
@@ -124,7 +149,7 @@ async fn multipart_edit_should_match_native_json_fields_and_image_bytes() {
             .as_array()
             .unwrap()
             .iter()
-            .zip([PNG, JPEG, WEBP])
+            .zip(original_images.iter().copied())
         {
             let (_, encoded) = reference["image_url"]
                 .as_str()
@@ -223,6 +248,14 @@ async fn multipart_edit_should_reject_fields_that_cannot_be_mapped_without_loss(
         (
             "invalid_number",
             vec![("n", None, b"not-a-number".as_slice())],
+        ),
+        (
+            "invalid_frame_count",
+            vec![("frame_count", None, b"nine".as_slice())],
+        ),
+        (
+            "invalid_frame_duration",
+            vec![("frame_duration_ms", None, b"200ms".as_slice())],
         ),
         ("invalid_boolean", vec![("stream", None, b"yes".as_slice())]),
         ("invalid_utf8", vec![("prompt", None, b"\xff".as_slice())]),

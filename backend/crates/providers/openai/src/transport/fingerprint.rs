@@ -309,6 +309,7 @@ impl FingerprintScope<'_> {
             | "x-codex-parent-thread-id"
             | "forked_from_thread_id"
             | "guardian_classifier_source_thread_id"
+            | "prediction_source_thread_id"
             | "x-client-request-id" => self.id("conversation", raw),
             "turn_id" | "root_turn_id" | "parent_turn_id" if self.turn_scope.is_some() => {
                 self.id("turn", raw)

@@ -4278,6 +4278,44 @@ async fn opaque_provider_options_do_not_change_openai_account_selection() {
 }
 
 #[tokio::test]
+async fn prediction_source_thread_matches_the_fork_reference_in_http_headers_and_body() {
+    let source = json!({
+        "prediction_source_thread_id": "source-thread",
+        "prediction_source_turn_id": "source-turn",
+    });
+    let mut metadata = source.clone();
+    metadata["thread_id"] = json!("prediction-thread");
+    metadata["forked_from_thread_id"] = json!("source-thread");
+    metadata["x-codex-turn-metadata"] = json!(source.to_string());
+    let request = capture_scoped_http_request(
+        "req_prediction_source",
+        "acct_scope_same",
+        "acct_scope_old",
+        Map::from_iter([
+            ("model".to_owned(), json!("gpt-5.4")),
+            ("input".to_owned(), json!("hello")),
+            ("client_metadata".to_owned(), metadata),
+        ]),
+        Map::from_iter([("turn_metadata".to_owned(), json!(source.to_string()))]),
+    )
+    .await;
+    let body = captured_request_body(&request);
+    let flat = &body["client_metadata"];
+    let embedded: Value =
+        serde_json::from_str(flat["x-codex-turn-metadata"].as_str().unwrap()).unwrap();
+    let headers = captured_header_values(&request, "x-codex-turn-metadata");
+    assert_eq!(headers.len(), 1);
+    let header: Value = serde_json::from_slice(&headers[0]).unwrap();
+    let mapped = flat["forked_from_thread_id"].as_str().unwrap();
+    assert_ne!(mapped, "source-thread");
+    assert_ne!(flat["thread_id"], mapped);
+    for metadata in [flat, &embedded, &header] {
+        assert_eq!(metadata["prediction_source_thread_id"], mapped);
+        assert_eq!(metadata["prediction_source_turn_id"], "source-turn");
+    }
+}
+
+#[tokio::test]
 async fn http_account_scoping_drops_downstream_installation_header() {
     for owner in ["acct_scope_same", "acct_scope_old"] {
         let raw = r#"{"installation_id":"client-installation","future":true}"#;
