@@ -13,6 +13,7 @@ import AccountQuotaForecastModal from './AccountQuotaForecastModal/index.vue'
 const props = defineProps<{
   account: AccountRow
   refreshing: boolean
+  forecastLoading: boolean
 }>()
 const emit = defineEmits<{ refreshQuota: [accountId: string] }>()
 const forecastOpen = ref(false)
@@ -89,7 +90,7 @@ const modelUsageColumns = defineTableColumns<AccountModelUsage>([
           <h3 class="m-0 text-cp-lg font-heavy text-cp-text">
             模型使用排行
           </h3>
-          <BaseIconButton v-if="canForecast" label="额度预测" size="sm" aria-haspopup="dialog" @click="forecastOpen = true">
+          <BaseIconButton v-if="canForecast" label="额度预测" size="sm" aria-haspopup="dialog" :loading="forecastLoading" :disabled="forecastLoading" @click="forecastOpen = true">
             <ChartNoAxesCombined class="size-3.5" />
           </BaseIconButton>
         </div>

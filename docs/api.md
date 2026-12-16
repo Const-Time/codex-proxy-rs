@@ -293,7 +293,7 @@ Guardian 子代理只有在同一个 Client Key、同一个已选账号内找到
 
 | 方法 | 路由 | 主要 query/body | 说明 |
 | --- | --- | --- | --- |
-| `GET` | `/api/admin/accounts` | `page`、`pageSize`、`provider`、`groupId`、`search`、`status`、排序字段 | 分页查询账号与汇总 |
+| `GET` | `/api/admin/accounts` | `page`、`pageSize`、`provider`、`groupId`、`search`、`status`、`view`、排序字段 | 分页查询账号与汇总 |
 | `GET` | `/api/admin/accounts/detail` | `accountId` | 查询账号详情、额度和本地用量 |
 | `GET` | `/api/admin/accounts/export` | `accountIds`、`confirm=export_sensitive_accounts` | 显式导出最多 200 个账号的敏感 Provider 文档 |
 | `POST` | `/api/admin/accounts/import` | `{ provider, data, settings?, outboundProxyId? }` | 导入或按上游身份更新账号，可同时应用调度、分组设置与默认代理 |
@@ -321,6 +321,18 @@ Guardian 子代理只有在同一个 Client Key、同一个已选账号内找到
 - `status`: `normal`、`quota_exhausted`、`rate_limited`、`disabled`、`error`；
 - `sortBy`: `name`、`email`、`status`、`planType`、`usage`、`lastUsedAt`、`expiresAt`。`name` 按显示名称排序，OAuth 默认名称优先用邮箱前缀，缺失时回退到邮箱、上游账号标识或本地 ID；
 - `sortDirection`: `asc`、`desc`。
+
+可选参数 `view` 控制分页后加载的统计数据。三个视图使用相同的权限、筛选、排序、分页和状态汇总规则。
+
+| `view` | 返回内容 |
+| --- | --- |
+| `directory` | 账号资料、分组、运行状态和已保存的上游额度。跳过本地用量与预测，`usage` 中的空值表示尚未查询。 |
+| `usage` | 在目录基础上补充本地用量、最近使用时间、各模型统计和窗口消耗，跳过额度预测。 |
+| `full` 或省略 | 保留原有完整响应，包含可用的额度预测及提示。 |
+
+账号页先请求 `directory`，再按页请求 `usage`，按账号 ID 对齐结果。显式按 `usage` 或 `lastUsedAt` 排序时，
+目录仍需查询历史记录才能确定顺序。展开支持预测的账号时，页面通过 `GET /api/admin/accounts/quota?accountId=...`
+读取单个账号的完整统计。只有手动刷新额度才调用 `POST /api/admin/accounts/quota/refresh`。
 
 账号视图和 Dashboard 账号概览中的 `planType` 保留原始套餐值；`planTypeDisplay` 由后端先按 Provider 解析名称，
 再统一为大驼峰格式，前端直接展示该字段，例如 `Free`、`SuperGrokPro`、`EduPlus`。

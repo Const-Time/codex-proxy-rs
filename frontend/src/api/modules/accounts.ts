@@ -314,6 +314,7 @@ export interface AccountOAuthStartResponse {
 interface AccountListParams {
   page: number
   pageSize: number
+  view?: 'directory' | 'usage' | 'full'
   search?: string
   provider?: string
   status?: string
@@ -452,6 +453,15 @@ function stableAvatarVersion(value: string) {
   for (const character of value)
     hash = (hash * 33 + (character.codePointAt(0) ?? 0)) % 2_147_483_647
   return hash.toString(36)
+}
+
+export function getAccountQuota(data: AccountIdParam, signal?: AbortSignal) {
+  return request<AccountQuotaResponse>({
+    url: '/api/admin/accounts/quota',
+    method: 'GET',
+    params: data,
+    signal,
+  })
 }
 
 export function refreshAccountQuota(data: AccountIdParam) {

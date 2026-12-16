@@ -24,10 +24,10 @@ use gateway_admin::{
     model::{
         AdminError, MutationContext, Revision,
         accounts::{
-            AccountConnectionTestEvent, AccountListQuery, AccountPage, AccountPageItem,
-            AccountRecord, AccountRuntimeSnapshot, AccountSummary, AccountUpdateResult,
-            AccountUsage, AccountUsageWindowQuery, AccountUsageWindowResult, AccountsUpdateResult,
-            BatchUpdateAccounts, DeleteAccounts, UpdateAccount,
+            AccountConnectionTestEvent, AccountListQuery, AccountListView, AccountPage,
+            AccountPageItem, AccountRecord, AccountRuntimeSnapshot, AccountSummary,
+            AccountUpdateResult, AccountUsage, AccountUsageWindowQuery, AccountUsageWindowResult,
+            AccountsUpdateResult, BatchUpdateAccounts, DeleteAccounts, UpdateAccount,
         },
         observability::TimeRange,
         provider_credentials::{
@@ -3319,11 +3319,84 @@ async fn concurrent_forecast_waiter_can_take_over_after_first_page_is_cancelled(
 }
 
 #[tokio::test]
+async fn account_directory_defers_usage_and_only_expanded_accounts_read_forecasts() {
+    let observed = Utc::now() - TimeDelta::minutes(1);
+    let provider = FakeProviderAdmin::new("openai", events());
+    provider.set_quota(forecast_quota(observed, 46.0));
+    let store = FakeAccountStore::new("openai", events());
+    let accounts = (0..8)
+        .map(|i| {
+            let mut account = account_record("openai");
+            account.id = format!("acct_{i}");
+            account.created_at = observed - TimeDelta::days(10);
+            account
+        })
+        .collect();
+    store.set_accounts(accounts);
+    store.set_quota_window_usage(vec![AccountUsageWindowResult {
+        account_id: "acct_0".to_owned(),
+        key: "week".to_owned(),
+        usage: quota_local_usage("acct_0", 123_456),
+    }]);
+    let services = accounts_service(provider, store.clone()).await;
+    let query = AccountListQuery {
+        page: 1,
+        page_size: gateway_admin::model::PageSize::new(20).unwrap(),
+        provider_kind: None,
+        group_filter: None,
+        search: None,
+        status: None,
+        sort: None,
+    };
+    let directory = services
+        .accounts()
+        .list_with_view(query.clone(), AccountListView::Directory)
+        .await
+        .unwrap();
+    assert_eq!(directory.items.len(), 8);
+    assert_eq!(directory.items[0].quota.windows[0].used_percent, Some(46.0));
+    assert!(directory.items.iter().all(|row| row.usage.is_none()));
+    assert!(store.subscription_observations.lock().unwrap().is_empty());
+    assert_eq!(*store.window_calls.lock().unwrap(), 0);
+    assert!(store.estimate_observations.lock().unwrap().is_empty());
+
+    let usage = services
+        .accounts()
+        .list_with_view(query.clone(), AccountListView::Usage)
+        .await
+        .unwrap();
+    assert_eq!(usage.summary, directory.summary);
+    assert_eq!(
+        usage.items[0].usage.as_ref().unwrap().total_tokens,
+        Some(123_456)
+    );
+    assert_eq!(
+        usage.items[0].quota.windows[0].local_usage,
+        usage.items[0].usage
+    );
+    assert_eq!(store.subscription_observations.lock().unwrap().len(), 8);
+    assert_eq!(*store.window_calls.lock().unwrap(), 1);
+    assert_eq!(store.quota_window_queries().len(), 8);
+    assert!(store.estimate_observations.lock().unwrap().is_empty());
+
+    let id = ProviderAccountId::new("acct_0".to_owned()).unwrap();
+    let details = services.accounts().quota(&id, false).await.unwrap();
+    assert_eq!(details.usage, usage.items[0].usage);
+    assert_eq!(store.estimate_observations.lock().unwrap().len(), 1);
+
+    let full = services.accounts().list(query).await.unwrap();
+    assert_eq!(full.items[0].quota, details.quota);
+    assert_eq!(store.estimate_observations.lock().unwrap().len(), 8);
+}
+
+#[tokio::test]
 async fn rolling_usage_is_loaded_only_for_providers_that_consume_it() {
     let store = FakeAccountStore::new("openai", events());
     let mut xai = account_record("xai");
     xai.id = "acct_rolling".into();
-    store.set_accounts(vec![account_record("openai"), xai]);
+    let mut api_key = account_record("openai");
+    api_key.authentication_kind = "api_key".into();
+    store.set_accounts(vec![api_key, xai]);
     let services = super::AdminHarness::new()
         .accounts(store.clone())
         .settings(Arc::new(StaticSettingsStore::default()))
@@ -3331,19 +3404,28 @@ async fn rolling_usage_is_loaded_only_for_providers_that_consume_it() {
         .provider(FakeProviderAdmin::new("xai", events()))
         .build()
         .await;
+    let query = AccountListQuery {
+        page: 1,
+        page_size: gateway_admin::model::PageSize::new(20).unwrap(),
+        provider_kind: None,
+        group_filter: None,
+        search: None,
+        status: None,
+        sort: None,
+    };
     services
         .accounts()
-        .list(AccountListQuery {
-            page: 1,
-            page_size: gateway_admin::model::PageSize::new(20).unwrap(),
-            provider_kind: None,
-            group_filter: None,
-            search: None,
-            status: None,
-            sort: None,
-        })
+        .list_with_view(query.clone(), AccountListView::Directory)
         .await
         .unwrap();
+    assert!(store.rolling_queries.lock().unwrap().is_empty());
+    assert_eq!(*store.window_calls.lock().unwrap(), 0);
+    services
+        .accounts()
+        .list_with_view(query, AccountListView::Usage)
+        .await
+        .unwrap();
+    assert_eq!(store.quota_window_queries()[0].key, "account-lifetime");
     assert_eq!(
         *store.rolling_queries.lock().unwrap(),
         vec![vec!["acct_rolling".to_owned()]]

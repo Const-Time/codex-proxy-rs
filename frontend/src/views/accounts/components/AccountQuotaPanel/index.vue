@@ -96,6 +96,7 @@ function openProfile() {
       </div>
     </div>
 
+    <slot />
     <div v-if="account.authenticationKind === 'api_key'" class="grid flex-1 place-items-center">
       <BaseEmpty title="暂不支持查询上游额度" surface="none" />
     </div>

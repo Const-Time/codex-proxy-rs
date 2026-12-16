@@ -1,6 +1,7 @@
 //! 账号管理请求、响应与查询 wire contract。
 
 use super::*;
+use gateway_admin::model::accounts::AccountListView;
 
 #[derive(Debug, Clone)]
 pub struct AccountProxyUpdate(pub Option<gateway_core::account::OutboundProxy>);
@@ -48,6 +49,8 @@ pub(super) fn proxy_selection(
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ListQuery {
+    #[serde(default, deserialize_with = "deserialize_account_list_view")]
+    pub view: AccountListView,
     pub page: Option<u32>,
     pub page_size: Option<u32>,
     pub provider: Option<String>,
@@ -56,6 +59,20 @@ pub struct ListQuery {
     pub status: Option<String>,
     pub sort_by: Option<String>,
     pub sort_direction: Option<String>,
+}
+
+fn deserialize_account_list_view<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<AccountListView, D::Error> {
+    match String::deserialize(deserializer)?.as_str() {
+        "directory" => Ok(AccountListView::Directory),
+        "usage" => Ok(AccountListView::Usage),
+        "full" => Ok(AccountListView::Full),
+        other => Err(serde::de::Error::unknown_variant(
+            other,
+            &["directory", "usage", "full"],
+        )),
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -28,7 +28,7 @@ const action = useAsyncAction()
 const saving = action.loading
 const query = usePagedQuery({
   initialPageSize: 20,
-  load: page => getAccounts({ ...page, search: search.value.trim() || undefined }),
+  load: (page, signal) => getAccounts({ ...page, view: 'directory', search: search.value.trim() || undefined }, signal),
 })
 const { items, loading, error, page, pageSize, total } = query
 const pagination = computed(() => ({ currentPage: page.value, pageSize: pageSize.value, total: total.value }))

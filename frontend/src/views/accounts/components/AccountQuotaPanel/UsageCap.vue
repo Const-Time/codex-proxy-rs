@@ -14,9 +14,14 @@ const emit = defineEmits<{ accountUpdated: [account: Account] }>()
 const shortTerm = shallowRef('')
 const weekly = shallowRef('')
 const action = useAsyncAction()
-watch(() => [props.account.id, props.account.quotaUsageLimits] as const, () => {
-  shortTerm.value = String(props.account.quotaUsageLimits.shortTermPercent)
-  weekly.value = String(props.account.quotaUsageLimits.weeklyPercent)
+// Background usage and forecast reads can replace the row while editing.
+watch([
+  () => props.account.id,
+  () => props.account.quotaUsageLimits.shortTermPercent,
+  () => props.account.quotaUsageLimits.weeklyPercent,
+], ([, shortTermPercent, weeklyPercent]) => {
+  shortTerm.value = String(shortTermPercent)
+  weekly.value = String(weeklyPercent)
 }, { immediate: true })
 const limits = computed(() => parseQuotaUsageLimits(shortTerm.value, weekly.value))
 const changed = computed(() => limits.value?.shortTermPercent !== props.account.quotaUsageLimits.shortTermPercent

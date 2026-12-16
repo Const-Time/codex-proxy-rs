@@ -91,13 +91,14 @@ async fn list_accounts<S>(
 where
     S: AdminSessionState + Send + Sync,
 {
+    let view = query.view;
     let command = query.validate().map_err(map_wire_error)?;
     let page = command.page;
     let page_size = command.page_size.get();
     let result = state
         .admin_services()
         .accounts()
-        .list(command)
+        .list_with_view(command, view)
         .await
         .map_err(map_service_error)?;
     let data = account_page_data(result, page, page_size, Utc::now());

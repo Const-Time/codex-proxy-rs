@@ -54,6 +54,18 @@ pub struct AccountSort {
     pub direction: SortDirection,
 }
 
+/// 只决定分页后补充哪些统计，不改变筛选、排序或状态计算。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AccountListView {
+    /// 账号、运行状态和已保存的上游额度。
+    Directory,
+    /// 额外批量读取本地用量，供折叠的表格行使用。
+    Usage,
+    /// 兼容原有调用方，同时读取额度预测。
+    #[default]
+    Full,
+}
+
 /// 账号列表的存储查询条件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountListQuery {

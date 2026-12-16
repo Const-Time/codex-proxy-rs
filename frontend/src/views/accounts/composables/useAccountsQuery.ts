@@ -7,6 +7,7 @@ import { toast } from '@/components/base/BaseToast'
 import { usePagedQuery } from '@/composables/usePagedQuery'
 import { errorMessage } from '@/utils/async'
 import { needsTimedAccountRefresh } from '../utils/accountRefresh'
+import { useAccountUsage } from './useAccountUsage'
 
 type AccountRow = Awaited<ReturnType<typeof getAccounts>>['items'][number]
 type AccountSummary = Awaited<ReturnType<typeof getAccounts>>['summary']
@@ -36,10 +37,11 @@ export function useAccountsQuery() {
     error: 0,
   })
 
+  const { loadUsage, usageState, withUsage, retryUsage } = useAccountUsage(getAccounts)
   const query = usePagedQuery({
     initialPageSize: 20,
-    load: ({ page, pageSize }, signal) =>
-      getAccounts({
+    load: async ({ page, pageSize }, signal) => {
+      const params = {
         page,
         pageSize,
         search: searchQuery.value,
@@ -48,15 +50,21 @@ export function useAccountsQuery() {
         groupId: groupQuery.value || undefined,
         sortBy: sort.value?.key,
         sortDirection: sort.value?.direction,
-      }, signal),
+      }
+      const result = await getAccounts({ ...params, view: 'directory' }, signal)
+      return { ...result, params }
+    },
     onSuccess: (result) => {
       accountSummary.value = result.summary
       hasLoaded.value = true
+      void loadUsage(result.params, result.items, result.page.total)
     },
     onError: (error) => {
       toast.error(errorMessage(error, '账号加载失败'))
     },
   })
+  const accounts = computed(() => query.items.value.map(withUsage))
+  const usageFailed = computed(() => accounts.value.some(row => usageState(row) === 'failed'))
 
   const accountPagination = computed(() => ({
     currentPage: query.page.value,
@@ -74,7 +82,7 @@ export function useAccountsQuery() {
     const since = lastVisibleCheck - 10 * 60_000
     const now = Date.now()
     lastVisibleCheck = now
-    const shouldRefresh = query.items.value.some(account => needsTimedAccountRefresh(account, since, now))
+    const shouldRefresh = accounts.value.some(account => needsTimedAccountRefresh(account, since, now))
     if (shouldRefresh)
       void query.execute({ silent: true })
   }
@@ -115,9 +123,9 @@ export function useAccountsQuery() {
       return false
     }
 
-    const accounts = [...query.items.value]
-    accounts[index] = updated
-    query.items.value = accounts
+    const rows = [...query.items.value]
+    rows[index] = updated
+    query.items.value = rows
     return true
   }
 
@@ -159,7 +167,10 @@ export function useAccountsQuery() {
     loading: query.loading,
     hasLoaded,
     loadError: computed(() => query.error.value ? errorMessage(query.error.value, '账号加载失败') : ''),
-    accounts: query.items,
+    accounts,
+    usageState,
+    usageFailed,
+    retryUsage,
     loadAccounts: query.execute,
     refreshAccountsSilently: () => query.execute({ silent: true }),
     searchQuery,

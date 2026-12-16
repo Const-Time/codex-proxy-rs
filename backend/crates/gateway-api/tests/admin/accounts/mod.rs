@@ -1,7 +1,24 @@
 mod query {
-    use gateway_admin::model::accounts::{AccountSortField, AccountStatus, SortDirection};
+    use gateway_admin::model::accounts::{
+        AccountListView, AccountSortField, AccountStatus, SortDirection,
+    };
     use gateway_api::admin::accounts::ListQuery;
     use serde_json::json;
+
+    #[test]
+    fn account_list_view_preserves_full_default_and_rejects_unknown_modes() {
+        for (input, expected) in [
+            (json!({}), AccountListView::Full),
+            (json!({"view": "full"}), AccountListView::Full),
+            (json!({"view": "directory"}), AccountListView::Directory),
+            (json!({"view": "usage"}), AccountListView::Usage),
+        ] {
+            let query: ListQuery = serde_json::from_value(input).unwrap();
+            assert_eq!(query.view, expected);
+            query.validate().unwrap();
+        }
+        assert!(serde_json::from_value::<ListQuery>(json!({"view": "unknown"})).is_err());
+    }
 
     #[test]
     fn account_query_should_parse_provider_status_and_sort_once() {

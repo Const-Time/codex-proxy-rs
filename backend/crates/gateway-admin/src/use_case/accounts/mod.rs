@@ -21,9 +21,9 @@ use crate::{
         AdminError, MutationContext,
         accounts::{
             AccountConnectionTestEvent, AccountConnectionTestEventStream, AccountListQuery,
-            AccountPageItem, AccountUpdateResult, AccountUsage, AccountUsageWindowQuery,
-            AccountUsageWindowResult, AccountsUpdateResult, BatchUpdateAccounts, CodexUsageAccount,
-            CodexUsageAccountSummary, UpdateAccount,
+            AccountListView, AccountPageItem, AccountUpdateResult, AccountUsage,
+            AccountUsageWindowQuery, AccountUsageWindowResult, AccountsUpdateResult,
+            BatchUpdateAccounts, CodexUsageAccount, CodexUsageAccountSummary, UpdateAccount,
         },
         observability::TimeRange,
         provider_credentials::{
@@ -50,7 +50,15 @@ const CONNECTION_TEST_INPUT: &str = "Reply with exactly OK.";
 /// 统一账号页消费的服务。
 #[async_trait]
 pub trait AccountsService: Send + Sync {
-    async fn list(&self, query: AccountListQuery) -> Result<AccountDirectoryPage, AdminError>;
+    async fn list(&self, query: AccountListQuery) -> Result<AccountDirectoryPage, AdminError> {
+        self.list_with_view(query, AccountListView::Full).await
+    }
+
+    async fn list_with_view(
+        &self,
+        query: AccountListQuery,
+        view: AccountListView,
+    ) -> Result<AccountDirectoryPage, AdminError>;
 
     async fn export(
         &self,
@@ -449,6 +457,14 @@ impl DefaultAccountsService {
                 }
             }
         }
+        Ok(())
+    }
+
+    async fn attach_quota_forecasts(
+        &self,
+        accounts: &[AccountPageItem],
+        quotas: &mut [ProviderQuota],
+    ) {
         // Independent read-only forecasts must not serialize the entire page.
         // Keep admission bounded; the Store still owns the global query budget.
         futures::stream::iter(accounts.iter().zip(quotas.iter_mut())).for_each_concurrent(4, |(item, quota)| async move {
@@ -463,7 +479,6 @@ impl DefaultAccountsService {
                 }
             }
         }).await;
-        Ok(())
     }
 
     async fn load_api_key_usage(
@@ -570,6 +585,11 @@ impl DefaultAccountsService {
             std::slice::from_mut(&mut quota),
         )
         .await?;
+        self.attach_quota_forecasts(
+            std::slice::from_ref(&stored),
+            std::slice::from_mut(&mut quota),
+        )
+        .await;
         let usage = self
             .load_api_key_usage(std::slice::from_ref(&stored))
             .await?
@@ -598,7 +618,11 @@ impl DefaultAccountsService {
 
 #[async_trait]
 impl AccountsService for DefaultAccountsService {
-    async fn list(&self, query: AccountListQuery) -> Result<AccountDirectoryPage, AdminError> {
+    async fn list_with_view(
+        &self,
+        query: AccountListQuery,
+        view: AccountListView,
+    ) -> Result<AccountDirectoryPage, AdminError> {
         let runtime = self
             .account_runtime
             .active_rate_limits()
@@ -623,9 +647,11 @@ impl AccountsService for DefaultAccountsService {
             .items
             .iter()
             .filter(|item| {
-                self.providers
-                    .require(&item.account.provider_kind)
-                    .is_ok_and(|provider| provider.needs_rolling_quota_usage())
+                view != AccountListView::Directory
+                    && self
+                        .providers
+                        .require(&item.account.provider_kind)
+                        .is_ok_and(|provider| provider.needs_rolling_quota_usage())
             })
             .map(|item| item.account.id.clone())
             .collect();
@@ -642,18 +668,23 @@ impl AccountsService for DefaultAccountsService {
             .map(|usage| (usage.account_id.clone(), usage))
             .collect::<BTreeMap<_, _>>();
         let mut quotas = Self::read_quotas(&self.providers, &page.items, &rolling_usage).await;
-        // Keep the local subscription observation path and account order intact.
-        for result in
-            futures::future::join_all(page.items.iter().zip(&quotas).map(|(item, quota)| {
-                self.accounts
-                    .observe_subscription_quota(&item.account.id, quota)
-            }))
-            .await
-        {
-            result.map_err(|e| map_store_error(e, "subscription quota"))?;
+        // A directory read must not duplicate the usage pass's subscription writes.
+        if view != AccountListView::Directory {
+            for result in
+                futures::future::join_all(page.items.iter().zip(&quotas).map(|(item, quota)| {
+                    self.accounts
+                        .observe_subscription_quota(&item.account.id, quota)
+                }))
+                .await
+            {
+                result.map_err(|e| map_store_error(e, "subscription quota"))?;
+            }
+            self.attach_quota_local_usage(&page.items, &mut quotas)
+                .await?;
         }
-        self.attach_quota_local_usage(&page.items, &mut quotas)
-            .await?;
+        if view == AccountListView::Full {
+            self.attach_quota_forecasts(&page.items, &mut quotas).await;
+        }
         let runtime = self
             .account_runtime
             .account_runtime(&ids)
@@ -664,7 +695,11 @@ impl AccountsService for DefaultAccountsService {
             .load_runtime_settings()
             .await
             .map_err(|error| map_store_error(error, "account capacity settings"))?;
-        let mut api_key_usage = self.load_api_key_usage(&page.items).await?;
+        let mut api_key_usage = if view == AccountListView::Directory {
+            BTreeMap::new()
+        } else {
+            self.load_api_key_usage(&page.items).await?
+        };
         let items = page
             .items
             .into_iter()

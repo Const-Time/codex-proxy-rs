@@ -25,7 +25,7 @@ export function useGroupModelOptions(open: Ref<boolean>, group: () => AccountGro
     try {
       const accounts = []
       for (let page = 1; ; page++) {
-        const result = await getAccounts({ page, pageSize: 100, groupId: id })
+        const result = await getAccounts({ page, pageSize: 100, groupId: id, view: 'directory' })
         if (run !== generation)
           return
         accounts.push(...result.items)

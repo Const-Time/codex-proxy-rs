@@ -18,12 +18,10 @@ import AccountFilters from './components/AccountFilters.vue'
 import AccountIdentityCell from './components/AccountIdentityCell.vue'
 import AccountOverviewCards from './components/AccountOverviewCards.vue'
 import AccountPlanBadge from './components/AccountPlanBadge.vue'
-import AccountQuotaPanel from './components/AccountQuotaPanel/index.vue'
 import AccountQuotaSummaryCell from './components/AccountQuotaSummaryCell/index.vue'
 import AccountStatusBadge from './components/AccountStatusBadge/index.vue'
 import AccountTableActions from './components/AccountTableActions.vue'
 import AccountToolbarActions from './components/AccountToolbarActions.vue'
-import AccountUsagePanel from './components/AccountUsagePanel.vue'
 import { useAccountBatchEditor } from './composables/useAccountBatchEditor'
 import { useAccountConnectionTest } from './composables/useAccountConnectionTest'
 import { useAccountEditor } from './composables/useAccountEditor'
@@ -33,6 +31,7 @@ import { useAccountsTable } from './composables/useAccountsTable'
 import { accountColumns, derivedAccountStatus } from './constants'
 
 const AccountBatchEditModal = defineAsyncComponent(() => import('./components/AccountBatchEditModal.vue'))
+const AccountDetails = defineAsyncComponent(() => import('./components/AccountDetails.vue'))
 const AccountConnectionTestModal = defineAsyncComponent(() => import('./components/AccountConnectionTestModal.vue'))
 const AccountCreateModal = defineAsyncComponent(() => import('./components/AccountCreateModal/index.vue'))
 const AccountEditModal = defineAsyncComponent(() => import('./components/AccountEditModal.vue'))
@@ -50,6 +49,9 @@ const {
   hasLoaded,
   loadError,
   accounts,
+  usageState,
+  usageFailed,
+  retryUsage,
   loadAccounts,
   refreshAccountsSilently,
   searchQuery,
@@ -228,6 +230,12 @@ watch(showBatchEditModal, (open) => {
               重新加载
             </BaseButton>
           </div>
+          <div v-else-if="usageFailed" role="alert" class="mb-3 flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-cp bg-cp-fill-quaternary px-4 py-2 text-cp-sm text-cp-text-secondary">
+            部分账号用量未能加载，仍可管理账号。
+            <BaseButton size="sm" :disabled="loading" @click="retryUsage">
+              重试用量
+            </BaseButton>
+          </div>
           <BaseTable
             table-id="accounts"
             class="flex-none [--cp-table-row-height:72px] sm:h-100! sm:min-h-100 xl:h-auto! xl:min-h-0 xl:flex-1"
@@ -321,7 +329,7 @@ watch(showBatchEditModal, (open) => {
             </template>
 
             <template #usage="{ row }">
-              <AccountQuotaSummaryCell :account="row" />
+              <AccountQuotaSummaryCell :account="row" :usage-state="usageState(row)" />
             </template>
 
             <template #groups="{ row }">
@@ -342,7 +350,10 @@ watch(showBatchEditModal, (open) => {
             </template>
 
             <template #lastUsedAt="{ row }">
-              <LastUsedAtCell :value="row.usage.lastUsedAt" />
+              <LastUsedAtCell v-if="usageState(row) === 'ready'" :value="row.usage.lastUsedAt" />
+              <span v-else class="text-cp-xs text-cp-text-tertiary">
+                {{ usageState(row) === 'loading' ? '加载中…' : '暂不可用' }}
+              </span>
             </template>
 
             <template #actions="{ row }">
@@ -362,19 +373,13 @@ watch(showBatchEditModal, (open) => {
             </template>
 
             <template #expanded="{ row }">
-              <div class="grid items-stretch gap-3 p-4 lg:grid-cols-[1.05fr_2.45fr] xl:min-h-[19.25rem]">
-                <AccountQuotaPanel
-                  :account="row"
-                  :refreshing="refreshingQuotaAccountIds.has(row.id)"
-                  @account-updated="replaceAccount"
-                  @refresh-quota="handleRefreshQuota"
-                />
-                <AccountUsagePanel
-                  :account="row"
-                  :refreshing="refreshingQuotaAccountIds.has(row.id)"
-                  @refresh-quota="handleRefreshQuota"
-                />
-              </div>
+              <AccountDetails
+                :account="row"
+                :usage-state="usageState(row)"
+                :refreshing="refreshingQuotaAccountIds.has(row.id)"
+                @account-updated="replaceAccount"
+                @refresh-quota="handleRefreshQuota"
+              />
             </template>
           </BaseTable>
           <BaseTablePagination
