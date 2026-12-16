@@ -1825,26 +1825,20 @@ impl ExecutionService for DefaultExecutionService {
             let mut seen = BTreeSet::new();
             for kind in scope.provider_kinds() {
                 let provider = self.providers.get(kind).ok_or(ProviderCatalogUnavailable)?;
+                // 原生目录可能比路由快照更新。所有展示路径均以快照中的目标和授权为准。
+                let visible = |model: &PublicModelId| {
+                    (protocol != "codex"
+                        || client.snapshot.native_model_protocol(kind, model, "openai"))
+                        && client
+                            .snapshot
+                            .catalog_model_allowed_for_scope(kind, model, scope)
+                };
                 let Some(models) = provider
                     .query_client_model_catalog(scope, protocol, client_version)
                     .await?
                 else {
                     for profile in client.snapshot.public_model_profiles_for_provider(kind) {
-                        if protocol == "codex"
-                            && !client.snapshot.native_model_protocol(
-                                kind,
-                                profile.model(),
-                                "openai",
-                            )
-                        {
-                            continue;
-                        }
-                        if client.snapshot.catalog_model_allowed_for_scope(
-                            kind,
-                            profile.model(),
-                            scope,
-                        ) && seen.insert(profile.model().clone())
-                        {
+                        if visible(profile.model()) && seen.insert(profile.model().clone()) {
                             result.push(PublicModelDescriptor::Adapted(profile));
                         }
                     }
@@ -1862,43 +1856,13 @@ impl ExecutionService for DefaultExecutionService {
                     };
                     let model = PublicModelId::new(entry.model.as_str().to_owned())
                         .map_err(|_| ProviderCatalogUnavailable)?;
-                    // 原生目录可能比路由快照更新，不能向客户端公布当前已知不可路由的模型。
-                    if !client
-                        .snapshot
-                        .contains_public_model_for_provider(&model, kind)
-                        || (protocol == "codex"
-                            && !client
-                                .snapshot
-                                .native_model_protocol(kind, &model, "openai"))
-                    {
-                        continue;
-                    }
-                    if client
-                        .snapshot
-                        .catalog_model_allowed_for_scope(kind, &model, scope)
-                        && seen.insert(model.clone())
-                    {
+                    if visible(&model) && seen.insert(model.clone()) {
                         result.push(source.content.for_public_model(model));
                     }
                 }
                 for model in client.snapshot.public_models_for_provider(kind) {
                     let target = client.snapshot.mapped_model(model.as_str());
-                    if target == model.as_str()
-                        || seen.contains(&model)
-                        || !client
-                            .snapshot
-                            .catalog_model_allowed_for_scope(kind, &model, scope)
-                    {
-                        continue;
-                    }
-                    if !client
-                        .snapshot
-                        .contains_public_model_for_provider(&model, kind)
-                        || (protocol == "codex"
-                            && !client
-                                .snapshot
-                                .native_model_protocol(kind, &model, "openai"))
-                    {
+                    if target == model.as_str() || seen.contains(&model) || !visible(&model) {
                         continue;
                     }
                     if let Some(source) = by_id.get(target.as_str()) {

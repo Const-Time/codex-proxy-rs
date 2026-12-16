@@ -173,6 +173,11 @@ OAuth 账号在客户端使用 HTTP/SSE 时仍可能选择上游 WebSocket。API
 `GET /v1/models` 默认返回 OpenAI 兼容列表 `{"object": "list", "data": [...]}`；请求携带非空
 `client_version` query 参数（Codex 客户端）时改为返回 Codex 专用目录合同 `{"models": [...]}`。
 
+全局模型映射只提供别名。列表与单模型详情按映射链的最终目标检查当前 Key 的账号范围、来源账号和模型权限。
+例如配置 `a → b → c` 后，只有当前 Key 能从同一个 Provider 的目录看到 `c` 时，才展示 `a` 和 `b`。
+如果目标缺失，即使目录里有同名的原模型 `a`，也不会展示它或沿用它的画像，详情返回 `404 model_not_found`。
+目标重新出现在授权目录后，别名随目录更新恢复。目录暂时不可用时，直接请求仍遵循原有的 Provider 转发规则。
+
 Codex 专用目录中的 `context_window` 与 `max_context_window` 分别表示默认上下文窗口和客户端本地
 覆盖的上限。OpenAI Provider 分别传递上游目录中的对应字段，缺失时保留 `null`；网关不通过部署配置
 覆盖这些值。Codex 客户端配置 `model_context_window` 后，按该值与非空 `max_context_window` 的较小值

@@ -302,6 +302,61 @@ async fn models_should_encode_the_service_visible_catalog() {
 }
 
 #[tokio::test]
+async fn models_and_details_require_the_final_mapping_target_in_the_key_catalog() {
+    let snapshot = super::snapshot("sk_models_test", "openai").with_model_mappings(
+        [
+            ("gemini-4-neon", "gemini-4-neon-xhigh"),
+            ("model-b", "gemini-4-neon"),
+            ("alias", "intermediate"),
+            ("intermediate", "model-a"),
+        ]
+        .map(|(from, to)| (from.to_owned(), to.to_owned()))
+        .into(),
+    );
+    let service = super::execution_for_snapshot(
+        gateway_core::runtime::RuntimeSnapshotHandle::new(snapshot),
+        Arc::new(super::IgnoredClientApiKeyUsage),
+    );
+    let router = api_router(Arc::new(service)).await;
+    let response = router
+        .clone()
+        .oneshot(authorized_request("/v1/models"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let listed = value["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|model| model["id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(listed, ["alias", "intermediate", "model-a"]);
+
+    for id in [
+        "alias",
+        "intermediate",
+        "model-a",
+        "model-b",
+        "gemini-4-neon",
+        "gemini-4-neon-xhigh",
+    ] {
+        let response = router
+            .clone()
+            .oneshot(authorized_request(&format!("/v1/models/{id}")))
+            .await
+            .unwrap();
+        let expected = if listed.contains(&id) {
+            StatusCode::OK
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        assert_eq!(response.status(), expected, "{id}");
+    }
+}
+
+#[tokio::test]
 async fn models_should_reject_recognized_cli_below_configured_min() {
     let request = Request::get("/v1/models")
         .header(AUTHORIZATION, "Bearer sk_models_test")

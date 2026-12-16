@@ -839,15 +839,89 @@ fn upstream_feature_validation_should_preserve_operation_and_limit_gates() {
 }
 
 #[test]
-fn public_catalog_should_include_discovered_models_and_aliases() {
-    let models =
-        snapshot().public_models_for_provider(&ProviderKind::new("openai").expect("provider"));
-    let names = models
-        .iter()
-        .map(PublicModelId::as_str)
-        .collect::<BTreeSet<_>>();
+fn public_catalog_only_includes_aliases_for_the_provider_that_has_the_target() {
+    let snapshot = snapshot();
+    for (provider, expected) in [
+        ("openai", ["gpt-5.4", "gpt-5.5"]),
+        ("xai", ["grok-4.5", "grok-latest"]),
+    ] {
+        let models = snapshot.public_models_for_provider(&ProviderKind::new(provider).unwrap());
+        assert_eq!(
+            models.iter().map(PublicModelId::as_str).collect::<Vec<_>>(),
+            expected
+        );
+    }
+    let models = snapshot.public_models_for_scope(&account_scope());
+    assert_eq!(
+        models.iter().map(PublicModelId::as_str).collect::<Vec<_>>(),
+        ["gpt-5.4", "gpt-5.5", "grok-4.5", "grok-latest"]
+    );
+}
 
-    assert_eq!(names, BTreeSet::from(["gpt-5.4", "gpt-5.5", "grok-latest"]));
+#[test]
+fn unknown_catalog_keeps_execution_passthrough_without_advertising_configured_aliases() {
+    let provider = ProviderKind::new("openai").unwrap();
+    let snapshot = RuntimeSnapshot::new(
+        ConfigRevision::new(1).unwrap(),
+        scheduling(),
+        vec![provider.clone()],
+        vec![],
+        vec![],
+    )
+    .unwrap()
+    .with_model_mappings(BTreeMap::from([("alias".into(), "future-model".into())]));
+    let alias = PublicModelId::new("alias").unwrap();
+    let scope = account_scope();
+    assert!(snapshot.public_models_for_scope(&scope).is_empty());
+    assert!(!snapshot.contains_public_model_for_scope(&alias, &scope));
+    let plan = snapshot
+        .plan(&alias, &operation(), scope, &RoutingContext::default())
+        .expect("an unknown catalog must not block passthrough");
+    assert_eq!(plan.candidates()[0].provider(), &provider);
+    assert_eq!(
+        plan.candidates()[0].upstream_model().unwrap().as_str(),
+        "future-model"
+    );
+}
+
+#[test]
+fn remapped_model_uses_only_the_final_targets_presentation() {
+    use gateway_core::routing::ModelPresentation;
+
+    let provider = ProviderKind::new("openai").unwrap();
+    let snapshot = RuntimeSnapshot::new(
+        ConfigRevision::new(1).unwrap(),
+        scheduling(),
+        vec![provider.clone()],
+        ["original", "target"]
+            .map(|name| {
+                model("openai", name, capabilities())
+                    .with_presentation(ModelPresentation::new(Some(name.to_owned()), None))
+            })
+            .into(),
+        vec![],
+    )
+    .unwrap();
+    for target in ["missing", "target"] {
+        let mapped = snapshot.clone().with_model_mappings(BTreeMap::from([
+            ("original".into(), "alias".into()),
+            ("alias".into(), target.into()),
+        ]));
+        let profiles = mapped.public_model_profiles_for_provider(&provider);
+        assert_eq!(profiles.len(), if target == "target" { 3 } else { 1 });
+        assert!(
+            profiles
+                .iter()
+                .all(|profile| profile.presentation().display_name() == Some("target"))
+        );
+        assert_eq!(
+            profiles
+                .iter()
+                .map(|profile| profile.model().clone())
+                .collect::<Vec<_>>(),
+            mapped.public_models_for_provider(&provider)
+        );
+    }
 }
 
 #[test]
@@ -889,14 +963,7 @@ fn account_model_access_filters_catalog_and_aliases_using_the_whole_frozen_pool(
     )])));
     let old_scope = FrozenAccountScope::new(directory, ClientRoutingScope::all_accounts());
     let snapshot = snapshot();
-    assert_eq!(
-        snapshot
-            .public_models_for_scope(&old_scope)
-            .iter()
-            .map(PublicModelId::as_str)
-            .collect::<Vec<_>>(),
-        vec!["grok-latest"]
-    );
+    assert!(snapshot.public_models_for_scope(&old_scope).is_empty());
     assert!(!snapshot.contains_public_model_for_scope(
         &PublicModelId::new("gpt-5.4").expect("alias"),
         &old_scope
@@ -921,7 +988,7 @@ fn account_model_access_filters_catalog_and_aliases_using_the_whole_frozen_pool(
             .iter()
             .map(PublicModelId::as_str)
             .collect::<Vec<_>>(),
-        vec!["gpt-5.4", "gpt-5.5", "grok-latest"]
+        vec!["gpt-5.4", "gpt-5.5"]
     );
     assert!(
         !snapshot.contains_public_model_for_scope(

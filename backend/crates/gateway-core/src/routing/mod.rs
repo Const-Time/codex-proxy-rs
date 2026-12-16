@@ -103,6 +103,12 @@ impl fmt::Display for UpstreamModelId {
     }
 }
 
+impl std::borrow::Borrow<str> for UpstreamModelId {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
 /// `runtime_settings.config_revision`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ConfigRevision(NonZeroU64);

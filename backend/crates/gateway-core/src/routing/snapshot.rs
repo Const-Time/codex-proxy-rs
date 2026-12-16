@@ -848,30 +848,12 @@ impl RuntimeSnapshot {
         self.revision
     }
 
-    /// 返回目录发现模型与设置映射的并集，仅用于公开模型展示。
+    /// 映射只为当前 Provider 已发现的目标增加公开名称，不能凭配置创建模型。
     #[must_use]
     pub fn public_models_for_provider(&self, provider: &ProviderKind) -> Vec<PublicModelId> {
-        let mut models = BTreeSet::new();
-        if let Some(discovered) = self.provider_models.get(provider) {
-            models.extend(
-                discovered
-                    .keys()
-                    .filter_map(|model| PublicModelId::new(model.as_str().to_owned()).ok()),
-            );
-        }
-        models.extend(
-            self.values
-                .model_mappings
-                .keys()
-                .filter_map(|model| PublicModelId::new(model.clone()).ok()),
-        );
-        models.extend(
-            self.model_aliases
-                .values()
-                .filter(|alias| &alias.provider == provider)
-                .map(|alias| alias.id.clone()),
-        );
-        models.into_iter().collect()
+        self.public_catalog_entries(provider, self.provider_models.get(provider))
+            .into_keys()
+            .collect()
     }
 
     /// 返回 Provider 已明确声明画像的公开模型；没有画像时不猜测 Provider 语义。
@@ -880,24 +862,37 @@ impl RuntimeSnapshot {
         &self,
         provider: &ProviderKind,
     ) -> Vec<super::PublicModelProfile> {
-        let Some(presentations) = self.provider_model_presentations.get(provider) else {
-            return Vec::new();
+        self.public_catalog_entries(provider, self.provider_model_presentations.get(provider))
+            .into_iter()
+            .map(|(model, presentation)| {
+                super::PublicModelProfile::new(model, presentation.clone())
+            })
+            .collect()
+    }
+
+    fn public_catalog_entries<'a, T>(
+        &self,
+        provider: &ProviderKind,
+        catalog: Option<&'a BTreeMap<UpstreamModelId, T>>,
+    ) -> BTreeMap<PublicModelId, &'a T> {
+        let mut entries = BTreeMap::new();
+        let Some(catalog) = catalog else {
+            return entries;
         };
-        let mut profiles = BTreeMap::new();
-        for (model, presentation) in presentations {
-            if let Ok(public_model) = PublicModelId::new(model.as_str().to_owned()) {
-                profiles.insert(public_model, presentation.clone());
+        for (model, entry) in catalog {
+            // 同名映射会覆盖原模型，目标缺失时不能退回原模型或借用它的画像。
+            if !self.values.model_mappings.contains_key(model.as_str())
+                && let Ok(id) = PublicModelId::new(model.as_str())
+            {
+                entries.insert(id, entry);
             }
         }
         for alias in self.values.model_mappings.keys() {
             let target = self.mapped_model(alias);
-            let Some(presentation) = presentations.iter().find_map(|(model, presentation)| {
-                (model.as_str() == target).then_some(presentation)
-            }) else {
-                continue;
-            };
-            if let Ok(public_model) = PublicModelId::new(alias.clone()) {
-                profiles.insert(public_model, presentation.clone());
+            if let Some(entry) = catalog.get(target.as_str())
+                && let Ok(id) = PublicModelId::new(alias)
+            {
+                entries.insert(id, entry);
             }
         }
         for alias in self
@@ -905,14 +900,11 @@ impl RuntimeSnapshot {
             .values()
             .filter(|alias| &alias.provider == provider)
         {
-            if let Some(presentation) = presentations.get(&alias.target) {
-                profiles.insert(alias.id.clone(), presentation.clone());
+            if let Some(entry) = catalog.get(&alias.target) {
+                entries.insert(alias.id.clone(), entry);
             }
         }
-        profiles
-            .into_iter()
-            .map(|(model, presentation)| super::PublicModelProfile::new(model, presentation))
-            .collect()
+        entries
     }
 
     #[must_use]
@@ -1033,8 +1025,7 @@ impl RuntimeSnapshot {
         provider: &ProviderKind,
         model: &str,
     ) -> Option<&ModelCapabilities> {
-        let model = UpstreamModelId::from_client_wire(model).ok()?;
-        self.provider_models.get(provider)?.get(&model)
+        self.provider_models.get(provider)?.get(model)
     }
 
     /// 合并冻结账号范围内实际存在 Provider 的公开模型画像。
@@ -1076,7 +1067,7 @@ impl RuntimeSnapshot {
         }
         let upstream_model = self.mapped_model(public_model.as_str());
         match self.provider_models.get(provider) {
-            Some(models) => models.keys().any(|model| model.as_str() == upstream_model),
+            Some(models) => models.contains_key(upstream_model.as_str()),
             None => !self.known_provider_catalogs.contains(provider),
         }
     }
@@ -1087,10 +1078,10 @@ impl RuntimeSnapshot {
         public_model: &PublicModelId,
         scope: &FrozenAccountScope,
     ) -> bool {
-        scope.provider_kinds().iter().any(|provider| {
-            self.contains_public_model_for_provider(public_model, provider)
-                && self.catalog_model_allowed_for_scope(provider, public_model, scope)
-        })
+        scope
+            .provider_kinds()
+            .iter()
+            .any(|provider| self.catalog_model_allowed_for_scope(provider, public_model, scope))
     }
 
     pub(crate) fn catalog_model_allowed_for_scope(
@@ -1106,9 +1097,11 @@ impl RuntimeSnapshot {
             return false;
         }
         let upstream_model = self.mapped_model(public_model.as_str());
-        if let Some(group) = self.model_capabilities(provider, &upstream_model)
-            && !group.reasoning_variants.is_empty()
-        {
+        // 未知目录可在执行时透传，但不能证明列表或详情中的模型可用。
+        let Some(group) = self.model_capabilities(provider, &upstream_model) else {
+            return false;
+        };
+        if !group.reasoning_variants.is_empty() {
             return group.reasoning_variants.values().any(|variant| {
                 variant.accounts.iter().any(|account| {
                     scope

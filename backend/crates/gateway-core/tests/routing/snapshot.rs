@@ -198,6 +198,11 @@ fn known_empty_catalog_should_report_model_not_found() {
         Arc::new(providers),
     );
     let snapshot = block_on(compiler.compile()).expect("compile empty catalog");
+    assert!(
+        snapshot
+            .public_models_for_provider(&ProviderKind::new("alpha").unwrap())
+            .is_empty()
+    );
     let error = snapshot
         .plan(
             &PublicModelId::new("public-model").expect("model"),
