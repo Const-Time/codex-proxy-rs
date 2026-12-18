@@ -937,6 +937,7 @@ fn usage_record_with_account(
         first_text_ms: None,
         first_token_ms: None,
         provider_processing_ms: None,
+        upstream_timings: Default::default(),
         latency_ms: None,
         admission_decision_ms: None,
         account_selection_wait_ms: None,
@@ -1074,6 +1075,10 @@ async fn usage_route_should_expose_table_facts_without_detail_payload() {
             first_text_ms: Some(19),
             first_token_ms: Some(20),
             provider_processing_ms: Some(21),
+            upstream_timings: gateway_core::event::UpstreamTimings {
+                upstream_model_ttft_ms: serde_json::Number::from_f64(20.25),
+                ..Default::default()
+            },
             latency_ms: Some(31),
             admission_decision_ms: Some(1),
             account_selection_wait_ms: Some(2),
@@ -1273,6 +1278,7 @@ async fn usage_route_should_expose_table_facts_without_detail_payload() {
                 "firstTextMs": 19,
                 "firstTokenMs": 20,
                 "openaiProcessingMs": 21,
+                "upstreamModelTtftMs": 20.25,
             },
             "firstTokenLatencyMs": 20,
             "latencyMs": 31,

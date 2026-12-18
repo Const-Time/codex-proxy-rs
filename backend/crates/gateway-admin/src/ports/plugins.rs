@@ -58,6 +58,12 @@ pub trait PluginStore: Send + Sync {
 }
 #[async_trait]
 pub trait PluginProcess: Send + Sync {
+    fn failure(&self) -> Option<crate::model::plugins::PluginFailure> {
+        None
+    }
+    fn failure_uptime(&self) -> Option<std::time::Duration> {
+        None
+    }
     fn runtime_load(&self) -> Option<PluginRuntimeLoad> {
         None
     }
@@ -263,6 +269,9 @@ pub trait PluginRuntime: Send + Sync {
 }
 #[async_trait]
 pub trait PluginService: Send + Sync {
+    async fn restart(&self, _id: &str, _revision: u64) -> Result<PluginView> {
+        Err(AdminError::unavailable("插件重启不可用"))
+    }
     async fn check_update(&self, _id: &str, _revision: u64) -> Result<Option<PluginOnlineRelease>> {
         Err(AdminError::unavailable("在线更新不可用"))
     }

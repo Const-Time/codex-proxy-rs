@@ -216,6 +216,8 @@ impl SystemUpdateConfig {
 /// gateway-admin 消费的真实进程/文件系统操作实现。
 #[derive(Clone)]
 pub struct ProcessSystemOperations {
+    pub(crate) log_metrics:
+        Arc<dyn Fn() -> Vec<gateway_admin::model::system::FileLogMetrics> + Send + Sync>,
     cancellation: CancellationToken,
     events: Arc<UpdateEvents>,
     config: Arc<SystemUpdateConfig>,
@@ -233,6 +235,7 @@ impl ProcessSystemOperations {
         Self {
             cancellation,
             events: Arc::new(UpdateEvents::default()),
+            log_metrics: Arc::new(Vec::new),
             config: Arc::new(config),
             operation_lock: Arc::new(AsyncMutex::new(())),
             release_cache: Arc::new(ReleaseCache::default()),
@@ -439,6 +442,9 @@ impl ProcessSystemOperations {
 
 #[async_trait]
 impl SystemOperations for ProcessSystemOperations {
+    fn file_log_metrics(&self) -> Vec<gateway_admin::model::system::FileLogMetrics> {
+        (self.log_metrics)()
+    }
     async fn version(&self) -> Result<SystemVersion, OperationError> {
         let detail = self.release_cache.local(&self.config).await;
         Ok(SystemVersion {

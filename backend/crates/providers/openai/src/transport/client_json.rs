@@ -1,4 +1,4 @@
-//! Codex 非流式 JSON 上游透明传输。
+//! Codex 独立端点 JSON 与 Images SSE 上游透明传输。
 
 use std::time::Instant;
 
@@ -25,6 +25,7 @@ impl CodexBackendClient {
         endpoint_path: &'static str,
         body: Bytes,
         image_turn_id: Option<&str>,
+        stream: bool,
         context: CodexRequestContext<'_>,
     ) -> CodexClientResult<CodexBackendJsonResponse> {
         let profile = self.profile.snapshot();
@@ -37,11 +38,12 @@ impl CodexBackendClient {
             context.turn_metadata,
         );
 
+        let transport = if stream { "http_sse" } else { "http_json" };
         let trace = context
             .trace
             .cloned()
             .unwrap_or_default()
-            .exchange("http_json");
+            .exchange(transport);
         trace.headers(
             "upstream.request.headers",
             serde_json::json!({
@@ -54,7 +56,7 @@ impl CodexBackendClient {
         trace.capture("upstream.request.body", &body);
         super::request_profile::record_request_profile(
             &trace,
-            "http_json",
+            transport,
             "identity",
             self.outbound_proxy.as_ref(),
             headers
@@ -126,8 +128,22 @@ impl CodexBackendClient {
             });
         }
 
-        let body = response.bytes().await.map_err(CodexClientError::HttpJson)?;
-        trace.capture("upstream.response.body", &body);
+        let body = if stream
+            && response
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| {
+                    v.split(';')
+                        .next()
+                        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
+                }) {
+            super::EndpointBody::Sse(super::client_sse::raw_http_stream(response, trace))
+        } else {
+            let bytes = response.bytes().await.map_err(CodexClientError::HttpJson)?;
+            trace.capture("upstream.response.body", &bytes);
+            super::EndpointBody::Json(bytes)
+        };
         Ok(CodexBackendJsonResponse {
             body,
             set_cookie_headers,

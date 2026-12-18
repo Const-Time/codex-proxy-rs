@@ -10,6 +10,7 @@ pub(crate) fn admin_account_record(
         quota_usage_limits: summary.quota_usage_limits,
         auto_use_quota_credits: summary.auto_use_quota_credits,
         outbound_proxy: summary.outbound_proxy,
+        outbound_proxy_summary: None,
         id: summary.id,
         provider_kind: ProviderKind::new(summary.provider_kind).map_err(|_| {
             AdminStoreError::new(

@@ -228,11 +228,17 @@ async fn group_cost_rollups_preserve_raw_semantics_and_repair_late_changes_after
     let worker = PgUsageRollupRepository::new(db.pool.clone());
     while worker.refresh_batch(chrono::Utc::now()).await.unwrap() > 0 {}
     assert_costs_equal_raw(&db.pool).await;
-    let after: Vec<serde_json::Value> =
+    let mut after: Vec<serde_json::Value> =
         sqlx::query_scalar("select to_jsonb(mr) from model_requests mr order by id")
             .fetch_all(&db.pool)
             .await
             .unwrap();
+    for row in &mut after {
+        assert_eq!(
+            row.as_object_mut().unwrap().remove("upstream_timings_json"),
+            Some(serde_json::Value::Null)
+        );
+    }
     assert_eq!(before, after);
     // Missing pricing arrives after the stable hour was already projected.
     sqlx::query("update model_requests set cost_amount=7,cost_currency='USD',cost_source='provider_reported' where id='late'").execute(&db.pool).await.unwrap();

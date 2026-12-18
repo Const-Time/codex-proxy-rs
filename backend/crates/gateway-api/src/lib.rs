@@ -255,6 +255,7 @@ pub fn initialize(
         lifecycle,
     );
     let router = router
+        .layer(axum::middleware::from_fn(ingress_dump::record_ingress))
         .layer(PropagateRequestIdLayer::new(request_id_header.clone()))
         .layer(trace_layer)
         .layer(SetRequestIdLayer::new(request_id_header, MakeRequestUuid));
@@ -333,4 +334,5 @@ fn validate_origin(raw: &str) -> Result<String, ApiConfigError> {
     Ok(origin)
 }
 
+mod ingress_dump;
 mod request_context;

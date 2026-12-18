@@ -563,6 +563,25 @@ pub(super) async fn handle_control(
                 .and_then(|control| control.interrupt(&response_id));
             match result {
                 Ok(()) => return Some(ForwardOutcome::Continue),
+                Err(
+                    gateway_core::engine::response_control::ResponseInterruptError::Unsupported,
+                ) => {
+                    let failed = serde_json::json!({"type":"response.interrupt.failed","response_id":response_id});
+                    return Some(
+                        if connection
+                            .send_text(
+                                failed.to_string(),
+                                WriteContext::request(request_id, FramePhase::Error),
+                            )
+                            .await
+                            .is_ok()
+                        {
+                            ForwardOutcome::Continue
+                        } else {
+                            ForwardOutcome::Disconnect
+                        },
+                    );
+                }
                 Err(_) => super::super::RequestDecodeError::InvalidValue {
                     field: "response_id".to_owned(),
                 }

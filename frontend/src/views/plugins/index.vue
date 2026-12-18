@@ -10,6 +10,7 @@ import {
   getPlugins,
   installPluginUpdate,
   removePluginArtifact,
+  restartPlugin,
   savePlugin,
   uninstallPlugin,
   uploadPlugin,
@@ -66,7 +67,7 @@ const filteredArtifacts = computed(() => artifacts.value.filter(item =>
 const statusLabels: Record<string, string> = {
   ready: '运行中',
   disabled: '已停用',
-  failed: '启动失败',
+  failed: '运行异常',
 }
 
 const confirmUpdate = shallowRef(false)
@@ -105,6 +106,18 @@ watch(() => [selected.value?.plugin.id, selected.value?.plugin.revision], () => 
   inferenceKey.value = ''
   keyError.value = ''
 }, { flush: 'sync' })
+
+// Stop polling once the instance stabilizes or automatic recovery pauses.
+watch(() => instances.value.some(item => item.failure && !item.autoRestartPaused), (pending, _, cleanup) => {
+  if (!pending)
+    return
+  const timer = window.setInterval(async () => {
+    if (busy.value || document.hidden || editOpen.value || managementOpen.value)
+      return
+    await refresh()
+  }, 5000)
+  cleanup(() => window.clearInterval(timer))
+})
 
 async function refresh() {
   refreshing.value = true
@@ -267,6 +280,25 @@ async function save(enabled: boolean) {
   }
 }
 
+async function restart(item: PluginInstance) {
+  if (busy.value)
+    return
+  mutating.value = true
+  failure.value = ''
+  try {
+    const updated = await restartPlugin(item)
+    instances.value = instances.value.map(entry => entry.id === updated.id ? updated : entry)
+    notices.value[item.id] = updated.status === 'ready' ? '插件已重新启动' : ''
+  }
+  catch (error) {
+    failure.value = errorMessage(error, '重启插件失败')
+    await refresh()
+  }
+  finally {
+    mutating.value = false
+  }
+}
+
 async function disable(item: PluginInstance) {
   if (mutating.value)
     return
@@ -396,6 +428,13 @@ onMounted(() => void refresh())
             <p class="mt-1 mb-0 text-cp-xs break-all text-cp-text-secondary">
               {{ item.artifact.pluginId }} · {{ item.artifact.version }}
             </p>
+            <p v-if="item.failure" class="mt-2 mb-0 text-cp-xs break-words" :class="item.status === 'ready' ? 'text-cp-text-secondary' : 'text-cp-error'">
+              <span v-if="item.status === 'ready'">上次异常 · </span>
+              {{ item.failure.message }}（{{ item.failure.code }}）
+              <span v-if="item.consecutiveFailures"> · 连续失败 {{ item.consecutiveFailures }} 次</span>
+              <span v-if="item.autoRestartPaused"> · 已暂停自动重启，请检查配置后手动重启</span>
+              <span v-else-if="item.status === 'failed'"> · 等待自动重启</span>
+            </p>
           </div>
           <div class="flex flex-wrap items-center gap-2">
             <BaseButton
@@ -406,6 +445,9 @@ onMounted(() => void refresh())
               @click="failure = ''; selected = { plugin: item, page }"
             >
               {{ page.title }}
+            </BaseButton>
+            <BaseButton v-if="item.enabled && item.status === 'failed'" size="sm" :disabled="busy" @click="restart(item)">
+              重新启动
             </BaseButton>
             <BaseButton size="sm" variant="secondary" :disabled="busy" @click="openEditor(item)">
               配置

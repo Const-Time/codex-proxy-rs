@@ -24,6 +24,7 @@ use thiserror::Error;
 use super::protocol::responses::{
     ResponseEventSignals, ResponsesSseFailure, response_event_signals,
 };
+use super::protocol::timing::{ModelTimingTracker, ResponseTimingMetrics};
 use super::usage::{
     OpenAiBillingUsage, WebSearchPricing, normalize_service_tier, web_search_pricing,
 };
@@ -53,6 +54,8 @@ pub struct CodexCanonicalDecoder {
     reported_model: Option<String>,
     web_search_pricing: Option<WebSearchPricing>,
     timing_signals: ResponseEventSignals,
+    model_timing: ModelTimingTracker,
+    upstream_timing_metrics: ResponseTimingMetrics,
     raw_sse_passthrough: bool,
     response_chains: bool,
     last_response_boundary: Option<ResponseMeta>,
@@ -165,6 +168,8 @@ impl CodexCanonicalDecoder {
             web_search_pricing: None,
             pricing: None,
             timing_signals: ResponseEventSignals::default(),
+            model_timing: ModelTimingTracker::default(),
+            upstream_timing_metrics: ResponseTimingMetrics::default(),
             raw_sse_passthrough: false,
             response_chains: false,
             last_response_boundary: None,
@@ -257,6 +262,10 @@ impl CodexCanonicalDecoder {
     #[must_use]
     pub fn take_timing_signals(&mut self) -> ResponseEventSignals {
         std::mem::take(&mut self.timing_signals)
+    }
+
+    pub(crate) fn upstream_timing_metrics(&self) -> ResponseTimingMetrics {
+        self.upstream_timing_metrics
     }
 
     /// 返回本 attempt 的上游响应回显档位，仅供诊断，不作为本地计费依据。
@@ -363,6 +372,27 @@ impl CodexCanonicalDecoder {
             self.response_service_tier = None;
             self.response_model = ResponseModelObservation::default();
             self.reported_model = None;
+            self.model_timing = ModelTimingTracker::default();
+            self.upstream_timing_metrics = ResponseTimingMetrics::default();
+        }
+        if event_type == Some("response.created") {
+            self.model_timing.created();
+        }
+        if event_type == Some("responsesapi.websocket_timing") && self.started && !self.completed {
+            // 无 ID 的官方计时帧仅属于当前已开始的响应，复用连接的尾帧不能跨边界归属
+            let response_ids = [
+                value.get("response_id"),
+                value.pointer("/response/id"),
+                value.pointer("/timing_metrics/response_id"),
+            ];
+            if response_ids.into_iter().flatten().all(|id| {
+                id.as_str()
+                    .is_some_and(|id| Some(id) == self.response_id.as_deref())
+            }) {
+                self.model_timing.observe(&value["timing_metrics"]);
+                self.upstream_timing_metrics
+                    .merge(ResponseTimingMetrics::from_event(&value));
+            }
         }
         self.observe_response_service_tier(&value);
         self.response_model.observe(event_type, &value);
@@ -942,6 +972,10 @@ impl CodexCanonicalDecoder {
         if !self.started || self.response_id.as_deref() != Some(response_id.as_str()) {
             self.completed = true;
             return Ok(());
+        }
+        if event_type == "response.completed" {
+            self.model_timing
+                .complete(&mut self.upstream_timing_metrics);
         }
         if let Some(items) = response.get("output").and_then(Value::as_array) {
             for (output_index, item) in items.iter().enumerate() {

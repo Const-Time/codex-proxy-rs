@@ -15,6 +15,7 @@ pub mod location;
 pub mod profile;
 pub mod profile_avatar;
 pub mod profile_statistics;
+mod projection;
 pub mod protocol;
 pub mod request;
 pub mod request_profile;
@@ -39,7 +40,7 @@ pub use self::{
         CodexAccountSelectionTelemetry, CodexBackendClient, CodexBackendJsonResponse,
         CodexBackendSseStream, CodexBackendStreamingResponse, CodexBackendTransport,
         CodexClientError, CodexClientResult, CodexRateLimitUpdates, CodexRequestContext,
-        CodexResponseMetadataUpdates, CodexTransportDecision, CodexTransportMetrics,
+        CodexResponseMetadataUpdates, CodexTransportDecision, CodexTransportMetrics, EndpointBody,
         build_reqwest_client,
     },
     diagnostics::{CodexUpstreamDiagnostics, CodexUpstreamSendPhase},

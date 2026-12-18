@@ -714,6 +714,7 @@ pub(crate) struct Effects {
     pub(crate) steering: AtomicBool,
     pub(crate) state: Mutex<Option<gateway_core::operation::ProviderSessionState>>,
     pub(crate) raw_response: Mutex<Option<Bytes>>,
+    pub(crate) image_frames: Mutex<Vec<Bytes>>,
     pub(crate) private_reasoning: AtomicBool,
     pub(crate) chat_attempt_error: AtomicBool,
     pub(crate) upstream_http_error: Mutex<Option<ProviderError>>,
@@ -1584,6 +1585,20 @@ impl Effects {
         let meta_response = ResponseMeta::for_provider_endpoint(context.request_id().as_str());
         let started = ProviderEvent::canonical(GatewayEvent::Started(meta_response.clone()));
         let completed = ProviderEvent::canonical(GatewayEvent::Completed(meta_response));
+        let frames = std::mem::take(&mut *self.image_frames.lock().unwrap());
+        if !frames.is_empty() {
+            let events = [observation, started, cost]
+                .into_iter()
+                .chain(frames.into_iter().map(|frame| {
+                    ProviderEvent::wire(ProtocolWireEvent::raw_sse("openai", frame).unwrap())
+                }))
+                .chain([completed]);
+            return Ok(ProviderStream::new(
+                meta,
+                futures::stream::iter(events.map(Ok)),
+                (),
+            ));
+        }
         let stream = futures::stream::iter([Ok(observation), Ok(started), Ok(cost)])
             .chain(futures::stream::once(async move {
                 if let Some(wait) = wait {

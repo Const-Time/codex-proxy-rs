@@ -126,7 +126,7 @@ WebSocket message 和 frame 不设置网关私有长度上限；协议可接受�
 | `POST` | `/v1/responses` | OpenAI Responses JSON；`stream=true` 返回 SSE，否则返回完整 JSON |
 | `GET` | `/v1/responses` | 通过 HTTP Upgrade 建立 Responses WebSocket |
 | `POST` | `/v1/alpha/search` | Codex standalone web search；JSON 请求与响应正文原样转发 |
-| `POST` | `/v1/images/generations` | 通过 OpenAI Provider 发起图像生成；JSON 请求与响应正文原样转发 |
+| `POST` | `/v1/images/generations` | 通过 OpenAI Provider 发起图像生成，支持原生 JSON 和 SSE 响应 |
 | `POST` | `/v1/images/edits` | 图像编辑支持原生 JSON 和 multipart 上传，后者转换为 Images JSON |
 | `GET` | `/v1/models` | 返回当前 Client Key 账号范围内各 Provider 的可用公开模型并集；有两种响应形态，见下 |
 | `GET` | `/v1/models/{model_id}` | 返回 OpenAI 兼容的单模型详情 |
@@ -140,6 +140,10 @@ Codex 的 review 等子代理请求仍使用 `/v1/responses`，并通过 `x-open
 
 图片生成和编辑可以借用当前授权范围内支持该请求的账号。当原会话账号受图片模型或认证方式限制时，
 图片请求不会迁移 Responses 的根会话或子线程绑定。
+
+`POST /v1/images/generations` 的 JSON 请求指定 `"stream": true` 时，网关按上游实际响应类型交付。
+收到 SSE 时原样转发预览帧和完成帧，不追加 `[DONE]`。预览帧不计费，流式用量取自完成事件。
+图片流中断后网关不会自动重放请求。上游返回 JSON 时仍交付完整 JSON 文档，沿用原有计量方式。
 
 `POST /v1/images/edits` 的 multipart 表单中，`n`、`output_compression`、`partial_images` 和 GIF 编辑的
 `frame_count`、`frame_duration_ms` 按 JSON 数字转发。无法解析为数字时返回 `400 invalid_request`。
@@ -319,8 +323,11 @@ Guardian 子代理只有在同一个 Client Key、同一个已选账号内找到
 - `provider`: `all`、`openai`、`xai`；
 - `groupId`: 分组 ID、`ungrouped`，或省略以不过滤；
 - `status`: `normal`、`quota_exhausted`、`rate_limited`、`disabled`、`error`；
-- `sortBy`: `name`、`email`、`status`、`planType`、`usage`、`lastUsedAt`、`expiresAt`。`name` 按显示名称排序，OAuth 默认名称优先用邮箱前缀，缺失时回退到邮箱、上游账号标识或本地 ID；
+- `sortBy`: `name`、`email`、`status`、`planType`、`usage`、`groups`、`lastUsedAt`、`expiresAt`。`name` 按显示名称排序，OAuth 默认名称优先用邮箱前缀，缺失时回退到邮箱、上游账号标识或本地 ID；
 - `sortDirection`: `asc`、`desc`。
+
+`sortBy=groups` 先将账号所属的分组名转为小写并排序，再按这组名称比较账号。升序时未分组的账号在前，降序时在后，同名按账号 ID 排序。
+列表中的 `outboundProxySummary` 提供已绑定代理的名称和检测结果，`outboundProxyEndpoint` 提供端点，均不含代理凭据。账号页的「代理」列默认隐藏，可在列设置中开启。
 
 可选参数 `view` 控制分页后加载的统计数据。三个视图使用相同的权限、筛选、排序、分页和状态汇总规则。
 
@@ -971,6 +978,8 @@ errorCode, errorMessage, startedAt, completedAt, expiresAt, createdAt, updatedAt
 
 `accountSearch` 匹配请求或运维事件保存的账号名称、邮箱中的字面片段，区分大小写。`errorOrigin` 可选 `upstream`、`proxy`、`connection`、`unknown`。
 
+使用记录详情的 `latencyDetails` 可包含上游报告的模型首字耗时 `upstreamModelTtftMs`、首个可见输出前的推理耗时 `upstreamPreVisibleInferenceMs`、模型生成耗时 `upstreamModelGenerationMs`、引擎耗时 `upstreamEngineMs` 和 API 开销 `upstreamApiOverheadMs`。单位为毫秒，保留小数。历史记录和上游缺失的指标不补零。
+
 `/api/admin/usage/insights/overview` 可选 `card=health|performance|cost`，不传时保留完整响应。
 指定卡片只返回 `granularity` 和对应的 `health`、`performance` 或 `cost` 对象。
 性能卡支持 `metric=total|firstToken|throughput|scheduling|concurrency`（默认 total）；其他卡片不接受 metric。
@@ -1067,6 +1076,7 @@ CLIProxyAPI 的 Codex 额度子集默认接受网关客户端 API 密钥（`Auth
 
 | 方法 | 路由 | 主要 query/body | 说明 |
 | --- | --- | --- | --- |
+| `GET` | `/api/admin/system/logging` | 无 | 管理员查看当前进程文件日志队列、拒绝数、轮转和同步耗时 |
 | `GET` | `/api/admin/system/version` | 无 | 当前构建、部署模式和可用更新 |
 | `GET` | `/api/admin/system/update/detail` | `refresh=true|false` | 读取或强制刷新 Release 详情 |
 | `GET` | `/api/admin/system/update/events` | 无 | SSE 更新事件流 |
@@ -1119,7 +1129,11 @@ CLIProxyAPI 的 Codex 额度子集默认接受网关客户端 API 密钥（`Auth
 
 ## 传输恢复与活动响应控制
 
+- OpenAI WS 暂时性故障耗尽重试预算后切换到 HTTP。冷却至少 5 分钟，若上游要求更长的重试间隔则按其要求等待。冷却后仅新请求重新尝试 WS，期间的 HTTP 流量不会延长冷却。明确不支持 WS 的端点沿用原有的空闲回收策略。
+- Codex OAuth 的 HTTP 和 WS 请求均在发送前移除上游不支持的 `prompt_cache_breakpoint`，保留客户端历史和 API Key 请求中的原始字段。
+
 - Responses WS 支持 `{"type":"response.interrupt","response_id":"当前响应 ID","mode":"discard_partial_items"}`。
+  官方 API Key 端点 `api.openai.com/v1/responses` 不支持此中断。网关对匹配的活动响应返回 `response.interrupt.failed`，保持当前生成和连接。
   只允许中断当前执行的活动上游 WS 响应。中断不创建新执行、不重放请求。后续 `response.create` 继续串行，断连仍走正常取消与结算。
   在同一连接成功写出 `response.completed` 后、下一轮请求或后继响应开始前，如果中断目标正是刚完成的响应，网关直接忽略该指令。即使结算仍在进行，网关也不会向上游发送中断或向客户端追加错误帧。
   ID 不匹配、模式无效或其他没有可中断目标的情况仍返回 400。目标无效时错误字段为 `response_id`。
@@ -1156,6 +1170,7 @@ CLIProxyAPI 的 Codex 额度子集默认接受网关客户端 API 密钥（`Auth
 | --- | --- | --- |
 | GET / POST | `/api/admin/plugins` | 列表 / 创建实例 |
 | POST | `/api/admin/plugins/update` | `id` 加实例配置 |
+| POST | `/api/admin/plugins/restart` | `id, revision`，仅重启已启用的故障实例，保留配置版本与状态 |
 | POST | `/api/admin/plugins/uninstall` | `id, revision`，可直接卸载启用或失败实例；撤销调用并删除私有状态 |
 | GET / POST | `/api/admin/plugins/artifacts` | 制品列表 / 原始 gzip 正文，最多 32 MiB |
 | POST | `/api/admin/plugins/artifacts/remove` | `sha256`，只能删除没有实例引用的制品 |

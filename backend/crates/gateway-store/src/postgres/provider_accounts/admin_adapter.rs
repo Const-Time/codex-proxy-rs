@@ -604,17 +604,19 @@ impl AccountStore for PgAdminAccountStore {
         let item_ids = page
             .accounts
             .iter()
-            .map(|account| account.id.clone())
+            .map(|account| account.summary.id.clone())
             .collect::<Vec<_>>();
         let mut groups_by_account = self.account_groups_by_account(&item_ids).await?;
         let items = page
             .accounts
             .into_iter()
-            .map(|summary| {
+            .map(|row| {
+                let summary = row.summary;
                 let account_id = summary.id.clone();
                 let (projection, model_cooldowns) =
                     super::runtime::account_directory_projection(&summary, now.into(), &runtime);
                 let mut account = admin_account_record(summary)?;
+                account.outbound_proxy_summary = row.outbound_proxy_summary;
                 account.groups = groups_by_account.remove(&account_id).unwrap_or_default();
                 Ok(AccountPageItem {
                     model_cooldowns,

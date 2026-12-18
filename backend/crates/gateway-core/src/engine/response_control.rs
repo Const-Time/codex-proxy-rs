@@ -7,10 +7,18 @@ use std::sync::{Arc, Mutex, Weak};
 
 use crate::lifecycle::CancellationToken;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InFlightInterruptPolicy {
+    #[default]
+    Forward,
+    Reject,
+}
+
 /// 单次根执行的控制入口；重试不继承已结束响应的控制目标。
 #[derive(Clone, Default)]
 pub struct ResponseControl {
     active: Arc<Mutex<Weak<InterruptTarget>>>,
+    interrupt_policy: InFlightInterruptPolicy,
     connection_cancellation: Option<CancellationToken>,
 }
 
@@ -21,6 +29,7 @@ impl fmt::Debug for ResponseControl {
 }
 
 struct InterruptTarget {
+    policy: InFlightInterruptPolicy,
     response_id: String,
     requested: CancellationToken,
     steering: Option<Mutex<mpsc::Sender<Value>>>,
@@ -32,6 +41,7 @@ pub struct ActiveResponseInterrupt(Arc<InterruptTarget>);
 /// 控制帧不能作用于当前执行时的稳定原因，不携带其他响应身份。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResponseInterruptError {
+    Unsupported,
     Unavailable,
     ResponseMismatch,
 }
@@ -45,6 +55,13 @@ pub enum ResponseSteerError {
 }
 
 impl ResponseControl {
+    /// Only this attempt's active response inherits the endpoint policy.
+    #[must_use]
+    pub fn with_interrupt_policy(mut self, policy: InFlightInterruptPolicy) -> Self {
+        self.interrupt_policy = policy;
+        self
+    }
+
     #[must_use]
     pub fn with_connection_cancellation(mut self, cancellation: CancellationToken) -> Self {
         self.connection_cancellation = Some(cancellation);
@@ -81,6 +98,7 @@ impl ResponseControl {
             return None;
         }
         let target = Arc::new(InterruptTarget {
+            policy: self.interrupt_policy,
             response_id,
             requested: CancellationToken::new(),
             steering: steering.map(Mutex::new),
@@ -127,6 +145,9 @@ impl ResponseControl {
             .ok_or(ResponseInterruptError::Unavailable)?;
         if target.response_id != response_id {
             return Err(ResponseInterruptError::ResponseMismatch);
+        }
+        if target.policy == InFlightInterruptPolicy::Reject {
+            return Err(ResponseInterruptError::Unsupported);
         }
         target.requested.cancel();
         Ok(())

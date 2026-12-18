@@ -828,6 +828,7 @@ impl ResponseObservation {
         self.timings.first_text_ms = None;
         self.timings.first_token_ms = None;
         self.timings.provider_processing_ms = None;
+        self.timings.upstream_timings = Default::default();
     }
 
     pub(super) fn observe_response(&mut self, observation: &ProviderResponseObservation) {
@@ -852,6 +853,10 @@ impl ResponseObservation {
         }
         if let Some(value) = observed.first_token_ms {
             self.timings.first_token_ms = Some(value);
+        }
+        let upstream = crate::event::UpstreamTimings::from(observed);
+        if upstream != Default::default() {
+            self.timings.upstream_timings = upstream;
         }
         if let Some(value) = observed.provider_processing_ms {
             self.timings.provider_processing_ms = Some(value);

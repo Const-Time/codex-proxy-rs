@@ -530,6 +530,7 @@ mod provider {
         AccountPageItem {
             model_cooldowns: Default::default(),
             account: AccountRecord {
+                outbound_proxy_summary: None,
                 dispatch_hours: Default::default(),
                 quota_usage_limits: Default::default(),
                 auto_use_quota_credits: false,

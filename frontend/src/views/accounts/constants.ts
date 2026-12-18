@@ -40,7 +40,8 @@ export const accountColumns = defineTableColumns<AccountRow>([
   { key: 'status', label: '状态', kind: 'status', align: 'left', sortable: true },
   { key: 'planType', label: '套餐', kind: 'status', sortable: true },
   { key: 'usage', label: '用量', kind: 'custom', size: '2xl', sortable: true },
-  { key: 'groups', label: '账号分组', kind: 'status' },
+  { key: 'groups', label: '账号分组', kind: 'status', sortable: true },
+  { key: 'outboundProxy', label: '代理', kind: 'custom', size: 'sm', align: 'center', defaultHidden: true },
   {
     key: 'lastUsedAt',
     label: '最后使用',

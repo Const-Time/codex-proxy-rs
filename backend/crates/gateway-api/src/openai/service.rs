@@ -333,15 +333,15 @@ impl OpenAiService {
                 "OpenAI provider identifier is invalid",
             )
         })?;
+        let mut metadata = provider_endpoint_metadata(client_ip, user_agent, endpoint);
+        if super::middleware::raw::image_stream(&operation) {
+            metadata.stream = true;
+            metadata.transport = ClientTransport::HttpSse;
+        }
         let execution = Arc::clone(&self.execution);
         super::execution::start(async move {
             execution
-                .start_prepared_provider_endpoint(
-                    prepared,
-                    provider,
-                    operation,
-                    provider_endpoint_metadata(client_ip, user_agent, endpoint),
-                )
+                .start_prepared_provider_endpoint(prepared, provider, operation, metadata)
                 .await
         })
         .await
@@ -361,6 +361,11 @@ impl OpenAiService {
                 "OpenAI provider identifier is invalid",
             )
         })?;
+        let mut metadata = provider_endpoint_metadata(client_ip, user_agent, endpoint);
+        if super::middleware::raw::image_stream(&operation) {
+            metadata.stream = true;
+            metadata.transport = ClientTransport::HttpSse;
+        }
         let execution = Arc::clone(&self.execution);
         super::execution::start(async move {
             execution
@@ -368,7 +373,7 @@ impl OpenAiService {
                     client,
                     provider,
                     operation,
-                    metadata: provider_endpoint_metadata(client_ip, user_agent, endpoint),
+                    metadata,
                 })
                 .await
         })

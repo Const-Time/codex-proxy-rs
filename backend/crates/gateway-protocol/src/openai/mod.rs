@@ -24,3 +24,13 @@ pub use codex::{
 pub use headers::{is_transport_managed_request_header, parse_retry_after_seconds};
 /// Public identifier used by the native Responses gateway.
 pub const OPENAI_PROTOCOL: &str = "openai";
+
+/// 只读取原生图像生成的流式开关，其他字段和校验仍交给上游
+#[must_use]
+pub fn image_generation_stream(body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Options {
+        stream: bool,
+    }
+    serde_json::from_slice::<Options>(body).is_ok_and(|options| options.stream)
+}

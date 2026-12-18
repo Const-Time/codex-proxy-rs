@@ -18,6 +18,7 @@ struct Output {
     streaming: bool,
     raw_error: bool,
     raw_json: bool,
+    images: bool,
     websocket: bool,
     status: u16,
     original_response_id: Option<String>,
@@ -39,6 +40,7 @@ pub(super) fn decode(
         body: Some(body),
         pending: VecDeque::new(),
         streaming: format.streaming() && (200..300).contains(&status),
+        images: format.images(),
         raw_json: format.raw_json() || protocol != "openai",
         websocket: format.websocket(),
         status,
@@ -115,7 +117,7 @@ impl Output {
             let transformed = frame.transformed();
             let (payload, framing, terminal, envelope) = frame.into_parts();
             bytes = bytes.saturating_add(payload.len());
-            if bytes > MAX_BYTES {
+            if bytes > super::super::stream_batch_limit(self.images) {
                 return Err(MiddlewareError::InvalidState);
             }
             let boundary = envelope.is_some() || !transformed;
@@ -173,7 +175,19 @@ impl Output {
             } else if payload.is_empty() {
                 None
             } else {
-                let projected = if self.websocket {
+                let projected = if self.images {
+                    let wire = match framing {
+                        MiddlewareFraming::SseEvent => {
+                            ProtocolWireEvent::raw_sse("openai", payload)
+                        }
+                        MiddlewareFraming::JsonDocument => {
+                            ProtocolWireEvent::raw_json("openai", payload)
+                        }
+                        _ => return Err(MiddlewareError::InvalidState),
+                    }
+                    .map_err(|_| MiddlewareError::InvalidState)?;
+                    (wire, false)
+                } else if self.websocket {
                     if framing != MiddlewareFraming::JsonDocument {
                         return Err(MiddlewareError::InvalidState);
                     }
@@ -211,7 +225,7 @@ impl Output {
                 );
             }
             if terminal {
-                if self.protocol != "openai" {
+                if self.protocol != "openai" || self.images {
                     // The source holds the provider's terminal canonical event and receipts.
                     let completed = facts
                         .iter()

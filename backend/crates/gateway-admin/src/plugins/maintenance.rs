@@ -60,6 +60,8 @@ impl DaemonTask for Maintenance {
             let mut publication = publications.next().await.expect("initial Core publication");
             context.succeeded();
             let mut active = BTreeMap::<String, MaintenanceJob>::new();
+            let mut recovery = tokio::time::interval_at(tokio::time::Instant::now() + RETRY, RETRY);
+            recovery.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut dirty = true;
             loop {
                 if cancellation.is_cancelled() || self.manager.stopping.is_cancelled() {
@@ -149,6 +151,9 @@ impl DaemonTask for Maintenance {
                         dirty = next.revision() != publication.revision();
                         publication = next;
                     },
+                    _ = recovery.tick() => {
+                        self.manager.recover_failed().await;
+                    }
                     () = self.manager.maintenance_changed.notified() => { dirty = true; },
                     () = tokio::time::sleep(INTERVAL) => {},
                 }

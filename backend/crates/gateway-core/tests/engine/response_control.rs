@@ -87,3 +87,27 @@ fn steering_is_bounded_owned_and_releases_with_the_native_response() {
     let (_next, mut commands) = control.activate_with_steering("b".into()).unwrap();
     assert!(commands.try_recv().is_err());
 }
+
+#[test]
+fn unsupported_interrupt_preserves_active_response_and_does_not_affect_retry() {
+    use gateway_core::engine::response_control::{
+        InFlightInterruptPolicy, ResponseControl, ResponseInterruptError,
+    };
+    let control = ResponseControl::default();
+    let active = control
+        .clone()
+        .with_interrupt_policy(InFlightInterruptPolicy::Reject)
+        .activate("first".into())
+        .unwrap();
+    assert_eq!(
+        control.interrupt("first"),
+        Err(ResponseInterruptError::Unsupported)
+    );
+    assert_eq!(
+        control.interrupt("other"),
+        Err(ResponseInterruptError::ResponseMismatch)
+    );
+    drop(active);
+    let _second = control.activate("next".into()).unwrap();
+    assert_eq!(control.interrupt("next"), Ok(()));
+}

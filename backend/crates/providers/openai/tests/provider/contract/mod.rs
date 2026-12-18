@@ -3,6 +3,7 @@ mod chat_affinity;
 mod chat_tools;
 mod cookies;
 mod fast_mode;
+mod images;
 mod messages;
 mod precommit;
 mod reasoning_effort;
@@ -3188,6 +3189,31 @@ async fn repeated_websocket_failures_exhaust_budget_then_use_http_and_report_htt
                 )
             ));
         }
+    }
+    // 持续请求只刷新空闲时间，不能推迟临时降级的恢复期限
+    tokio::time::pause();
+    for (elapsed, transport, expected) in [
+        (240, AttemptTransport::Default, "http_sse"),
+        (60, AttemptTransport::Fallback, "http_sse"),
+        (0, AttemptTransport::Retry(NonZeroU32::MIN), "http_sse"),
+        (0, AttemptTransport::Default, "websocket"),
+    ] {
+        tokio::time::advance(Duration::from_secs(elapsed)).await;
+        let operation = Operation::Generate(generate_with_persisted_session_context(
+            "acct_websocket_close",
+            "conversation-repeated-close",
+            "repeated-close",
+            "turn",
+        ));
+        let stream = provider
+            .execute(
+                planned_request("openai", operation),
+                context("req_retry_after_cooldown", CancellationToken::new())
+                    .with_transport(transport),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream.metadata().transport().as_str(), expected);
     }
     server.await.expect("server");
 }
@@ -9566,6 +9592,16 @@ async fn spend_limit_in_stream_terminates_native_continuation() {
 
 mod search_model_access;
 
+fn api_key_operation_with_cache_breakpoint() -> Operation {
+    let payload = json!({
+        "model": "gpt-5.4",
+        "input": [{"type": "message", "role": "user", "content": "hello", "prompt_cache_breakpoint": true}]
+    });
+    Operation::Generate(GenerateRequest::from_protocol_payload(
+        ProtocolPayload::json_object("openai", payload.as_object().unwrap().clone()).unwrap(),
+    ))
+}
+
 #[tokio::test]
 async fn api_key_default_http_uses_own_prefix_plain_json_and_only_own_authentication() {
     for prefix in ["", "/v1", "/custom/v2"] {
@@ -9621,7 +9657,7 @@ async fn api_key_default_http_uses_own_prefix_plain_json_and_only_own_authentica
         ));
         let mut stream = provider
             .execute(
-                planned_request("openai", generate_operation()),
+                planned_request("openai", api_key_operation_with_cache_breakpoint()),
                 context("req_api_http", CancellationToken::new()),
             )
             .await
@@ -9647,6 +9683,7 @@ async fn api_key_default_http_uses_own_prefix_plain_json_and_only_own_authentica
             assert!(!request.headers.contains_key(header), "unexpected {header}");
         }
         let body: Value = serde_json::from_slice(&request.body).expect("ordinary JSON");
+        assert_eq!(body["input"][0]["prompt_cache_breakpoint"], true);
         assert_eq!(body["stream"], true);
         assert_eq!(body["model"], "gpt-5.4");
     }
@@ -9728,12 +9765,13 @@ async fn api_key_websocket_uses_api_path_and_bearer_without_oauth_identity() {
         let frame = websocket.next().await.unwrap().unwrap();
         let payload: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
         assert_eq!(payload["type"], "response.create");
+        assert_eq!(payload["input"][0]["prompt_cache_breakpoint"], true);
         websocket.send(Message::Text(json!({"type":"response.completed","response":{"id":"resp_api_ws","model":"gpt-5.4","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}).to_string().into())).await.unwrap();
     });
     let provider = provider(&store);
     let mut stream = provider
         .execute(
-            planned_request("openai", generate_operation()),
+            planned_request("openai", api_key_operation_with_cache_breakpoint()),
             diagnostic_context("req_api_ws", "acct_provider_contract"),
         )
         .await
@@ -9920,5 +9958,146 @@ async fn unreachable_proxy_dial_blocks_same_endpoint_retries_before_send() {
             );
             assert!(failure.same_account_retry_blocked());
         }
+    }
+}
+
+#[tokio::test]
+async fn codex_http_only_removes_direct_cache_breakpoints() {
+    let body = json!({"model":"gpt-5.4","input":[
+        {"type":"message","role":"user","prompt_cache_breakpoint":true,
+         "content":[{"type":"input_text","text":"hi","prompt_cache_breakpoint":1,
+         "metadata":{"prompt_cache_breakpoint":true}}]},
+        {"type":"function_call_output","output":[{"prompt_cache_breakpoint":1,"text":"x"}]}
+    ]});
+    let request = capture_scoped_http_request(
+        "req_breakpoint",
+        "acct_provider_contract",
+        "acct_provider_contract",
+        body.as_object().unwrap().clone(),
+        Map::new(),
+    )
+    .await;
+    let payload = captured_request_body(&request);
+    let input = &payload["input"];
+    assert!(input[0].get("prompt_cache_breakpoint").is_none());
+    assert!(
+        input[0]["content"][0]
+            .get("prompt_cache_breakpoint")
+            .is_none()
+    );
+    assert!(
+        input[1]["output"][0]
+            .get("prompt_cache_breakpoint")
+            .is_none()
+    );
+    assert_eq!(
+        input[0]["content"][0]["metadata"]["prompt_cache_breakpoint"],
+        true
+    );
+}
+
+#[tokio::test]
+async fn response_model_timings_are_scoped_to_a_single_completed_response() {
+    for (id, repeats) in [
+        ("resp_scope_capture", 1),
+        ("other", 1),
+        ("resp_scope_capture", 2),
+    ] {
+        let store = Arc::new(MemoryAccountStore::default());
+        create_account(&store, "acct_provider_contract").await;
+        let server = MockServer::start().await;
+        let started = json!({"type":"response.created","response":{"id":"resp_scope_capture","model":"gpt-5.4","status":"in_progress"}});
+        let metrics = json!({"type":"responsesapi.websocket_timing","timing_metrics":{
+            "response_id":id,
+            "critical_path":{"scope":"response","coverage":"complete","boundary_type":"actionable_output_item_done",
+                "responses_pre_inference_ms":1.5,"responses_other_ms":2.75,"engine_wall_ms":80,
+                "num_engine_calls":1,"engine_iapi_total_ms":80.75,"sampling_and_stream_total_ms":60.5},
+            "pre_visible_inference":{"version":1,"complete":true,"num_engine_calls":2,
+                "boundary":"first_output_text_or_refusal","engine_service_ttft_ms":11.25,
+                "engine_service_sampling_ms":8.5}
+        }});
+        let frames = format!("data: {metrics}\n\n").repeat(repeats);
+        Mock::given(method("POST"))
+            .and(path("/codex/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                format!("data: {started}\n\n{frames}{CAPTURE_COMPLETED_SSE}"),
+                "text/event-stream",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut stream = provider_with_base_url(&store, server.uri())
+            .execute(
+                planned_request("openai", http_generate_operation()),
+                context("req_times", CancellationToken::new()),
+            )
+            .await
+            .unwrap();
+        let mut last = None;
+        while let Some(event) = stream.next().await {
+            if let Some(observation) = event.unwrap().response_observation() {
+                last = Some(observation.timings());
+            }
+        }
+        let timing = last.unwrap();
+        let unique = id != "other" && repeats == 1;
+        assert_eq!(timing.upstream_model_ttft_ms, unique.then_some(20.25));
+        assert_eq!(timing.upstream_model_generation_ms, unique.then_some(60.5));
+        assert_eq!(
+            timing.upstream_pre_visible_inference_ms,
+            unique.then_some(19.75)
+        );
+        assert_eq!(
+            timing.upstream_api_overhead_ms,
+            (id != "other").then_some(4.25)
+        );
+    }
+}
+
+#[tokio::test]
+async fn websocket_connection_limit_honors_longer_header_without_delaying_current_fallback() {
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_websocket_close").await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_codex_test_websocket(stream).await;
+        ws.next().await.unwrap().unwrap();
+        let frame = json!({"type":"error","status":400,"headers":{"retry-after":"600"},
+            "error":{"code":"websocket_connection_limit_reached","message":"expired"},"retry_after_seconds":99});
+        ws.send(Message::Text(frame.to_string().into()))
+            .await
+            .unwrap();
+    });
+    let provider = provider_with_base_url_and_retry_budget(&store, base_url, 0);
+    let operation =
+        || Operation::Generate(generate_with_session_context("session-limit", None, None));
+    let mut stream = provider
+        .execute(
+            planned_request("openai", operation()),
+            context("req_limit", CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    let failure = loop {
+        if let Err(error) = stream.next().await.unwrap() {
+            break error;
+        }
+    };
+    assert_eq!(failure.retry_after(), None);
+    drop(stream);
+    server.await.unwrap();
+    tokio::time::pause();
+    for (elapsed, expected) in [(301, "http_sse"), (299, "websocket")] {
+        tokio::time::advance(Duration::from_secs(elapsed)).await;
+        let stream = provider
+            .execute(
+                planned_request("openai", operation()),
+                context("req_after_limit", CancellationToken::new()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream.metadata().transport().as_str(), expected);
     }
 }

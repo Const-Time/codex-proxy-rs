@@ -255,6 +255,11 @@ export function usageLatencyDetails(record: UsageCommonRecord) {
     { label: '上游响应头', value: durationValue(latencyDetails?.upstreamHeadersMs) },
     { label: '首个上游事件', value: firstEventMs },
     { label: '上游处理', value: durationValue(latencyDetails?.openaiProcessingMs) },
+    { label: 'API 开销', value: durationValue(latencyDetails?.upstreamApiOverheadMs) },
+    { label: '引擎耗时', value: durationValue(latencyDetails?.upstreamEngineMs) },
+    { label: '模型首字', value: durationValue(latencyDetails?.upstreamModelTtftMs) },
+    { label: '模型生成', value: durationValue(latencyDetails?.upstreamModelGenerationMs) },
+    { label: '首个可见输出前的推理', value: durationValue(latencyDetails?.upstreamPreVisibleInferenceMs) },
   ]
     .filter(item => item.value !== null)
     .map(item => ({ ...item, value: formatDuration(item.value) }))

@@ -461,3 +461,137 @@ fn frontend_mounts_require_global_scope_and_reject_duplicate_mounts() {
     .validate()
     .unwrap();
 }
+
+/// The fake runtime deliberately includes a secret in errors. Diagnostics must
+/// use the host's classification, even after repeated startup failures.
+struct Flaky {
+    attempts: AtomicUsize,
+    fail: AtomicBool,
+    live: Mutex<Option<Arc<Process>>>,
+}
+
+#[async_trait]
+impl PluginRuntime for Flaky {
+    fn describe(&self, info: PluginArtifactInfo) -> Result<PluginArtifactInfo, AdminError> {
+        Ok(info)
+    }
+    async fn inspect(&self, _: Arc<[u8]>) -> Result<PluginArtifact, AdminError> {
+        unreachable!()
+    }
+    async fn validate(
+        &self,
+        _: &PluginRecord,
+        _: &PluginArtifactInfo,
+        _: Option<&PluginArtifactInfo>,
+    ) -> Result<(), AdminError> {
+        Ok(())
+    }
+    async fn prepare(
+        &self,
+        record: &PluginRecord,
+        _: PluginArtifact,
+    ) -> Result<Arc<dyn PluginProcess>, AdminError> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(AdminError::unavailable("secret-should-never-escape"));
+        }
+        let process = Arc::new(Process {
+            id: record.id.clone(),
+            access: PluginAccess::default(),
+            ready: AtomicBool::new(true),
+            wait: AtomicBool::new(false),
+            calls: AtomicUsize::new(0),
+            entered: tokio::sync::Notify::new(),
+        });
+        *self.live.lock().unwrap() = Some(process.clone());
+        Ok(process)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_pauses_at_three_preserves_revision_and_resets_after_stability() {
+    use gateway_core::{
+        runtime::RuntimeSnapshotHandle,
+        task::{WorkerContribution, WorkerRunnable},
+    };
+    let record = PluginRecord {
+        id: "probe".into(),
+        revision: 7,
+        name: "probe".into(),
+        artifact_sha256: "a".repeat(64),
+        enabled: true,
+        configuration: json!({"interval": 30}),
+        secrets: BTreeMap::new(),
+        frontend_authentication: None,
+        middleware: None,
+        model_router: None,
+        account_scheduler: None,
+        observer: None,
+        upstream_adapter: None,
+        retry_policy: None,
+    };
+    let store = Arc::new(Store(Mutex::new(vec![record.clone()])));
+    let runtime = Arc::new(Flaky {
+        attempts: AtomicUsize::new(0),
+        fail: AtomicBool::new(true),
+        live: Mutex::new(None),
+    });
+    let manager = Arc::new(PluginManager::new(store.clone(), runtime.clone()));
+    manager.restore().await.unwrap();
+    let snapshots = RuntimeSnapshotHandle::default();
+    let WorkerContribution::Registration(worker) = manager
+        .maintenance_worker(snapshots.publications())
+        .unwrap()
+    else {
+        panic!()
+    };
+    let WorkerRunnable::Daemon { task, .. } = worker.runnable else {
+        panic!()
+    };
+    let stop = CancellationToken::new();
+    let cancellation = stop.clone();
+    let worker = tokio::spawn(async move { task.run(cancellation).await });
+    tokio::task::yield_now().await;
+    for _ in 0..5 {
+        tokio::time::advance(Duration::from_secs(5)).await;
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(runtime.attempts.load(Ordering::SeqCst), 3);
+    let failed = manager.list().await.unwrap().remove(0);
+    assert!(failed.auto_restart_paused);
+    assert_eq!(failed.consecutive_failures, 3);
+    assert_eq!(failed.failure.unwrap().code, "prepare");
+    assert!(
+        !serde_json::to_string(&failed)
+            .unwrap()
+            .contains("secret-should-never-escape")
+    );
+    assert!(manager.restart("probe", 6).await.is_err());
+    runtime.fail.store(false, Ordering::SeqCst);
+    let restarted = manager.restart("probe", 7).await.unwrap();
+    assert_eq!(restarted.status, "ready");
+    assert_eq!(restarted.consecutive_failures, 0);
+    assert!(manager.restart("probe", 7).await.is_err());
+    let old = runtime.live.lock().unwrap().clone().unwrap();
+    old.ready.store(false, Ordering::SeqCst);
+    assert_eq!(
+        manager.list().await.unwrap()[0].failure.unwrap().code,
+        "process_stopped"
+    );
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::task::yield_now().await;
+    assert!(old.access.is_revoked());
+    assert_eq!(runtime.attempts.load(Ordering::SeqCst), 5);
+    let recovered = manager.list().await.unwrap().remove(0);
+    assert_eq!(recovered.status, "ready");
+    assert_eq!(recovered.consecutive_failures, 1);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::task::yield_now().await;
+    let stable = manager.list().await.unwrap().remove(0);
+    assert_eq!(stable.consecutive_failures, 0);
+    assert!(stable.failure.is_none());
+    assert!(store.list().await.unwrap() == [record]);
+    stop.cancel();
+    worker.await.unwrap().unwrap();
+    manager.shutdown().await;
+}

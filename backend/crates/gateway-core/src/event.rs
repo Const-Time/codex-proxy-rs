@@ -495,6 +495,42 @@ pub struct ProviderResponseTimings {
     pub upstream_response_ms: Option<u64>,
     pub upstream_api_overhead_ms: Option<f64>,
     pub upstream_engine_ms: Option<f64>,
+    pub upstream_model_ttft_ms: Option<f64>,
+    pub upstream_model_generation_ms: Option<f64>,
+    pub upstream_pre_visible_inference_ms: Option<f64>,
+}
+
+/// 上游独立报告的响应阶段耗时，保留毫秒小数，和本地挂钟分开记录。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpstreamTimings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_api_overhead_ms: Option<serde_json::Number>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_engine_ms: Option<serde_json::Number>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_model_ttft_ms: Option<serde_json::Number>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_model_generation_ms: Option<serde_json::Number>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_pre_visible_inference_ms: Option<serde_json::Number>,
+}
+
+impl From<ProviderResponseTimings> for UpstreamTimings {
+    fn from(t: ProviderResponseTimings) -> Self {
+        let millis = |value: Option<f64>| {
+            value
+                .filter(|ms| (0.0..i64::MAX as f64).contains(ms))
+                .and_then(serde_json::Number::from_f64)
+        };
+        Self {
+            upstream_api_overhead_ms: millis(t.upstream_api_overhead_ms),
+            upstream_engine_ms: millis(t.upstream_engine_ms),
+            upstream_model_ttft_ms: millis(t.upstream_model_ttft_ms),
+            upstream_model_generation_ms: millis(t.upstream_model_generation_ms),
+            upstream_pre_visible_inference_ms: millis(t.upstream_pre_visible_inference_ms),
+        }
+    }
 }
 
 /// Provider 已筛选的响应观测 JSON。

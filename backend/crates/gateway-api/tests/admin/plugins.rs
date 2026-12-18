@@ -244,6 +244,7 @@ async fn plugin_install_configuration_resources_and_calls_all_require_admin_iden
         ("POST", "/api/admin/plugins/artifacts"),
         ("POST", "/api/admin/plugins/artifacts/remove"),
         ("POST", "/api/admin/plugins/update"),
+        ("POST", "/api/admin/plugins/restart"),
         ("POST", "/api/admin/plugins/uninstall"),
         (
             "GET",

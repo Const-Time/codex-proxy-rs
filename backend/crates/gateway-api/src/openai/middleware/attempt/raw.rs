@@ -30,6 +30,9 @@ impl AttemptMiddleware for RawAttempt {
                 .map_err(|_| MiddlewareError::Fault)?;
             let payload = super::super::raw::payload(original.operation())?;
             let format = match payload.protocol() {
+                "openai" if super::super::raw::image_stream(original.operation()) => {
+                    super::super::WireFormat::Images
+                }
                 "openai" => super::super::WireFormat::RawJson,
                 gateway_protocol::anthropic::ANTHROPIC_PROTOCOL => {
                     super::super::WireFormat::Generation {

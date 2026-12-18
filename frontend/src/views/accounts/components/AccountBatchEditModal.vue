@@ -12,6 +12,7 @@ import AccountSettingsFields from './AccountSettingsFields.vue'
 defineProps<{
   selectedCount: number
   catalogAccountId?: string
+  catalogProvider?: string
   groups: AccountGroupRef[]
   groupsLoading: boolean
   saving: boolean
@@ -61,6 +62,7 @@ const schedulingMode = computed({
         preserve-model-access
         :model-only="!updateScheduling"
         :account-id="catalogAccountId"
+        :provider="catalogProvider"
         :groups="groups"
         :groups-loading="groupsLoading"
         :disabled="saving"

@@ -476,6 +476,29 @@ pub struct CodexRequestContext<'a> {
 }
 
 impl<'a> CodexRequestContext<'a> {
+    pub(super) fn with_request(self, request: &'a CodexResponsesRequest) -> Self {
+        Self {
+            turn_state: self.turn_state.or(request.turn_state.as_deref()),
+            turn_metadata: self.turn_metadata.or(request.turn_metadata.as_deref()),
+            beta_features: self.beta_features.or(request.beta_features.as_deref()),
+            include_timing_metrics: self
+                .include_timing_metrics
+                .or(request.include_timing_metrics.as_deref()),
+            version: self.version.or(request.version.as_deref()),
+            codex_window_id: self.codex_window_id.or(request.codex_window_id.as_deref()),
+            parent_thread_id: self
+                .parent_thread_id
+                .or(request.parent_thread_id.as_deref()),
+            session_id: self.session_id.or(request.client_session_id.as_deref()),
+            thread_id: self.thread_id.or(request.client_thread_id.as_deref()),
+            client_request_id: self
+                .client_request_id
+                .or(request.client_request_id.as_deref()),
+            turn_id: self.turn_id.or(request.client_turn_id.as_deref()),
+            ..self
+        }
+    }
+
     #[must_use]
     pub const fn auxiliary(
         authorization: &'a str,
@@ -632,10 +655,18 @@ pub struct CodexBackendStreamingResponse {
     pub connection_local_continuation: bool,
 }
 
-/// Codex 上游非流式 JSON 响应。
+/// 独立端点根据上游实际响应类型交付正文。
+pub enum EndpointBody {
+    /// 完整文档。
+    Json(Bytes),
+    /// 原生图像事件。
+    Sse(CodexBackendSseStream),
+}
+
+/// Codex 独立端点响应。
 pub struct CodexBackendJsonResponse {
     /// 未经解析或重编码的完整响应正文。
-    pub body: Bytes,
+    pub body: EndpointBody,
     /// 上游透传的 `set-cookie` 列表。
     pub set_cookie_headers: Vec<String>,
     /// 上游透传的限流头。
@@ -939,16 +970,14 @@ pub(super) async fn read_error_response_body(
 // 请求辅助函数
 // ---------------------------------------------------------------------------
 
-pub(super) fn websocket_upstream_request(request: &CodexResponsesRequest) -> CodexResponsesRequest {
-    let mut request = request.clone();
+pub(super) fn project_websocket_request(request: &mut CodexResponsesRequest) {
     // 上游通过流式事件执行，下游仍按客户端原来的偏好返回响应。
     if !request.stream() {
         request
             .body_mut()
             .insert("stream".to_owned(), Value::Bool(true));
     }
-    project_websocket_client_metadata(&mut request);
-    request
+    project_websocket_client_metadata(request);
 }
 
 fn project_websocket_client_metadata(request: &mut CodexResponsesRequest) {

@@ -24,6 +24,7 @@ export function useAccountBatchEditor(options: {
   const modelAccess = ref<AccountModelAccess | undefined>()
   const updateScheduling = shallowRef(false)
   const catalogAccountId = shallowRef<string>()
+  const catalogProvider = shallowRef<string>()
   const proxyMode = shallowRef('preserve')
   const proxyId = shallowRef('')
   const selectedGroupIds = ref<string[]>([])
@@ -38,6 +39,8 @@ export function useAccountBatchEditor(options: {
     modelAccess.value = undefined
     updateScheduling.value = false
     catalogAccountId.value = accounts[0]?.id
+    const provider = accounts[0]?.provider
+    catalogProvider.value = accounts.every(item => item.provider === provider) ? provider : undefined
     schedulingEnabled.value = undefined
     proxyMode.value = 'preserve'
     proxyId.value = ''
@@ -134,6 +137,7 @@ export function useAccountBatchEditor(options: {
     modelAccess,
     updateScheduling,
     catalogAccountId,
+    catalogProvider,
     proxyMode,
     proxyId,
     selectedGroupIds,

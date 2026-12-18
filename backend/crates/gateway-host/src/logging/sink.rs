@@ -1,4 +1,4 @@
-//! 有界文件日志队列：普通日志拥堵时丢弃整条事件，关键诊断背压；退出排空并报告健康状态。
+//! 非阻塞文件日志接收与后台批量写入，错误记录保留独立容量，关闭时排空
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,20 +9,22 @@ use futures::future::BoxFuture;
 use gateway_core::health::{HealthProbe, HealthState};
 use tracing_subscriber::fmt::MakeWriter;
 
+use super::channel::{FileChannel, Rejection, Reservation};
 use super::writer::RotatingLogWriter;
 
-const QUEUE_CAPACITY: usize = 64;
+const WRITE_BATCH: usize = 64;
 
 enum Command {
-    Write(Vec<u8>),
+    Write(Vec<u8>, Reservation),
     Shutdown,
 }
 
 #[derive(Default)]
 pub(super) struct LogHealth {
-    dropped_records: AtomicU64,
     write_failures: AtomicU64,
     maintenance_failures: AtomicU64,
+    rejected_records: AtomicU64,
+    rejected_errors: AtomicU64,
 }
 
 impl LogHealth {
@@ -37,6 +39,14 @@ impl LogHealth {
             eprintln!("file_logging: archive/retention maintenance failed ({kind:?})");
         }
     }
+
+    fn rejected(&self, important: bool) {
+        self.rejected_records.fetch_add(1, Ordering::Relaxed);
+        if important {
+            self.rejected_errors.fetch_add(1, Ordering::Relaxed);
+        }
+        // 接收路径只更新状态，不能回退到 stderr 或递归打印新的拥堵日志
+    }
 }
 
 impl HealthProbe for LogHealth {
@@ -47,21 +57,17 @@ impl HealthProbe for LogHealth {
     fn check(&self) -> BoxFuture<'_, HealthState> {
         Box::pin(async move {
             let failures = self.write_failures.load(Ordering::Relaxed);
-            if failures > 0 {
+            let rejected = self.rejected_records.load(Ordering::Relaxed);
+            let errors = self.rejected_errors.load(Ordering::Relaxed);
+            if failures > 0 || rejected > 0 {
                 return HealthState::Unhealthy(format!(
-                    "log completeness compromised: {failures} write/flush failures since startup"
+                    "log completeness compromised: {failures} write/flush failures, {rejected} rejected records ({errors} warnings/errors) since startup"
                 ));
             }
             let failures = self.maintenance_failures.load(Ordering::Relaxed);
             if failures > 0 {
                 return HealthState::Degraded(format!(
                     "log archive/retention maintenance failed {failures} times since startup"
-                ));
-            }
-            let dropped = self.dropped_records.load(Ordering::Relaxed);
-            if dropped > 0 {
-                return HealthState::Degraded(format!(
-                    "application log overload: {dropped} records dropped since startup"
                 ));
             }
             HealthState::Healthy
@@ -71,13 +77,15 @@ impl HealthProbe for LogHealth {
 
 #[derive(Clone)]
 pub(super) struct FileLogSink {
-    sender: mpsc::SyncSender<Command>,
+    sender: mpsc::Sender<Command>,
+    channel: Arc<FileChannel>,
+    important: bool,
     health: Arc<LogHealth>,
-    lossless: bool,
 }
 
 pub(super) struct FileLogGuard {
-    sender: mpsc::SyncSender<Command>,
+    pub(super) channel: Arc<FileChannel>,
+    sender: mpsc::Sender<Command>,
     worker: Option<JoinHandle<()>>,
     health: Arc<LogHealth>,
 }
@@ -87,22 +95,38 @@ impl FileLogSink {
         mut writer: RotatingLogWriter,
         name: &'static str,
         health: Arc<LogHealth>,
-        lossless: bool,
+        channel: Arc<FileChannel>,
     ) -> io::Result<(Self, FileLogGuard)> {
-        let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
+        let (sender, receiver) = mpsc::channel();
         let worker_health = Arc::clone(&health);
         let worker = thread::Builder::new()
             .name(name.to_owned())
             .spawn(move || {
-                while let Ok(command) = receiver.recv() {
-                    match command {
-                        Command::Write(bytes) => {
-                            if let Err(error) = writer.write_all(&bytes) {
-                                worker_health.write_failed(error.kind());
+                let mut reservations = Vec::with_capacity(WRITE_BATCH);
+                'consume: while let Ok(mut command) = receiver.recv() {
+                    for index in 0..WRITE_BATCH {
+                        match command {
+                            Command::Write(bytes, reservation) => {
+                                if let Err(error) = writer.write_all(&bytes) {
+                                    worker_health.write_failed(error.kind());
+                                }
+                                reservations.push(reservation);
                             }
+                            Command::Shutdown => break 'consume,
                         }
-                        Command::Shutdown => break,
+                        if index + 1 == WRITE_BATCH {
+                            break;
+                        }
+                        match receiver.try_recv() {
+                            Ok(next) => command = next,
+                            Err(_) => break,
+                        }
                     }
+                    if let Err(error) = writer.flush() {
+                        worker_health.write_failed(error.kind());
+                    }
+                    // 缓冲刷入文件后才归还额度，慢输出不能让在途记录逃逸预算
+                    reservations.clear();
                 }
                 if let Err(error) = writer.sync() {
                     worker_health.write_failed(error.kind());
@@ -111,10 +135,12 @@ impl FileLogSink {
         Ok((
             Self {
                 sender: sender.clone(),
+                channel: Arc::clone(&channel),
+                important: false,
                 health: Arc::clone(&health),
-                lossless,
             },
             FileLogGuard {
+                channel,
                 sender,
                 worker: Some(worker),
                 health,
@@ -124,78 +150,46 @@ impl FileLogSink {
 }
 
 impl<'a> MakeWriter<'a> for FileLogSink {
-    type Writer = FileLogRecord;
+    type Writer = Self;
 
     fn make_writer(&'a self) -> Self::Writer {
-        FileLogRecord {
-            sink: self.clone(),
-            bytes: Vec::new(),
-            oversized: false,
-        }
+        self.clone()
+    }
+
+    fn make_writer_for(&'a self, metadata: &tracing::Metadata<'_>) -> Self::Writer {
+        let mut writer = self.clone();
+        writer.important = *metadata.level() <= tracing::Level::WARN;
+        writer
     }
 }
 
-pub(super) struct FileLogRecord {
-    sink: FileLogSink,
-    bytes: Vec<u8>,
-    oversized: bool,
-}
-
-impl Write for FileLogRecord {
+impl Write for FileLogSink {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        if !self.sink.lossless
-            && (self.oversized || self.bytes.len().saturating_add(buffer.len()) > 64 * 1024)
-        {
-            self.oversized = true;
-            self.bytes.clear();
-        } else {
-            self.bytes.extend_from_slice(buffer);
+        let bytes = buffer.len().saturating_add(std::mem::size_of::<Command>());
+        let result = self
+            .channel
+            .reserve(bytes, self.important)
+            .and_then(|reservation| {
+                self.sender
+                    .send(Command::Write(buffer.to_vec(), reservation))
+                    .map_err(|_| Rejection::Closed)
+            });
+        if let Err(reason) = result {
+            self.channel.rejected(reason);
+            self.health.rejected(self.important);
         }
+        // tracing 的 writer 失败回退可能同步写 stderr；缺口由独立健康状态报告
         Ok(buffer.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        // Files are unbuffered. The guard is the lifecycle owner of queue drain and sync.
         Ok(())
-    }
-}
-
-impl Drop for FileLogRecord {
-    fn drop(&mut self) {
-        // Enqueue a whole event, never fragments which could corrupt adjacent JSON lines.
-        if self.oversized {
-            self.sink
-                .health
-                .dropped_records
-                .fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        let command = Command::Write(std::mem::take(&mut self.bytes));
-        if self.sink.lossless {
-            if self.sink.sender.send(command).is_err() {
-                self.sink.health.write_failed(io::ErrorKind::BrokenPipe);
-            }
-        } else {
-            match self.sink.sender.try_send(command) {
-                Ok(()) => {}
-                Err(mpsc::TrySendError::Full(_)) => {
-                    self.sink
-                        .health
-                        .dropped_records
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                Err(mpsc::TrySendError::Disconnected(_)) => {
-                    self.sink.health.write_failed(io::ErrorKind::BrokenPipe)
-                }
-            }
-        }
     }
 }
 
 impl Drop for FileLogGuard {
     fn drop(&mut self) {
-        // Shutdown follows every accepted record. Unlike a timed guard, joining cannot
-        // silently abandon queued log records during a normal process shutdown.
+        // 仅进程关闭时等待已接收日志落盘，请求侧不承担排空责任
         let _ = self.sender.send(Command::Shutdown);
         if self
             .worker

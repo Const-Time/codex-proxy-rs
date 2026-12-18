@@ -54,6 +54,16 @@ pub enum AccountProxySelection {
     Saved(String),
 }
 
+/// 账号目录展示代理所需的绑定与出口测试信息
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountProxySummary {
+    pub name: String,
+    pub last_test_success: Option<bool>,
+    pub exit_ip: Option<std::net::IpAddr>,
+    pub location: Option<gateway_core::account::RequestLocation>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportProxyBinding {
     pub id: String,

@@ -219,6 +219,7 @@ where
 {
     Router::new()
         .route("/api/admin/system/version", get(version::<S>))
+        .route("/api/admin/system/logging", get(file_log_metrics::<S>))
         .route("/api/admin/system/update/detail", get(update_detail::<S>))
         .route(
             "/api/admin/system/update/events",
@@ -228,6 +229,16 @@ where
         .route("/api/admin/system/update/status", get(update_status::<S>))
         .route("/api/admin/system/rollback", post(rollback::<S>))
         .route("/api/admin/system/restart", post(restart::<S>))
+}
+
+async fn file_log_metrics<S>(_auth: AdminAuth, State(state): State<S>) -> impl IntoResponse
+where
+    S: AdminSessionState + Send + Sync,
+{
+    AdminResponse::new(
+        StatusCode::OK,
+        AdminEnvelope::ok(state.admin_services().system().file_log_metrics()),
+    )
 }
 
 async fn version<S>(

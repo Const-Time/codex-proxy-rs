@@ -1025,6 +1025,17 @@ impl PluginProcess for LivePlugin {
     fn access(&self) -> PluginAccess {
         self.access.clone()
     }
+    fn failure(&self) -> Option<gateway_admin::model::plugins::PluginFailure> {
+        match self.session.diagnostic() {
+            crate::rpc::RpcSessionDiagnostic::Failed { code, message } => {
+                Some(gateway_admin::model::plugins::PluginFailure { code, message })
+            }
+            _ => None,
+        }
+    }
+    fn failure_uptime(&self) -> Option<Duration> {
+        self.session.failure_uptime()
+    }
     fn status(&self) -> &'static str {
         if self.active.load(Ordering::Acquire)
             && self.session.diagnostic() == crate::rpc::RpcSessionDiagnostic::Ready

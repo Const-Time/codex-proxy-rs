@@ -46,6 +46,7 @@ pub(crate) fn is_recovery_route(path: &str) -> bool {
             | "/api/admin/plugins/artifacts"
             | "/api/admin/plugins/artifacts/remove"
             | "/api/admin/plugins/update"
+            | "/api/admin/plugins/restart"
             | "/api/admin/plugins/uninstall"
     )
 }

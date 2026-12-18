@@ -263,6 +263,7 @@ pub struct ModelRequestTimings {
     pub first_text_ms: Option<u64>,
     pub first_token_ms: Option<u64>,
     pub provider_processing_ms: Option<u64>,
+    pub upstream_timings: gateway_core::event::UpstreamTimings,
     pub latency_ms: Option<u64>,
 }
 
@@ -776,7 +777,8 @@ impl ModelRequestRepository for PgExecutionStore {
                  upstream_connection_exit_reason = $45,
                  upstream_connection_age_ms = $46,
                  upstream_connection_idle_ms = $47, diagnostic_trace_json = $48,
-                 upstream_response_model = $49, billing_snapshot_json = $50
+                 upstream_response_model = $49, billing_snapshot_json = $50,
+                 upstream_timings_json = $51
              where id = $1 and outcome = 'running'
              returning id, client_api_key_ref, continuation_affinity_hash,
                        continuation_requested, provider_kind, upstream_transport,
@@ -968,6 +970,7 @@ impl ModelRequestRepository for PgExecutionStore {
         .bind(finalization.diagnostic_trace_json.map(sqlx::types::Json))
         .bind(finalization.upstream_response_model)
         .bind(finalization.billing_snapshot_json.map(sqlx::types::Json))
+        .bind((finalization.timings.upstream_timings != Default::default()).then_some(sqlx::types::Json(finalization.timings.upstream_timings)))
         .fetch_one(&self.pool)
         .await
         .map_err(|_| postgres_unavailable("finalize model request"))?;
@@ -1446,6 +1449,7 @@ impl ExecutionStore for PgExecutionStore {
                     first_text_ms: finalization.timings.first_text_ms,
                     first_token_ms: finalization.timings.first_token_ms,
                     provider_processing_ms: finalization.timings.provider_processing_ms,
+                    upstream_timings: finalization.timings.upstream_timings,
                     latency_ms: finalization.timings.latency_ms,
                 },
                 completed_at: DateTime::<Utc>::from(finalization.completed_at),

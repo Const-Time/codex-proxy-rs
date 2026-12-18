@@ -67,6 +67,11 @@ export interface UsageLatencyDetails {
   firstTextMs?: number
   firstTokenMs?: number
   openaiProcessingMs?: number
+  upstreamApiOverheadMs?: number
+  upstreamEngineMs?: number
+  upstreamModelTtftMs?: number
+  upstreamModelGenerationMs?: number
+  upstreamPreVisibleInferenceMs?: number
 }
 
 // Provider 私有观测字段；Core 字段由顶层 UsageRecord 提供，不再复制进 metadata。

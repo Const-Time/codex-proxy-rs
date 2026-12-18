@@ -939,6 +939,40 @@ async fn terminal_admin_list_filters_and_sorts_before_pagination_with_retained_u
     );
     assert_eq!(name_page.items[0].account.name, " openai OAuth ");
 
+    sqlx::raw_sql(
+        "insert into account_groups (id, name, color, created_at, updated_at) values
+        ('grp_00000000000000000000000000000071', 'a-group', '#2563EBFF', now(), now()),
+        ('grp_00000000000000000000000000000072', 'B-group', '#2563EBFF', now(), now());
+        insert into account_group_accounts (account_group_id, provider_account_id, created_at) values
+        ('grp_00000000000000000000000000000071','acct_alpha',now()),
+        ('grp_00000000000000000000000000000072','acct_alpha',now()),
+        ('grp_00000000000000000000000000000071','acct_beta',now()),
+        ('grp_00000000000000000000000000000072','acct_charlie',now())"
+    ).execute(&database.pool).await.unwrap();
+    for (page, expected) in [(1, "acct_charlie"), (2, "acct_alpha"), (3, "acct_beta")] {
+        let group_page = store
+            .list_accounts(
+                AccountListQuery {
+                    page,
+                    page_size: PageSize::new(1).unwrap(),
+                    provider_kind: None,
+                    group_filter: None,
+                    search: None,
+                    status: None,
+                    sort: Some(AccountSort {
+                        field: AccountSortField::Groups,
+                        direction: SortDirection::Desc,
+                    }),
+                },
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(group_page.items[0].account.id, expected);
+    }
+    sqlx::query("delete from account_group_accounts where provider_account_id in ('acct_alpha','acct_beta','acct_charlie')")
+        .execute(&database.pool).await.unwrap();
+
     let usage_page = store
         .list_accounts(
             AccountListQuery {

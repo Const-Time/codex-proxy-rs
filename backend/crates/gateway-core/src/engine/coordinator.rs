@@ -552,6 +552,10 @@ where
         if self.is_finalized() {
             return Ok(None);
         }
+        // Standalone images have no client representation for Started or billing
+        // facts. Deliver them with the first wire event, so the commit barrier
+        // cannot be acknowledged before an actual image frame or JSON exists.
+        let mut image_prelude = Vec::new();
         loop {
             match self.pull().await? {
                 PullOutcome::Event(event) => {
@@ -562,13 +566,35 @@ where
                             CommitRequirement::AlreadyCommitted,
                         )));
                     }
+                    if matches!(self.operation, Operation::GenerateImage(_))
+                        && event.wire_event().is_none()
+                    {
+                        if image_prelude.len() >= 16
+                            || event
+                                .canonical_facts()
+                                .iter()
+                                .any(|fact| matches!(fact, GatewayEvent::Completed(_)))
+                        {
+                            return Err(EngineError::InvalidDeliveryState);
+                        }
+                        image_prelude.push(event);
+                        continue;
+                    }
                     self.delivery_pending = true;
-                    return Ok(Some(CoordinatedEvent::single(
-                        event,
+                    if image_prelude.is_empty() {
+                        return Ok(Some(CoordinatedEvent::single(
+                            event,
+                            CommitRequirement::CommitBeforeDelivery,
+                        )));
+                    }
+                    image_prelude.push(event);
+                    return CoordinatedEvent::try_batch(
+                        image_prelude,
                         CommitRequirement::CommitBeforeDelivery,
-                    )));
+                    )
+                    .map(Some);
                 }
-                PullOutcome::AttemptDiscarded => {}
+                PullOutcome::AttemptDiscarded => image_prelude.clear(),
                 PullOutcome::TerminalFailure {
                     mut events,
                     error,

@@ -1,4 +1,4 @@
-//! 根会话的连续 WS 失败预算；耗尽后保持 HTTP，空闲过期后释放状态。
+//! 按客户端线程维护 WS 失败预算，空闲过期后释放状态
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -7,6 +7,7 @@ use std::time::Duration;
 use gateway_core::provider_ports::ProviderSessionAffinityKey;
 use tokio::time::Instant;
 
+const WEBSOCKET_COOLDOWN: Duration = Duration::from_mins(5);
 const SESSION_IDLE_RETENTION: Duration = Duration::from_secs(8 * 60 * 60);
 const MAX_SESSION_TRANSPORTS: usize = 16_384;
 
@@ -22,67 +23,98 @@ struct SessionTransport {
 
 enum TransportState {
     WebSocket { failures: u32 },
+    Cooldown { since: Instant, duration: Duration },
     Http,
 }
 
+impl SessionTransport {
+    fn expired(&self, now: Instant, fresh_request: bool) -> bool {
+        if let TransportState::Cooldown { since, duration } = self.state {
+            // 活跃的 HTTP 流量不能延长冷却，长 Retry-After 也不能被空闲回收提前截断
+            if now.saturating_duration_since(since) < duration {
+                return false;
+            }
+            if fresh_request {
+                return true;
+            }
+        }
+        now.saturating_duration_since(self.last_used) >= SESSION_IDLE_RETENTION
+    }
+}
+
 impl CodexSessionTransportRecovery {
-    pub(crate) fn uses_http(&self, key: &ProviderSessionAffinityKey) -> bool {
+    pub(crate) fn uses_http(&self, key: &ProviderSessionAffinityKey, fresh_request: bool) -> bool {
         let now = Instant::now();
         let mut sessions = self.lock();
         let Some(session) = sessions.get_mut(key) else {
             return false;
         };
-        if now.saturating_duration_since(session.last_used) >= SESSION_IDLE_RETENTION {
+        // 只让新请求重新尝试 WS；同一次执行中的恢复不能切回原传输
+        if session.expired(now, fresh_request) {
             sessions.remove(key);
             return false;
         }
         session.last_used = now;
-        matches!(session.state, TransportState::Http)
+        !matches!(session.state, TransportState::WebSocket { .. })
     }
 
-    /// 返回连续失败是否已耗尽首发加重试预算。
+    /// 返回连续失败是否已耗尽首发加重试预算
     pub(crate) fn record_websocket_failure(
         &self,
         key: &ProviderSessionAffinityKey,
         max_retries: u32,
+        retry_after: Option<Duration>,
     ) -> bool {
-        self.update(key, |state| match state {
-            TransportState::WebSocket { failures } if failures < max_retries => {
-                TransportState::WebSocket {
-                    failures: failures + 1,
+        self.update(key, |session| {
+            // 已降级后到达的旧连接失败不重新计时
+            if let TransportState::WebSocket { failures } = &mut session.state {
+                if *failures < max_retries {
+                    *failures += 1;
+                    return false;
                 }
+                session.state = TransportState::Cooldown {
+                    since: Instant::now(),
+                    duration: retry_after.unwrap_or_default().max(WEBSOCKET_COOLDOWN),
+                };
             }
-            TransportState::WebSocket { .. } | TransportState::Http => TransportState::Http,
+            true
         })
     }
 
     pub(crate) fn disable_websocket(&self, key: &ProviderSessionAffinityKey) {
-        self.update(key, |_| TransportState::Http);
+        self.update(key, |session| session.state = TransportState::Http);
     }
 
     pub(crate) fn websocket_succeeded(&self, key: &ProviderSessionAffinityKey) {
-        self.lock().remove(key);
+        // 并发的早先请求和强制 WS 续接不能撤销已生效的降级
+        self.update(key, |session| {
+            if let TransportState::WebSocket { failures } = &mut session.state {
+                *failures = 0;
+            }
+        });
     }
 
-    fn update(
+    fn update<T>(
         &self,
         key: &ProviderSessionAffinityKey,
-        update: impl FnOnce(TransportState) -> TransportState,
-    ) -> bool {
+        update: impl FnOnce(&mut SessionTransport) -> T,
+    ) -> T {
         let now = Instant::now();
         let mut sessions = self.lock();
-        let previous = sessions
+        let mut session = sessions
             .remove(key)
-            .filter(|session| {
-                now.saturating_duration_since(session.last_used) < SESSION_IDLE_RETENTION
-            })
-            .map_or(TransportState::WebSocket { failures: 0 }, |session| {
-                session.state
+            .filter(|s| !s.expired(now, false))
+            .unwrap_or(SessionTransport {
+                state: TransportState::WebSocket { failures: 0 },
+                last_used: now,
             });
+        let result = update(&mut session);
+        if matches!(session.state, TransportState::WebSocket { failures: 0 }) {
+            return result;
+        }
+        session.last_used = now;
         if sessions.len() >= MAX_SESSION_TRANSPORTS {
-            sessions.retain(|_, session| {
-                now.saturating_duration_since(session.last_used) < SESSION_IDLE_RETENTION
-            });
+            sessions.retain(|_, session| !session.expired(now, true));
             if sessions.len() >= MAX_SESSION_TRANSPORTS
                 && let Some(oldest) = sessions
                     .iter()
@@ -92,16 +124,8 @@ impl CodexSessionTransportRecovery {
                 sessions.remove(&oldest);
             }
         }
-        let state = update(previous);
-        let uses_http = matches!(state, TransportState::Http);
-        sessions.insert(
-            key.clone(),
-            SessionTransport {
-                state,
-                last_used: now,
-            },
-        );
-        uses_http
+        sessions.insert(key.clone(), session);
+        result
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<ProviderSessionAffinityKey, SessionTransport>> {

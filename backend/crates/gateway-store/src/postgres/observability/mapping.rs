@@ -550,6 +550,7 @@ pub(crate) fn admin_usage_list_record(
         first_text_ms: record.first_text_ms,
         first_token_ms: record.first_token_ms,
         provider_processing_ms: record.provider_processing_ms,
+        upstream_timings: record.upstream_timings.clone(),
         latency_ms: record.latency_ms,
         admission_decision_ms: record.admission_decision_ms,
         account_selection_wait_ms: record.account_selection_wait_ms,
@@ -668,6 +669,7 @@ pub(crate) fn admin_usage_record(
         first_text_ms: record.first_text_ms,
         first_token_ms: record.first_token_ms,
         provider_processing_ms: record.provider_processing_ms,
+        upstream_timings: record.upstream_timings.clone(),
         latency_ms: record.latency_ms,
         admission_decision_ms: record.admission_decision_ms,
         account_selection_wait_ms: record.account_selection_wait_ms,
@@ -924,6 +926,12 @@ pub(crate) fn usage_list_record_from_row(
         first_text_ms: optional_unsigned(row, "first_text_ms")?,
         first_token_ms: optional_unsigned(row, "first_token_ms")?,
         provider_processing_ms: optional_unsigned(row, "provider_processing_ms")?,
+        upstream_timings: get::<Option<sqlx::types::Json<gateway_core::event::UpstreamTimings>>>(
+            row,
+            "upstream_timings_json",
+        )?
+        .map(|json| json.0)
+        .unwrap_or_default(),
         latency_ms: optional_unsigned(row, "latency_ms")?,
         admission_decision_ms: optional_unsigned(row, "admission_decision_ms")?,
         account_selection_wait_ms: optional_unsigned(row, "account_selection_wait_ms")?,
@@ -1017,6 +1025,12 @@ pub(crate) fn usage_record_from_row(row: &sqlx::postgres::PgRow) -> StoreResult<
         first_text_ms: optional_unsigned(row, "first_text_ms")?,
         first_token_ms: optional_unsigned(row, "first_token_ms")?,
         provider_processing_ms: optional_unsigned(row, "provider_processing_ms")?,
+        upstream_timings: get::<Option<sqlx::types::Json<gateway_core::event::UpstreamTimings>>>(
+            row,
+            "upstream_timings_json",
+        )?
+        .map(|json| json.0)
+        .unwrap_or_default(),
         latency_ms: optional_unsigned(row, "latency_ms")?,
         admission_decision_ms: optional_unsigned(row, "admission_decision_ms")?,
         account_selection_wait_ms: optional_unsigned(row, "account_selection_wait_ms")?,

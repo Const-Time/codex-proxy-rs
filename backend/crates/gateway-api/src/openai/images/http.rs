@@ -1,4 +1,4 @@
-//! Codex Images 非流式 HTTP adapter。
+//! Codex Images JSON 与 SSE HTTP adapter。
 
 use std::net::SocketAddr;
 
@@ -14,7 +14,6 @@ use serde_json::Value;
 
 use crate::ApiState;
 use crate::openai::{
-    endpoint::collect_raw_json_response,
     error::gateway_error_response,
     ingress::AuthenticatedBody,
     responses::{OpenAiRequestHeaders, request_client_context},
@@ -107,6 +106,7 @@ async fn handle_image_request(
         )
         .await;
     }
+    let stream = crate::openai::middleware::raw::image_stream(&operation);
     let access = client.bound_access();
     let started = match service
         .start_provider_endpoint(client, operation, client_ip, user_agent, endpoint)
@@ -115,7 +115,7 @@ async fn handle_image_request(
         Ok(started) => started,
         Err(error) => return gateway_error_response(&error),
     };
-    let response = collect_raw_json_response(started).await;
+    let response = crate::openai::middleware::raw::deliver(started, stream).await;
     match access {
         Some(access) => crate::openai::revocation::protect(response, access),
         None => response,

@@ -12,6 +12,7 @@ withDefaults(defineProps<{
   groupsLoading: boolean
   disabled: boolean
   endpoint?: string | null
+  provider?: string
   accountId?: string
   preserveProxy?: boolean
   preserveModelAccess?: boolean
@@ -30,7 +31,7 @@ const selectedGroupIds = defineModel<string[]>('selectedGroupIds', { required: t
 
 <template>
   <div class="grid gap-5">
-    <AccountModelAccessField v-model="modelAccess" :account-id="accountId" :disabled="disabled" :allow-preserve="preserveModelAccess" />
+    <AccountModelAccessField v-model="modelAccess" :provider="provider" :account-id="accountId" :disabled="disabled" :allow-preserve="preserveModelAccess" />
     <template v-if="!modelOnly">
       <slot name="scheduling">
         <div class="flex min-h-6 items-center justify-between gap-3">

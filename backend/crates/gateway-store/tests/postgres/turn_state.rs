@@ -233,7 +233,11 @@ async fn migration_moves_only_system_probes_and_keeps_business_facts_unchanged()
     .fetch_one(&db.pool)
     .await
     .unwrap();
-    for field in ["parent_request_id", "initiating_plugin_instance_id"] {
+    for field in [
+        "parent_request_id",
+        "initiating_plugin_instance_id",
+        "upstream_timings_json",
+    ] {
         assert_eq!(
             after.as_object_mut().unwrap().remove(field),
             Some(serde_json::Value::Null)

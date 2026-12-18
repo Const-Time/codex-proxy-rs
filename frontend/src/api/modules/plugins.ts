@@ -40,6 +40,9 @@ export interface PluginObserverBinding {
   websocketResponse: PluginMiddlewareBinding['scope'] | null
 }
 export interface PluginInstance {
+  failure?: { code: string, message: string } | null
+  consecutiveFailures?: number
+  autoRestartPaused?: boolean
   runtimeLoad?: { activeCalls: number, executingCalls: number, queuedCalls: number, resumingCalls: number, pendingCallbacks: number, activeStreams: number } | null
   observer: PluginObserverBinding | null
   upstreamAdapter: PluginUpstreamAdapterBinding | null
@@ -84,6 +87,7 @@ export const getPluginArtifacts = () => request<PluginArtifact[]>({ url: '/api/a
 export const removePluginArtifact = (sha256: string) => request({ url: '/api/admin/plugins/artifacts/remove', method: 'POST', data: { sha256 } })
 export const uploadPlugin = (body: File) => request<PluginArtifact>({ url: '/api/admin/plugins/artifacts', method: 'POST', data: body, headers: { 'Content-Type': 'application/gzip' }, timeout: 120_000 })
 export const savePlugin = (id: string | undefined, data: PluginUpdate) => request<PluginInstance>({ url: id ? '/api/admin/plugins/update' : '/api/admin/plugins', method: 'POST', data: id ? { id, ...data } : data, timeout: 120_000 })
+export const restartPlugin = (item: PluginInstance) => request<PluginInstance>({ url: '/api/admin/plugins/restart', method: 'POST', data: { id: item.id, revision: item.revision }, timeout: 120_000 })
 export const uninstallPlugin = (plugin: PluginInstance) => request({ url: '/api/admin/plugins/uninstall', method: 'POST', data: { id: plugin.id, revision: plugin.revision } })
 export async function getPluginManagementResource(target: PluginTarget, path: string, options: { signal: AbortSignal, silent?: boolean }) {
   const reply = await request<WireReply>({ url: '/api/admin/plugins/resource', params: { id: target.instanceId, revision: target.revision, path }, signal: options.signal })

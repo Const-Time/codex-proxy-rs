@@ -50,6 +50,8 @@ pub fn openai_failure_affects_account_score(error: &ProviderError) -> bool {
 pub(super) struct MappedProviderFailure {
     pub(super) error: ProviderError,
     pub(super) websocket_transport_retryable: bool,
+    /// 仅限制后续请求重新使用 WS 的时间，不改变本轮连接寿命拒绝的重试语义
+    websocket_cooldown_hint: Option<Duration>,
     pub(super) account_failure: Option<CodexAccountFailure>,
     model_rate_limit: Option<std::time::SystemTime>,
     /// 原始上游错误描述，仅在凭据错误状态下持久化。
@@ -66,6 +68,7 @@ impl MappedProviderFailure {
         Self {
             error,
             websocket_transport_retryable: false,
+            websocket_cooldown_hint: None,
             account_failure: None,
             model_rate_limit: None,
             error_message: None,
@@ -557,9 +560,24 @@ pub(super) fn apply_websocket_recovery_policy(
     // close 1009 只拒绝当前请求，不代表会话的 WS 传输不可用。
     let session_budget_exhausted = failure.error.kind() != ProviderErrorKind::MessageTooBig
         && context.session_affinity_key.is_some_and(|key| {
-            context
-                .session_transport_recovery
-                .record_websocket_failure(key, context.max_retries)
+            if context.policy == WebSocketFailurePolicy::ImmediateFallback {
+                context.session_transport_recovery.disable_websocket(key);
+                return true;
+            }
+            // 当前执行的重试预算和跨请求的连续失败预算，先耗尽的一方触发冷却
+            let max_retries = if context.retry_count >= context.max_retries {
+                0
+            } else {
+                context.max_retries
+            };
+            context.session_transport_recovery.record_websocket_failure(
+                key,
+                max_retries,
+                failure
+                    .error
+                    .retry_after()
+                    .max(failure.websocket_cooldown_hint),
+            )
         });
     let send_state = failure.error.send_state();
     let post_send = matches!(
@@ -636,9 +654,6 @@ pub(super) fn apply_websocket_recovery_policy(
         return;
     }
     failure.error.set_pre_delivery_transport_fallback();
-    if let Some(key) = context.session_affinity_key {
-        context.session_transport_recovery.disable_websocket(key);
-    }
     tracing::warn!(
         request_id = context.request_id,
         attempt_index = context.attempt_index,
@@ -952,10 +967,11 @@ pub(super) fn map_client_error(
                             "websocket_close_{close_code}"
                         )));
             }
-            if matches!(
-                error.classified(),
-                CodexWebSocketExchangeError::ConnectionLimitReached
-            ) {
+            if let CodexWebSocketExchangeError::ConnectionLimitReached {
+                retry_after_seconds,
+            } = error.classified()
+            {
+                failure.websocket_cooldown_hint = retry_after_seconds.map(Duration::from_secs);
                 failure.error =
                     failure
                         .error
@@ -1111,7 +1127,7 @@ fn websocket_diagnostic(error: &CodexWebSocketExchangeError) -> ProviderDiagnost
         CodexWebSocketExchangeError::StreamEndedBeforeTerminal { reason, .. } => {
             ("receive", *reason)
         }
-        CodexWebSocketExchangeError::ConnectionLimitReached => {
+        CodexWebSocketExchangeError::ConnectionLimitReached { .. } => {
             ("upstream", "connection_limit_reached")
         }
         CodexWebSocketExchangeError::ContinuationUnavailable { .. } => {
@@ -1201,7 +1217,7 @@ fn websocket_diagnostic_message(error: &CodexWebSocketExchangeError) -> Provider
             "OpenAI WebSocket opening was rejected with status {}",
             upstream.status_code
         ),
-        CodexWebSocketExchangeError::ConnectionLimitReached => {
+        CodexWebSocketExchangeError::ConnectionLimitReached { .. } => {
             "OpenAI requested a new WebSocket connection".to_owned()
         }
         CodexWebSocketExchangeError::ContinuationUnavailable { reason, .. } => {
@@ -1269,7 +1285,7 @@ pub(super) fn websocket_client_visible_error(
     }
     if matches!(
         error.classified(),
-        CodexWebSocketExchangeError::ConnectionLimitReached
+        CodexWebSocketExchangeError::ConnectionLimitReached { .. }
     ) {
         return Some(ClientVisibleUpstreamError::new(
             "websocket connection limit reached",
@@ -1417,6 +1433,7 @@ pub(super) fn map_upstream_failure(
     MappedProviderFailure {
         error,
         websocket_transport_retryable: false,
+        websocket_cooldown_hint: failure.retry_after_seconds.map(Duration::from_secs),
         model_rate_limit: (category == CodexFailureCategory::TurnRateLimited).then(|| {
             let now = std::time::SystemTime::now();
             now.checked_add(
@@ -1549,7 +1566,7 @@ pub(super) fn websocket_send_state(error: &CodexWebSocketExchangeError) -> Upstr
         | CodexWebSocketExchangeError::SendNotStarted
         | CodexWebSocketExchangeError::ContinuationUnavailable { .. } => UpstreamSendState::NotSent,
         CodexWebSocketExchangeError::Upstream(_)
-        | CodexWebSocketExchangeError::ConnectionLimitReached
+        | CodexWebSocketExchangeError::ConnectionLimitReached { .. }
         | CodexWebSocketExchangeError::InvalidSse(_)
         | CodexWebSocketExchangeError::UnexpectedBinaryEvent => UpstreamSendState::Sent,
         CodexWebSocketExchangeError::Transport(_)
@@ -1583,7 +1600,9 @@ pub(super) fn websocket_error_kind(error: &CodexWebSocketExchangeError) -> Provi
             ProviderErrorKind::Unavailable
         }
         CodexWebSocketExchangeError::Upstream(_) => ProviderErrorKind::Unavailable,
-        CodexWebSocketExchangeError::ConnectionLimitReached => ProviderErrorKind::RateLimited,
+        CodexWebSocketExchangeError::ConnectionLimitReached { .. } => {
+            ProviderErrorKind::RateLimited
+        }
         CodexWebSocketExchangeError::Transport(_)
         | CodexWebSocketExchangeError::SendNotStarted
         | CodexWebSocketExchangeError::Connect(_)

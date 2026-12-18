@@ -34,6 +34,7 @@ const form = defineModel<AccountCreateForm>({ required: true })
       v-model:selected-group-ids="form.groupIds"
       v-model:proxy-mode="form.proxyMode"
       v-model:proxy-id="form.proxyId"
+      :provider="form.provider"
       preserve-model-access
       :groups="groups"
       :groups-loading="groupsLoading"

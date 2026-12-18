@@ -235,6 +235,8 @@ pub struct UsageLatencyDetailsView {
     pub first_token_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub openai_processing_ms: Option<u64>,
+    #[serde(flatten)]
+    pub upstream_timings: gateway_core::event::UpstreamTimings,
 }
 
 /// 单次上游尝试展示。

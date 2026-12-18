@@ -2657,6 +2657,7 @@ fn quota_local_usage(account_id: &str, total_tokens: u64) -> AccountUsage {
 pub(super) fn account_record(kind: &str) -> AccountRecord {
     let now = Utc::now();
     AccountRecord {
+        outbound_proxy_summary: None,
         dispatch_hours: Default::default(),
         quota_usage_limits: Default::default(),
         auto_use_quota_credits: false,

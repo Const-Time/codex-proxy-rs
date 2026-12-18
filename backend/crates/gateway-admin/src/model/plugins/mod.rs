@@ -84,6 +84,9 @@ pub struct PluginPage {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginView {
+    pub failure: Option<PluginFailure>,
+    pub consecutive_failures: u32,
+    pub auto_restart_paused: bool,
     pub runtime_load: Option<PluginRuntimeLoad>,
     pub observer: Option<PluginObserverBinding>,
     pub upstream_adapter: Option<PluginUpstreamAdapterBinding>,
@@ -103,6 +106,13 @@ pub struct PluginView {
     pub pages: Vec<PluginPage>,
     pub resources: Vec<PluginResource>,
 }
+/// Only host-defined static diagnostics may cross the management boundary.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct PluginFailure {
+    pub code: &'static str,
+    pub message: &'static str,
+}
+
 /// Counts overlap; absent means no live runtime was available to sample.
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

@@ -55,6 +55,13 @@ impl Provider for InterruptProvider {
         if self.steering {
             return steering_stream(request, control);
         }
+        let control = if number == 2 {
+            control.with_interrupt_policy(
+                gateway_core::engine::response_control::InFlightInterruptPolicy::Reject,
+            )
+        } else {
+            control
+        };
         let active = control.activate(id.clone()).unwrap();
         self.controls.lock().unwrap().push(control);
         let candidate = request.candidate();
@@ -283,6 +290,18 @@ async fn controls_keep_active_response_and_queued_creates_isolated() {
     assert_eq!(
         next(&mut socket).await["response"]["id"],
         "resp_interrupt_2"
+    );
+    send(
+        &mut socket,
+        interrupt("resp_interrupt_2", "discard_partial_items"),
+    )
+    .await;
+    let rejected = next(&mut socket).await;
+    assert_eq!(rejected["type"], "response.interrupt.failed");
+    assert_eq!(rejected["response_id"], "resp_interrupt_2");
+    assert_eq!(
+        provider.controls.lock().unwrap()[2].interrupt("resp_interrupt_2"),
+        Err(ResponseInterruptError::Unsupported)
     );
     assert_eq!(provider.calls.load(Ordering::SeqCst), 3);
     assert_eq!(

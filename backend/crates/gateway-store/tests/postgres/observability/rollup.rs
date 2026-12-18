@@ -129,11 +129,17 @@ async fn hourly_rollups_upgrade_backfills_existing_history_without_changing_fact
             .await
             .unwrap()
     );
-    let after: Vec<serde_json::Value> =
+    let mut after: Vec<serde_json::Value> =
         sqlx::query_scalar("select to_jsonb(mr) from model_requests mr order by id")
             .fetch_all(&db.pool)
             .await
             .unwrap();
+    for row in &mut after {
+        assert_eq!(
+            row.as_object_mut().unwrap().remove("upstream_timings_json"),
+            Some(serde_json::Value::Null)
+        );
+    }
     assert_eq!(before, after);
     compare(
         &db.pool,

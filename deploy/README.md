@@ -361,13 +361,19 @@ OpenAI 主动额度重置卡及其消费结果由上游持有，不写入 Postgr
 清理发生在启动和轮转时；空闲期间过期文件可能暂时多保留。检索时须同时读取 `.log` 与 `.log.gz`。
 
 升级旧配置时删除 `host.logging.file.max_files`；该字段已移除，旧配置会校验失败而不会继续按数量删日志。
-报文开关仍为 `host.logging.request_dump`，默认关闭；开启时原始报文按块完整写入独立文件，
-数据库请求诊断仍是有界摘要，不能用摘要事件数代替全量报文完整性。
+`host.logging.request_dump` 默认关闭。开启后，`host.logging.request_dump_ingress` 默认额外记录
+`/v1/` 和 `/v1beta/` 的 HTTP 请求及响应，包括原始头和正文，可能包含令牌和用户数据。
+如果只需上游报文，可把 `request_dump_ingress` 设为 `false`。数据库请求诊断仍是有界摘要。
 
-普通应用日志使用非阻塞队列，最多排队 64 条、单条最多 64 KiB。队列满或单条过大时整条丢弃，
-不会留下半条 JSON；`file_logging` 报告 `Degraded` 和累计丢弃数。OAuth 恢复日志和显式启用的报文转储
-仍使用有界队列背压以保留完整记录。正常退出会排空已接收记录并同步文件。`file_logging` 在写入/同步失败后
-报告 `Unhealthy`，本次进程内恢复写入也不会清除已有缺口；压缩或清理失败报告 `Degraded`。
+应用、OAuth 恢复和报文转储分别使用非阻塞队列。每个启用的通道默认最多容纳 4096 条记录、64 MiB，
+通过 `host.logging.file.queue_capacity` 和 `queue_size_mb` 调整。每个通道另为 WARN 和 ERROR
+预留 512 条、8 MiB。达到任一上限后无法入队的记录整条丢弃，业务请求继续执行。
+管理员可通过 `GET /api/admin/system/logging` 查看各通道的当前占用、峰值、拒绝数和轮转、同步耗时。
+出现拒绝或写入、同步失败时，`file_logging` 在本进程内持续报告 `Unhealthy`。仅压缩或清理失败时报告 `Degraded`。
+
+`host.logging.file.async_compression` 和 `async_rotation` 默认均关闭。前者将归档压缩移到后台。
+开启前者后才可开启后者，让关闭分片的同步操作在后台执行。异步轮转会延长断电时可能丢失数据的时间窗口。
+正常退出会排空已接收记录并等待同步完成。
 这不是断电、强杀或磁盘故障下的零丢失承诺；已删除的历史文件也不能靠升级恢复。
 容量不足时不会提前删除保留窗口内日志，必须根据完整日期的压缩后实际用量规划空间，并监控磁盘余量和
 健康探针。Docker stdout 的独立轮转不承担应用文件日志的完整保留承诺。

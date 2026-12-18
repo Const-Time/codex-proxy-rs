@@ -150,6 +150,12 @@ export interface Account {
   autoUseQuotaCredits: boolean
   outboundProxyId?: string | null
   outboundProxyEndpoint: string | null
+  outboundProxySummary?: {
+    name: string
+    lastTestSuccess: boolean | null
+    exitIp: string | null
+    location: { country: string, region: string, city: string, timezone: string } | null
+  } | null
   id: string
   name: string
   provider: string

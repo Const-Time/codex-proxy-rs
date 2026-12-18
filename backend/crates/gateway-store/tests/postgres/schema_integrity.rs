@@ -316,7 +316,11 @@ async fn response_model_migration_backfills_only_explicit_valid_openai_reports()
     .await
     .unwrap();
     for row in &mut after {
-        for field in ["parent_request_id", "initiating_plugin_instance_id"] {
+        for field in [
+            "parent_request_id",
+            "initiating_plugin_instance_id",
+            "upstream_timings_json",
+        ] {
             assert_eq!(
                 row.as_object_mut().unwrap().remove(field),
                 Some(Value::Null)

@@ -19,6 +19,7 @@ import { accountModelAccessError, accountModelIdError } from '../utils/modelAcce
 import AccountModelOption from './AccountModelOption.vue'
 
 const props = withDefaults(defineProps<{
+  provider?: string
   accountId?: string
   modelOptions?: SelectOption[]
   modelOptionsLoading?: boolean
@@ -54,9 +55,16 @@ const mode = computed({
 })
 const restricted = computed(() => mode.value === 'allowlist' || mode.value === 'denylist')
 const canAdd = computed(() => Boolean(search.value.trim()) && !model.value?.models.includes(search.value.trim()))
+const imagePresets = computed(() => props.provider === 'openai'
+  ? ['gpt-image-2.6-sunburst', 'gpt-image-2.6-flare', 'gpt-image-2.5-sunburst', 'gpt-image-2.5-flare', 'gpt-image-2']
+  : [])
 const models = computed(() => {
   const suggestions = props.modelOptions?.map(option => ({ id: option.value, label: option.label })) ?? catalog.value
   const entries = new Map(suggestions.map(item => [item.id, { ...item, unavailable: false }]))
+  for (const id of imagePresets.value) {
+    if (!entries.has(id))
+      entries.set(id, { id, label: id, unavailable: false })
+  }
   for (const id of model.value?.models ?? []) {
     if (!entries.has(id))
       entries.set(id, { id, label: id, unavailable: true })
@@ -68,7 +76,7 @@ const models = computed(() => {
 const cleanupCandidates = computed(() => {
   if (mode.value !== 'allowlist' || loading.value || error.value || !catalog.value.length)
     return []
-  const observed = new Set(catalog.value.map(item => item.id))
+  const observed = new Set([...catalog.value.map(item => item.id), ...imagePresets.value])
   return model.value?.models.filter(id => !observed.has(id)) ?? []
 })
 const cleanupCount = computed(() => cleanupSelected.value.filter(id => cleanupCandidates.value.includes(id)).length)

@@ -119,7 +119,7 @@ async fn account_deletion_preserves_history_without_locking_historical_rows() {
         0
     );
     history_lock.rollback().await.unwrap();
-    let after: Vec<serde_json::Value> =
+    let mut after: Vec<serde_json::Value> =
         sqlx::query_scalar("select to_jsonb(r) from model_requests r order by id")
             .fetch_all(&db.pool)
             .await
@@ -129,6 +129,12 @@ async fn account_deletion_preserves_history_without_locking_historical_rows() {
             .fetch_all(&db.pool)
             .await
             .unwrap();
+    for row in &mut after {
+        assert_eq!(
+            row.as_object_mut().unwrap().remove("upstream_timings_json"),
+            Some(serde_json::Value::Null)
+        );
+    }
     assert_eq!(before, after);
     assert_eq!(ops_before, ops_after);
     assert_eq!(

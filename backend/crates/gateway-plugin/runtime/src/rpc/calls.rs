@@ -36,6 +36,7 @@ pub(crate) struct Shared {
 
 struct State {
     failure: Option<RpcError>,
+    failure_uptime: Option<Duration>,
     calls: BTreeMap<u64, PendingCall>,
 }
 
@@ -139,6 +140,7 @@ impl Shared {
         Self {
             state: Mutex::new(State {
                 failure: None,
+                failure_uptime: None,
                 calls: BTreeMap::new(),
             }),
             started_at: Instant::now(),
@@ -155,6 +157,10 @@ impl Shared {
             ),
             cancellations_changed: Notify::new(),
         }
+    }
+
+    pub(super) fn failure_uptime(&self) -> Option<Duration> {
+        self.state().failure_uptime
     }
 
     pub(super) fn failure_diagnostic(&self) -> Option<(&'static str, &'static str)> {
@@ -259,6 +265,7 @@ impl Shared {
                 return;
             }
             state.failure = Some(error.clone());
+            state.failure_uptime = Some(uptime);
             let observer = (!self.expected_stop.load(Ordering::Acquire))
                 .then(|| self.failure_observer.clone())
                 .flatten();
@@ -273,6 +280,13 @@ impl Shared {
             call.finish(Err(error.clone()));
         }
         if let Some(observer) = failure_observer {
+            let (code, message) = error.diagnostic();
+            tracing::warn!(
+                code,
+                message,
+                uptime_ms = uptime.as_millis() as u64,
+                "插件会话异常结束"
+            );
             observer(uptime);
         }
         self.stopped.send_replace(true);

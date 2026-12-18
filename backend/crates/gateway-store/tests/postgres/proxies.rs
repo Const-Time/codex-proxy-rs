@@ -89,6 +89,30 @@ async fn proxy_location_inherits_cached_manual_and_passthrough_policies() {
         )
         .await
         .unwrap();
+    let page = admin_account_store(&database.pool)
+        .list_accounts(
+            gateway_admin::model::accounts::AccountListQuery {
+                page: 1,
+                page_size: PageSize::new(1).unwrap(),
+                provider_kind: None,
+                group_filter: None,
+                search: None,
+                status: None,
+                sort: None,
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let summary = page.items[0]
+        .account
+        .outbound_proxy_summary
+        .as_ref()
+        .unwrap();
+    assert_eq!(summary.name, "Location");
+    assert_eq!(summary.exit_ip, success().exit_ip);
+    assert_eq!(summary.location.as_ref(), Some(&location));
+    assert!(!serde_json::to_string(summary).unwrap().contains("8888"));
     let loaded = accounts
         .load_provider_account("acct_location")
         .await

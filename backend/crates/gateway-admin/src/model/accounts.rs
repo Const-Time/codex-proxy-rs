@@ -36,6 +36,7 @@ pub enum AccountSortField {
     Status,
     PlanType,
     Usage,
+    Groups,
     LastUsedAt,
     ExpiresAt,
 }
@@ -119,6 +120,7 @@ pub struct AccountRecord {
     pub weight: AccountWeight,
     pub model_access: gateway_core::account::AccountModelAccess,
     pub outbound_proxy: Option<gateway_core::account::OutboundProxy>,
+    pub outbound_proxy_summary: Option<super::proxies::AccountProxySummary>,
     pub credential_state: CredentialState,
     pub credential_observed_at: DateTime<Utc>,
     pub quota: QuotaState,

@@ -168,6 +168,10 @@ fn logging_defaults_to_time_retention_and_ignores_removed_count_retention() {
     let config: LoggingConfig = serde_json::from_value(value.clone()).unwrap();
     assert_eq!(config.request_dump_retention_days, 1);
     assert_eq!(config.file.retention_days, 7);
+    assert!(!config.file.async_compression);
+    assert!(!config.file.async_rotation);
+    assert_eq!(config.file.queue_capacity, 4096);
+    assert_eq!(config.file.queue_size_mb, 64);
     assert!(!config.oauth_recovery);
     value["file"]["max_files"] = serde_json::json!(20);
     assert_eq!(
@@ -214,9 +218,14 @@ fn valid_config() -> HostConfig {
                 directory: PathBuf::from(".runtime/logs"),
                 retention_days: 7,
                 max_file_size_mb: 100,
+                queue_capacity: 4096,
+                queue_size_mb: 64,
+                async_compression: false,
+                async_rotation: false,
             },
             oauth_recovery: false,
             request_dump: false,
+            request_dump_ingress: true,
             request_dump_retention_days: 1,
         },
         system_update,

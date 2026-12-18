@@ -2,9 +2,14 @@
 
 use super::*;
 
+pub(crate) struct AdminAccountRow {
+    pub(crate) summary: ProviderAccountSummary,
+    pub(crate) outbound_proxy_summary: Option<gateway_admin::model::proxies::AccountProxySummary>,
+}
+
 pub(crate) struct AdminAccountPageRows {
     pub(crate) config_revision: AdminRevision,
-    pub(crate) accounts: Vec<ProviderAccountSummary>,
+    pub(crate) accounts: Vec<AdminAccountRow>,
     pub(crate) total: u64,
     pub(crate) summary: AccountSummary,
 }
@@ -128,7 +133,15 @@ pub(crate) async fn load_admin_account_page(
              from runtime_settings
             where id = 1
          )
-         select outbound_proxy_request_context(a.outbound_proxy_id) as request_context, coalesce((select max_websocket_connections from outbound_proxies where id = a.outbound_proxy_id), 0) as proxy_ws_capacity, a.outbound_proxy_url, a.id, a.provider_kind, a.name, a.email, a.upstream_user_id,
+         select outbound_proxy_request_context(a.outbound_proxy_id) as request_context,
+                coalesce(proxy.max_websocket_connections, 0) as proxy_ws_capacity,
+                case when proxy.id is not null then jsonb_build_object(
+                    'name', proxy.name, 'lastTestSuccess', proxy.last_test_success,
+                    'exitIp', case when proxy.last_test_success then proxy.last_test_ip end,
+                    'location', case when proxy.last_test_success and proxy.last_test_ip is not null
+                                     then proxy.last_test_location end
+                ) end as proxy_summary,
+                a.outbound_proxy_url, a.id, a.provider_kind, a.name, a.email, a.upstream_user_id,
                 a.upstream_account_id, a.plan_type, a.authentication_kind,
                 a.credential_revision, a.has_refresh_token, a.access_token_expires_at,
                 a.next_refresh_at, a.enabled, a.auto_use_quota_credits,a.dispatch_hours,a.quota_short_term_percent,a.quota_weekly_percent, a.concurrency_limit, a.weight, a.model_access_json,
@@ -155,6 +168,7 @@ pub(crate) async fn load_admin_account_page(
                ) ordered
            ) page on true
            left join provider_accounts a on a.id = page.id
+           left join outbound_proxies proxy on proxy.id = a.outbound_proxy_id
           order by page.page_position"
     );
     // 动态片段只来自上面的封闭排序枚举与固定 usage predicate；所有请求值仍使用 bind。
@@ -198,7 +212,15 @@ pub(crate) async fn load_admin_account_page(
                 .flatten()
                 .map(|_| row)
         })
-        .map(account_summary_from_row)
+        .map(|row| {
+            let proxy = row
+                .try_get::<Option<sqlx::types::Json<_>>, _>("proxy_summary")
+                .map_err(|_| postgres_unavailable("decode account proxy summary"))?;
+            Ok(AdminAccountRow {
+                summary: account_summary_from_row(row)?,
+                outbound_proxy_summary: proxy.map(|value| value.0),
+            })
+        })
         .collect::<StoreResult<Vec<_>>>()
         .map_err(|error| admin_store_error(ENTITY, error))?;
     Ok(AdminAccountPageRows {
@@ -255,6 +277,11 @@ fn admin_account_order(sort: Option<AdminAccountSort>) -> String {
                 end,
                 nullif(btrim(a.email), ''), nullif(btrim(a.upstream_account_id), ''),
                 nullif(btrim(a.upstream_user_id), ''), a.id))"
+        }
+        AdminAccountSortField::Groups => {
+            "(select array_agg(lower(g.name) order by lower(g.name))
+            from account_group_accounts m join account_groups g on g.id = m.account_group_id
+            where m.provider_account_id = a.id)"
         }
         AdminAccountSortField::Email => "a.email",
         AdminAccountSortField::Status => {

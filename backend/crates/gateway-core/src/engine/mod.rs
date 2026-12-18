@@ -784,6 +784,7 @@ pub struct ModelRequestTimings {
     pub first_text_ms: Option<u64>,
     pub first_token_ms: Option<u64>,
     pub provider_processing_ms: Option<u64>,
+    pub upstream_timings: crate::event::UpstreamTimings,
     pub latency_ms: Option<u64>,
 }
 

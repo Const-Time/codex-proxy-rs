@@ -43,6 +43,8 @@ pub(super) struct Delivery {
     status: u16,
     valid: bool,
     streaming: bool,
+    images: bool,
+    image_document: bool,
     websocket: bool,
     original_response_id: Option<String>,
     provider_state: Option<ProviderSessionState>,
@@ -76,6 +78,8 @@ impl Delivery {
             status,
             valid: accepted && (200..=599).contains(&status),
             streaming: format.streaming() && (200..300).contains(&status),
+            images: format.images(),
+            image_document: false,
             websocket: format.websocket(),
             original_response_id: None,
             provider_state: None,
@@ -357,12 +361,24 @@ impl Delivery {
             length = length
                 .checked_add(payload.len())
                 .ok_or(MiddlewareError::InvalidState)?;
-            if length > MAX_BATCH_BYTES {
+            if length > super::stream_batch_limit(self.images && self.streaming) {
                 return Err(MiddlewareError::InvalidState);
             }
             if !payload.is_empty() {
                 if self.streaming {
-                    if self.websocket {
+                    if self.images {
+                        if !self.committed
+                            && bytes.is_empty()
+                            && framing == MiddlewareFraming::JsonDocument
+                        {
+                            self.image_document = true;
+                            self.wire_terminal = true;
+                        } else if self.image_document || framing != MiddlewareFraming::SseEvent {
+                            return Err(MiddlewareError::InvalidState);
+                        } else {
+                            self.wire_terminal |= image_terminal(&payload)?;
+                        }
+                    } else if self.websocket {
                         if framing != MiddlewareFraming::JsonDocument {
                             return Err(MiddlewareError::InvalidState);
                         }
@@ -536,12 +552,33 @@ impl Delivery {
                 self.finished = true;
             }
         }
-        if self.finished && !self.websocket && requires_done_frame(&self.protocol) {
+        if self.finished && !self.images && !self.websocket && requires_done_frame(&self.protocol) {
             self.pending
                 .push_back(Bytes::from_static(DONE_SSE_FRAME.as_bytes()));
         }
         Ok(())
     }
+}
+
+fn image_terminal(payload: &[u8]) -> Result<bool, MiddlewareError> {
+    #[derive(serde::Deserialize)]
+    struct ImageEvent {
+        #[serde(rename = "type")]
+        kind: Option<String>,
+    }
+    let text = std::str::from_utf8(payload).map_err(|_| MiddlewareError::InvalidState)?;
+    let events = parse_sse_events(text).map_err(|_| MiddlewareError::InvalidState)?;
+    Ok(events.into_iter().any(|event| {
+        let data = serde_json::from_str::<ImageEvent>(&event.data).ok();
+        let kind = data
+            .as_ref()
+            .and_then(|d| d.kind.as_deref())
+            .or(event.event.as_deref());
+        matches!(
+            kind,
+            Some("image_generation.completed" | "image_generation.failed" | "error")
+        )
+    }))
 }
 
 fn requires_done_frame(protocol: &str) -> bool {
@@ -580,14 +617,24 @@ pub(in crate::openai) async fn deliver_generation(
     connection: Option<Box<dyn ConnectionGuard>>,
     protocol: &'static str,
 ) -> Response {
-    let (mut delivery, headers) = Delivery::new(
+    deliver_format(
         response,
         super::WireFormat::Generation {
             protocol,
             streaming,
         },
         connection,
-    );
+    )
+    .await
+}
+
+pub(super) async fn deliver_format(
+    response: MiddlewareResponse,
+    format: super::WireFormat,
+    connection: Option<Box<dyn ConnectionGuard>>,
+) -> Response {
+    let protocol = format.protocol();
+    let (mut delivery, headers) = Delivery::new(response, format, connection);
     let status = delivery.status;
     let stream = delivery.streaming;
     let result = async {
@@ -599,6 +646,16 @@ pub(in crate::openai) async fn deliver_generation(
             }
             if delivery.pending.is_empty() {
                 return Err(MiddlewareError::InvalidState);
+            }
+            if delivery.image_document {
+                let document = delivery
+                    .pending
+                    .pop_front()
+                    .ok_or(MiddlewareError::InvalidState)?;
+                while !delivery.finished {
+                    delivery.advance().await?;
+                }
+                return Ok(Some(document.to_vec()));
             }
             return Ok(None);
         }
@@ -730,7 +787,11 @@ fn streaming_response(delivery: Delivery, headers: Vec<MiddlewareHeader>) -> Res
             }
             if let Err(error) = state.advance().await {
                 state.close().await;
-                if native_genai {
+                if state.images {
+                    if !state.wire_terminal {
+                        state.pending.push_back(Bytes::from_static(b"event: error\ndata: {\"type\":\"error\",\"code\":\"incomplete_image_stream\",\"message\":\"Image stream ended before completion\"}\n\n"));
+                    }
+                } else if native_genai {
                     state.pending.push_back(crate::openai::genai::error_frame(
                         StatusCode::BAD_GATEWAY,
                         "Upstream stream ended before completion",
@@ -753,7 +814,7 @@ fn streaming_response(delivery: Delivery, headers: Vec<MiddlewareHeader>) -> Res
                             "Plugin response could not be delivered",
                         )));
                 }
-                if requires_done_frame(&state.protocol) {
+                if !state.images && requires_done_frame(&state.protocol) {
                     state
                         .pending
                         .push_back(Bytes::from_static(DONE_SSE_FRAME.as_bytes()));

@@ -71,7 +71,7 @@ pub enum CodexWebSocketExchangeError {
     Upstream(Box<CodexWebSocketUpstreamError>),
     /// 上游要求结束当前 WebSocket 连接并在新连接上重试。
     #[error("websocket connection limit reached")]
-    ConnectionLimitReached,
+    ConnectionLimitReached { retry_after_seconds: Option<u64> },
     /// 请求依赖的连接本地 previous response 无法在当前连接满足。
     #[error("websocket continuation unavailable: {reason}")]
     ContinuationUnavailable {

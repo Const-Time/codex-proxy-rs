@@ -4,6 +4,7 @@ pub mod http;
 mod maintenance;
 mod management;
 pub mod middleware;
+mod recovery;
 pub mod service;
 mod upstream_adapter;
 pub mod websocket;
@@ -62,6 +63,7 @@ pub struct PluginManager {
     runtime: Arc<dyn PluginRuntime>,
     changes: Mutex<()>,
     active: RwLock<ActivePlugins>,
+    recovery: RwLock<BTreeMap<String, recovery::Recovery>>,
     maintenance_changed: tokio::sync::Notify,
     stopping: gateway_core::lifecycle::CancellationToken,
     retirements: std::sync::Mutex<Vec<Shutdown>>,
@@ -79,6 +81,7 @@ impl PluginManager {
             runtime,
             changes: Mutex::new(()),
             active: RwLock::new(BTreeMap::new()),
+            recovery: RwLock::default(),
             maintenance_changed: tokio::sync::Notify::new(),
             stopping: Default::default(),
             retirements: std::sync::Mutex::default(),
@@ -139,49 +142,49 @@ impl PluginManager {
             if !record.enabled {
                 continue;
             }
-            let artifact = self.store.artifact(&record.artifact_sha256).await;
-            let catalog = artifact
-                .as_ref()
-                .ok()
-                .and_then(|artifact| self.runtime.contributes_model_catalog(&artifact.info).ok())
-                .unwrap_or(true);
-            let restored = async {
-                let artifact = artifact?;
-                self.runtime.validate(&record, &artifact.info, None).await?;
-                let process = self.runtime.prepare(&record, artifact).await?;
-                if let Err(error) = self.validate_candidate(&record, Some(&process), catalog) {
-                    process.stop().await;
-                    return Err(error);
-                }
-                Ok(process)
+            self.track_revision(&record);
+            self.launch(&record).await;
+        }
+        Ok(())
+    }
+
+    fn publish_process(
+        &self,
+        record: &PluginRecord,
+        candidate: Option<Arc<dyn PluginProcess>>,
+        catalog: bool,
+    ) {
+        let auth_candidate = candidate.clone();
+        let old = {
+            let mut active = self
+                .active
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let old = active.remove(&record.id);
+            if let Some(ref old) = old {
+                old.1.revoke();
             }
-            .await;
-            if let Ok(process) = &restored {
-                process.activate();
+            if let Some(candidate) = candidate {
+                candidate.activate();
+                active.insert(record.id.clone(), (record.revision, candidate));
             }
             {
                 let mut publication = self
                     .middleware
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                publication.publish(&record, restored.as_ref().ok().cloned(), catalog);
+                publication.publish(record, auth_candidate.clone(), catalog);
                 publication.rebuild_observers(self.runtime.as_ref(), self.services.clone());
             }
-            if record.frontend_authentication.is_some() {
-                self.publish_authentication(&record, restored.as_ref().ok().cloned());
-            }
-            if let Ok(process) = restored {
-                self.active
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(record.id, (record.revision, process));
-            } else {
-                tracing::warn!(instance_id = record.id, "插件恢复失败，实例保持不可用");
-            }
-        }
+            self.publish_authentication(record, auth_candidate);
+            old
+        };
         self.maintenance_changed.notify_one();
-        Ok(())
+        if let Some((_, old)) = old {
+            self.retire(old);
+        }
     }
+
     // Updates revoke old publications immediately and drain them asynchronously.
     // Keep that same stop future owned until shutdown, including when an update
     // caller or an earlier shutdown waiter disappears.
@@ -303,7 +306,12 @@ impl PluginManager {
                     |(_, p)| (p.status(), p.pages(), p.resources(), p.runtime_load()),
                 )
         };
+        let (failure, consecutive_failures, auto_restart_paused) =
+            self.failure_view(&record, status);
         Ok(PluginView {
+            failure,
+            consecutive_failures,
+            auto_restart_paused,
             runtime_load,
             observer: record.observer,
             upstream_adapter: record.upstream_adapter,
@@ -327,6 +335,9 @@ impl PluginManager {
 }
 #[async_trait]
 impl PluginService for PluginManager {
+    async fn restart(&self, id: &str, revision: u64) -> Result<PluginView, AdminError> {
+        self.restart_failed(id, revision).await
+    }
     async fn check_update(
         &self,
         id: &str,
@@ -698,6 +709,7 @@ impl PluginService for PluginManager {
                         state.epoch.revoke();
                         state.blocked_id = Some(record.id.clone());
                     }
+                    self.forget_recovery(&record.id);
                     // Lost commit acknowledgement or an external change: no stale generation may remain active.
                     let old = self
                         .active
@@ -723,35 +735,8 @@ impl PluginService for PluginManager {
             }
         }
         // No await between persistent CAS and publication; cancelled HTTP requests cannot leave a prepared-only revision.
-        let auth_candidate = candidate.clone();
-        let old = {
-            let mut active = self
-                .active
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let old = active.remove(&record.id);
-            if let Some(ref old) = old {
-                old.1.revoke();
-            }
-            if let Some(candidate) = candidate {
-                candidate.activate();
-                active.insert(record.id.clone(), (record.revision, candidate));
-            }
-            {
-                let mut publication = self
-                    .middleware
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                publication.publish(&record, auth_candidate.clone(), catalog);
-                publication.rebuild_observers(self.runtime.as_ref(), self.services.clone());
-            }
-            self.publish_authentication(&record, auth_candidate);
-            old
-        };
-        self.maintenance_changed.notify_one();
-        if let Some((_, old)) = old {
-            self.retire(old);
-        }
+        self.track_revision(&record);
+        self.publish_process(&record, candidate, catalog);
         let view = self.view(record).await?;
         if let Some(digest) = old_artifact
             .as_ref()
@@ -812,6 +797,7 @@ impl PluginService for PluginManager {
                 }
             }
         }
+        self.forget_recovery(id);
         let old = self
             .active
             .write()

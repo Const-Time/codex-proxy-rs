@@ -85,6 +85,7 @@ const selectedGroupIds = defineModel<string[]>('selectedGroupIds', { required: t
         v-model:selected-group-ids="selectedGroupIds"
         v-model:proxy-mode="proxyMode"
         v-model:proxy-id="proxyId"
+        :provider="account.provider"
         :groups="groups"
         :groups-loading="groupsLoading"
         :disabled="saving"

@@ -1,4 +1,5 @@
 mod request;
+mod stream;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -45,6 +46,7 @@ struct ImageExecution {
     client: AuthenticatedClient,
     captured: Arc<Mutex<Vec<CapturedImageRequest>>>,
     committed_statuses: Arc<Mutex<Vec<u16>>>,
+    stream_frames: std::collections::VecDeque<Bytes>,
     fail_with_upstream_response: bool,
 }
 
@@ -54,6 +56,7 @@ impl ImageExecution {
             client: authenticated_client("sk_images_test"),
             captured: Arc::new(Mutex::new(Vec::new())),
             committed_statuses: Arc::new(Mutex::new(Vec::new())),
+            stream_frames: Default::default(),
             fail_with_upstream_response: false,
         })
     }
@@ -63,6 +66,7 @@ impl ImageExecution {
             client: authenticated_client("sk_images_test"),
             captured: Arc::new(Mutex::new(Vec::new())),
             committed_statuses: Arc::new(Mutex::new(Vec::new())),
+            stream_frames: Default::default(),
             fail_with_upstream_response: true,
         })
     }
@@ -132,7 +136,7 @@ impl ExecutionService for ImageExecution {
             Ok(StartedExecution {
                 request_id: ModelRequestId::new("req_images_test").expect("request ID"),
                 created_at: SystemTime::now(),
-                stream: false,
+                stream: request.metadata.stream,
                 session: Box::new(ImageSession {
                     response: Some(Bytes::from_static(IMAGE_RESPONSE)),
                     response_headers: vec![ProviderResponseHeader::new(
@@ -141,6 +145,7 @@ impl ExecutionService for ImageExecution {
                     )],
                     committed_statuses: Arc::clone(&self.committed_statuses),
                     finalized: Arc::new(AtomicBool::new(false)),
+                    stream_frames: self.stream_frames.clone(),
                     fail_with_upstream_response: self.fail_with_upstream_response,
                 }),
             })
@@ -153,12 +158,34 @@ struct ImageSession {
     response_headers: Vec<ProviderResponseHeader>,
     committed_statuses: Arc<Mutex<Vec<u16>>>,
     finalized: Arc<AtomicBool>,
+    stream_frames: std::collections::VecDeque<Bytes>,
     fail_with_upstream_response: bool,
 }
 
 impl ExecutionSession for ImageSession {
     fn next_event(&mut self) -> BoxFuture<'_, Result<Option<CoordinatedEvent>, EngineError>> {
-        Box::pin(async { unreachable!("buffered image delivery does not stream") })
+        Box::pin(async move {
+            use gateway_core::engine::CommitRequirement;
+            let requirement = if self.committed_statuses.lock().unwrap().is_empty() {
+                CommitRequirement::CommitBeforeDelivery
+            } else {
+                CommitRequirement::AlreadyCommitted
+            };
+            if let Some(frame) = self.stream_frames.pop_front() {
+                self.response = None;
+                return Ok(Some(CoordinatedEvent::single(
+                    ProviderEvent::wire(ProtocolWireEvent::raw_sse("openai", frame).unwrap()),
+                    requirement,
+                )));
+            }
+            if self.response.is_some() {
+                return self.collect_uncommitted().await.map(|mut events| {
+                    Some(CoordinatedEvent::single(events.pop().unwrap(), requirement))
+                });
+            }
+            self.finalized.store(true, Ordering::Release);
+            Ok(None)
+        })
     }
 
     fn collect_uncommitted(&mut self) -> BoxFuture<'_, Result<Vec<ProviderEvent>, EngineError>> {

@@ -52,6 +52,16 @@ pub fn responses_attempt_middleware(
     })
 }
 
+// Base64 image events can exceed the ordinary middleware batch limit.
+// Keep delivery and both sides of the attempt adapter aligned with the SSE decoder.
+fn stream_batch_limit(images: bool) -> usize {
+    if images {
+        gateway_protocol::openai::sse::MAX_SSE_EVENT_BUFFER_BYTES
+    } else {
+        8 * 1024 * 1024
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum WireFormat {
     Responses {
@@ -62,6 +72,7 @@ pub(super) enum WireFormat {
         protocol: &'static str,
     },
     RawJson,
+    Images,
     WebSocket,
 }
 impl WireFormat {
@@ -102,8 +113,12 @@ impl WireFormat {
                     streaming: true,
                     ..
                 }
+                | Self::Images
                 | Self::WebSocket
         )
+    }
+    fn images(self) -> bool {
+        matches!(self, Self::Images)
     }
     fn websocket(self) -> bool {
         matches!(self, Self::WebSocket)

@@ -1,4 +1,5 @@
 //! Host 为系统管理用例提供的进程与操作系统能力。
+use crate::model::system::FileLogMetrics;
 
 use std::pin::Pin;
 
@@ -54,6 +55,11 @@ pub type SystemUpdateEventStream = Pin<Box<dyn Stream<Item = SystemUpdateEvent> 
 /// 版本、自更新、回滚和重启能力；实现唯一归 gateway-host。
 #[async_trait]
 pub trait SystemOperations: Send + Sync {
+    /// 未启用文件日志的宿主没有可报告的通道
+    fn file_log_metrics(&self) -> Vec<FileLogMetrics> {
+        Vec::new()
+    }
+
     async fn version(&self) -> Result<SystemVersion, SystemOperationError>;
 
     async fn update_detail(

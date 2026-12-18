@@ -131,22 +131,33 @@ impl SourceBody {
                 .into_iter()
                 .map(Bytes::from)
                 .collect()
-        } else if self.format.protocol() == "openai" {
+        } else if self.format.images()
+            && let Some(json) = event.wire_event().and_then(|w| w.raw_json_body())
+        {
+            vec![json.clone()]
+        } else if !self.format.images() && self.format.protocol() == "openai" {
             self.encoder.push_sse(&event)
         } else {
             super::super::body::native_sse_payload(&event, self.format.protocol())?
                 .into_iter()
                 .collect()
         };
-        let wire_framing = if self.format.websocket() {
+        let wire_framing = if self.format.websocket()
+            || (self.format.images()
+                && event
+                    .wire_event()
+                    .is_some_and(|w| w.raw_json_body().is_some()))
+        {
             MiddlewareFraming::JsonDocument
         } else {
             MiddlewareFraming::SseEvent
         };
-        if frames.iter().map(Bytes::len).sum::<usize>() > MAX_DOCUMENT_BYTES {
+        if frames.iter().map(Bytes::len).sum::<usize>()
+            > super::super::stream_batch_limit(self.format.images())
+        {
             return Err(MiddlewareError::InvalidState);
         }
-        let terminal = if self.format.protocol() == "openai" {
+        let terminal = if self.format.protocol() == "openai" && !self.format.images() {
             self.encoder.is_completed() || self.encoder.has_wire_failure()
         } else {
             event

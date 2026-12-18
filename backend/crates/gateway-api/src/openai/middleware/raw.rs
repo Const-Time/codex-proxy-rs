@@ -26,6 +26,36 @@ pub(in crate::openai) struct Ingress {
     pub user_agent: Option<String>,
     pub endpoint: &'static str,
 }
+pub(in crate::openai) fn image_stream(operation: &Operation) -> bool {
+    matches!(operation, Operation::GenerateImage(image)
+        if image.kind() == gateway_core::operation::ImageRequestKind::Generation
+        && gateway_protocol::openai::image_generation_stream(image.payload().body()))
+}
+
+pub(in crate::openai) async fn deliver(
+    started: gateway_core::engine::execution::StartedExecution,
+    stream: bool,
+) -> Response {
+    if !stream {
+        return crate::openai::endpoint::collect_raw_json_response(started).await;
+    }
+    let mut response = match super::body::ExecutionBody::response(
+        started.session,
+        super::WireFormat::Images,
+    )
+    .await
+    {
+        Ok(response) => {
+            super::delivery::deliver_format(response, super::WireFormat::Images, None).await
+        }
+        Err(error) => super::delivery::error_response(&error),
+    };
+    if let Ok(id) = HeaderValue::from_str(started.request_id.as_str()) {
+        response.headers_mut().insert("x-gateway-request-id", id);
+    }
+    response
+}
+
 pub(in crate::openai) async fn respond(
     service: OpenAiService,
     registry: PluginMiddlewareRegistry,
@@ -47,11 +77,21 @@ pub(in crate::openai) async fn respond(
             .await;
         return gateway_error_response(&error);
     }
+    let stream = image_stream(&input.operation);
+    let format = if stream {
+        super::WireFormat::Images
+    } else {
+        super::WireFormat::RawJson
+    };
     let context = super::root::context(
         &prepared,
         &input.operation,
         input.endpoint,
-        ClientTransport::HttpJson,
+        if stream {
+            ClientTransport::HttpSse
+        } else {
+            ClientTransport::HttpJson
+        },
         None,
     );
     let root = match super::root::bind(prepared, registry, context) {
@@ -80,7 +120,7 @@ pub(in crate::openai) async fn respond(
             )
             .await
         {
-            Ok(started) => crate::openai::endpoint::collect_raw_json_response(started).await,
+            Ok(started) => deliver(started, stream).await,
             Err(error) => gateway_error_response(&error),
         }
     } else {
@@ -108,12 +148,11 @@ pub(in crate::openai) async fn respond(
                         input.endpoint,
                     )
                     .await?;
-                super::body::ExecutionBody::response(started.session, super::WireFormat::RawJson)
-                    .await
+                super::body::ExecutionBody::response(started.session, format).await
             })
         });
         match plan.run(request, next).await {
-            Ok(response) => super::deliver_middleware_response(response, false, None).await,
+            Ok(response) => super::delivery::deliver_format(response, format, None).await,
             Err(error) => super::delivery::error_response(&error),
         }
     };
@@ -163,6 +202,12 @@ pub(super) fn rewrite(
     // Keep the endpoint kind and frozen routing facts when re-decoding attempt bytes.
     match original {
         Operation::GenerateImage(image) => {
+            if image.kind() == gateway_core::operation::ImageRequestKind::Generation
+                && image_stream(original)
+                    != gateway_protocol::openai::image_generation_stream(request.body())
+            {
+                return Err(MiddlewareError::InvalidState);
+            }
             crate::openai::images::image_operation(request.body().clone(), &headers, image.kind())
                 .map_err(Into::into)
         }

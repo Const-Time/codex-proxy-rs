@@ -227,7 +227,7 @@ impl ExecutionBody {
                     .into_iter()
                     .map(Bytes::from)
                     .collect()
-            } else if self.protocol == "openai" {
+            } else if self.protocol == "openai" && !self.format.images() {
                 let frames = self.encoder.push_sse(&event);
                 if let Some(chat) = &mut self.chat {
                     let frames = chat.stream(frames)?;
@@ -238,6 +238,10 @@ impl ExecutionBody {
                 } else {
                     frames
                 }
+            } else if self.format.images()
+                && let Some(raw) = event.wire_event().and_then(|w| w.raw_json_body())
+            {
+                vec![raw.clone()]
             } else {
                 let frames = native_sse_payload(&event, self.protocol)?
                     .into_iter()
@@ -284,7 +288,12 @@ impl ExecutionBody {
         mut frames: Vec<Bytes>,
         boundary: Option<CommitRequirement>,
     ) {
-        let message_framing = if self.format.websocket() {
+        let message_framing = if self.format.websocket()
+            || (self.format.images()
+                && event
+                    .wire_event()
+                    .is_some_and(|w| w.raw_json_body().is_some()))
+        {
             MiddlewareFraming::JsonDocument
         } else {
             MiddlewareFraming::SseEvent

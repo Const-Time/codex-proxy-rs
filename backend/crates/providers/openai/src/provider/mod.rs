@@ -100,6 +100,7 @@ use crate::transport::{
 mod execution;
 mod failure;
 mod guardian;
+mod images;
 mod messages;
 mod observation;
 mod upstream_adapter;
@@ -751,9 +752,13 @@ impl Provider for CodexProvider {
             selected_transport(&upstream_request)
         };
         let session_http_fallback = requirement.allows_pre_send_http_fallback()
-            && session_affinity
-                .as_ref()
-                .is_some_and(|affinity| self.session_transport_recovery.uses_http(affinity.key()));
+            && session_affinity.as_ref().is_some_and(|affinity| {
+                self.session_transport_recovery.uses_http(
+                    affinity.key(),
+                    context.attempt_index().get() == 1
+                        && context.transport() == AttemptTransport::Default,
+                )
+            });
         let transport = if requirement.requires_websocket() {
             CodexProviderTransport::PreferWebSocket
         } else if context.transport() == AttemptTransport::Fallback || session_http_fallback {

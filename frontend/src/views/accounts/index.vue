@@ -18,6 +18,7 @@ import AccountFilters from './components/AccountFilters.vue'
 import AccountIdentityCell from './components/AccountIdentityCell.vue'
 import AccountOverviewCards from './components/AccountOverviewCards.vue'
 import AccountPlanBadge from './components/AccountPlanBadge.vue'
+import AccountProxyCell from './components/AccountProxyCell.vue'
 import AccountQuotaSummaryCell from './components/AccountQuotaSummaryCell/index.vue'
 import AccountStatusBadge from './components/AccountStatusBadge/index.vue'
 import AccountTableActions from './components/AccountTableActions.vue'
@@ -151,6 +152,7 @@ const {
   modelAccess: batchModelAccess,
   updateScheduling: batchUpdateScheduling,
   catalogAccountId: batchCatalogAccountId,
+  catalogProvider: batchCatalogProvider,
   proxyMode: batchProxyMode,
   proxyId: batchProxyId,
   selectedGroupIds: batchGroupIds,
@@ -313,6 +315,10 @@ watch(showBatchEditModal, (open) => {
               />
             </template>
 
+            <template #outboundProxy="{ row }">
+              <AccountProxyCell :proxy="row.outboundProxySummary ?? null" :endpoint="row.outboundProxyEndpoint" />
+            </template>
+
             <template #status="{ row }">
               <AccountStatusBadge
                 :status="derivedAccountStatus(row)"
@@ -467,6 +473,7 @@ watch(showBatchEditModal, (open) => {
       v-model:proxy-id="batchProxyId"
       v-model:selected-group-ids="batchGroupIds"
       :catalog-account-id="batchCatalogAccountId"
+      :catalog-provider="batchCatalogProvider"
       :selected-count="selectedIds.size"
       :groups="groups"
       :groups-loading="groupsLoading"

@@ -330,3 +330,67 @@ async fn raw_endpoints_propagate_request_settings_to_attempts() {
         f.manager.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn image_stream_preserves_frames_or_json_and_one_settlement_across_mounts() {
+    use tower::ServiceExt;
+    let preview = Bytes::from_static(
+        b"event: image_generation.partial_image\r\ndata: {\"b64_json\":\"AAEC\"}\r\n\r\n",
+    );
+    let completed = Bytes::from_static(
+        b"data: {\"type\":\"image_generation.completed\",\"b64_json\":\"AQI=\"}\n\n",
+    );
+    for (case, mounts) in [
+        vec![],
+        vec![PluginMiddlewareMount::Request],
+        vec![PluginMiddlewareMount::Attempt],
+        vec![
+            PluginMiddlewareMount::Request,
+            PluginMiddlewareMount::Attempt,
+        ],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for streaming in [true, false] {
+            let f = Fixture::with_mounts(Mode::Rewrite, mounts.clone()).await;
+            let json = Bytes::from_static(b"{ \"data\": [1] }\n");
+            let (content_type, expected) = if streaming {
+                *f.effects.image_frames.lock().unwrap() = vec![preview.clone(), completed.clone()];
+                (
+                    "text/event-stream",
+                    [preview.as_ref(), completed.as_ref()].concat(),
+                )
+            } else {
+                *f.effects.raw_response.lock().unwrap() = Some(json.clone());
+                ("application/json", json.to_vec())
+            };
+            let response = f
+                .app
+                .clone()
+                .oneshot(
+                    axum::http::Request::post(ENDPOINTS[0])
+                        .header("authorization", "Bearer sk_middleware")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(r#"{"stream":true,"prompt":"tree"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let mime = response.headers()["content-type"].clone();
+            let output = bytes(response).await;
+            assert_eq!(
+                status,
+                StatusCode::ACCEPTED,
+                "case={case} streaming={streaming} {output:?}"
+            );
+            assert_eq!(mime, content_type);
+            assert_eq!(output.as_ref(), expected.as_slice());
+            f.settled().await;
+            assert_eq!(f.effects.commits.load(Ordering::SeqCst), 1);
+            assert_eq!(f.effects.calls.load(Ordering::SeqCst), 1);
+            f.manager.shutdown().await;
+        }
+    }
+}

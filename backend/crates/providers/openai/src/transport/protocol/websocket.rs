@@ -103,8 +103,10 @@ fn is_websocket_metadata_event(event: Option<&str>) -> bool {
 pub(crate) const WEBSOCKET_CONNECTION_LIMIT_REACHED_CODE: &str =
     "websocket_connection_limit_reached";
 
-/// 若首个可投递 SSE 帧是上游连接寿命限制错误帧，返回其 message。
-pub(crate) fn websocket_connection_limit_message(frame: &[u8]) -> Option<String> {
+/// 从连接寿命拒绝中读取冷却提示。不会将其用作本次重连的延时。
+pub(crate) fn websocket_connection_limit(
+    frame: &[u8],
+) -> Option<super::super::websocket::CodexWebSocketExchangeError> {
     let text = std::str::from_utf8(frame).ok()?;
     let event = gateway_protocol::openai::sse::parse_sse_events(text)
         .ok()?
@@ -116,11 +118,11 @@ pub(crate) fn websocket_connection_limit_message(frame: &[u8]) -> Option<String>
     let value = serde_json::from_str::<Value>(&event.data).ok()?;
     let code = value.pointer("/error/code").and_then(Value::as_str)?;
     (code == WEBSOCKET_CONNECTION_LIMIT_REACHED_CODE).then(|| {
-        value
-            .pointer("/error/message")
-            .and_then(Value::as_str)
-            .unwrap_or("websocket connection limit reached")
-            .to_owned()
+        super::super::websocket::CodexWebSocketExchangeError::ConnectionLimitReached {
+            retry_after_seconds: gateway_protocol::openai::events::retry_after_seconds_from_value(
+                &value,
+            ),
+        }
     })
 }
 

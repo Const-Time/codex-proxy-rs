@@ -252,6 +252,10 @@ impl RpcSession {
             .load(self.limits, self.slots.available_permits())
     }
 
+    pub(crate) fn failure_uptime(&self) -> Option<Duration> {
+        self.shared.failure_uptime()
+    }
+
     /// 仅返回稳定分类与固定文案，绝不展开插件 fault、stderr 或请求内容
     pub(crate) fn diagnostic(&self) -> RpcSessionDiagnostic {
         if let Some((code, message)) = self.shared.failure_diagnostic() {

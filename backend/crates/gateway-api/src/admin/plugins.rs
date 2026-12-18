@@ -25,6 +25,7 @@ pub fn router<S: AdminSessionState + Clone + Send + Sync + 'static>() -> Router<
             "/api/admin/plugins/artifacts/remove",
             post(remove_artifact::<S>),
         )
+        .route("/api/admin/plugins/restart", post(restart::<S>))
         .route("/api/admin/plugins/update", post(update::<S>))
         .route("/api/admin/plugins/check-update", post(check_update::<S>))
         .route(
@@ -366,6 +367,19 @@ async fn mutate<S: AdminSessionState>(
     .map_err(error)?;
     Ok(AdminResponse::new(StatusCode::OK, AdminEnvelope::ok(view)))
 }
+async fn restart<S: AdminSessionState + Send + Sync>(
+    _auth: AdminAuth,
+    State(state): State<S>,
+    AdminJson(Target { id, revision }): AdminJson<Target>,
+) -> Result<impl IntoResponse, AdminError> {
+    let services = state.admin_services().clone();
+    let view = tokio::spawn(async move { services.plugins()?.restart(&id, revision).await })
+        .await
+        .map_err(|_| AdminError::internal())?
+        .map_err(error)?;
+    Ok(AdminResponse::new(StatusCode::OK, AdminEnvelope::ok(view)))
+}
+
 async fn uninstall<S: AdminSessionState + Send + Sync>(
     auth: AdminAuth,
     State(state): State<S>,

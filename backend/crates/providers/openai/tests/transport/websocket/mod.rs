@@ -226,11 +226,12 @@ async fn backend_websocket_should_stream_upstream_for_non_streaming_client_reque
             .unwrap();
         payload
     });
-    let request = CodexResponsesRequest::from_body(
+    let mut request = CodexResponsesRequest::from_body(
         json!({
             "model": "gpt-test",
             "instructions": "collect this response",
-            "input": [],
+            "input": [{"role":"user","prompt_cache_breakpoint":true,"content":[{"type":"input_text","text":"hello","prompt_cache_breakpoint":2}]}],
+            "tools":[{"type":"function","name":"test","description":"a".repeat(64000)}],
             "stream": false,
             "previous_response_id": "resp_previous"
         })
@@ -243,17 +244,40 @@ async fn backend_websocket_should_stream_upstream_for_non_streaming_client_reque
         format!("http://{address}"),
         test_wire_profile(),
     );
+    let original = request.body().clone();
+    let tool_ptr = request.tools().unwrap()[0]["description"]
+        .as_str()
+        .unwrap()
+        .as_ptr();
     let response = timeout(
         Duration::from_secs(5),
-        backend.create_response(
-            &request,
+        backend.create_response_stream_with_pool_account(
+            &mut request,
             request_context("req_non_streaming_ws", Some("acct-non-streaming")),
+            None,
         ),
     )
     .await
     .unwrap()
     .expect("upstream WebSocket response");
+    let response = collect_backend_response(response, Instant::now())
+        .await
+        .unwrap();
     let payload = server.await.unwrap();
+    assert_eq!(&original, request.body());
+    assert_eq!(
+        tool_ptr,
+        request.tools().unwrap()[0]["description"]
+            .as_str()
+            .unwrap()
+            .as_ptr()
+    );
+    assert!(payload["input"][0].get("prompt_cache_breakpoint").is_none());
+    assert!(
+        payload["input"][0]["content"][0]
+            .get("prompt_cache_breakpoint")
+            .is_none()
+    );
     assert_eq!(response.transport, CodexBackendTransport::WebSocket);
     assert!(response.body.contains("resp_non_streaming"));
     assert_eq!(payload["stream"], true);
@@ -1569,7 +1593,7 @@ async fn websocket_connection_limit_should_be_reported_without_transport_retry()
         .expect_err("transport reports rejection");
     assert!(matches!(
         error,
-        CodexClientError::WebSocket(CodexWebSocketExchangeError::ConnectionLimitReached)
+        CodexClientError::WebSocket(CodexWebSocketExchangeError::ConnectionLimitReached { .. })
     ));
     server.await.unwrap();
 }

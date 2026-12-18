@@ -553,6 +553,8 @@ async fn billing_snapshot_survives_later_price_changes_and_usage_detail_reads() 
     )
     .unwrap();
     let mut finalization = successful_core_finalization("req_billing_snapshot");
+    finalization.timings.upstream_timings.upstream_model_ttft_ms =
+        serde_json::Number::from_f64(12.375);
     finalization.cost = billing.calculated_cost().into_estimate();
     ExecutionStore::finalize_model_request(
         &PgExecutionStore::new(database.pool.clone()),
@@ -569,6 +571,10 @@ async fn billing_snapshot_survives_later_price_changes_and_usage_detail_reads() 
     else {
         panic!("persisted billing breakdown must be restored without provider recalculation");
     };
+    assert_eq!(
+        original.request.upstream_timings.upstream_model_ttft_ms,
+        serde_json::Number::from_f64(12.375)
+    );
     assert_eq!(saved.custom_multiplier_bps, 12500);
     assert_eq!(saved.total_amount.amount, "0.000675".parse().unwrap());
     assert_eq!(
@@ -1753,7 +1759,11 @@ async fn entry_migration_recovers_only_recorded_context_and_preserves_historical
             .unwrap();
     super::TEST_MIGRATOR.run(&db.pool).await.unwrap();
     let mut after: serde_json::Value = sqlx::query_scalar("select to_jsonb(mr) - 'billing_multiplier_scope' from model_requests mr where id='req_old_bill'").fetch_one(&db.pool).await.unwrap();
-    for field in ["parent_request_id", "initiating_plugin_instance_id"] {
+    for field in [
+        "parent_request_id",
+        "initiating_plugin_instance_id",
+        "upstream_timings_json",
+    ] {
         assert_eq!(
             after.as_object_mut().unwrap().remove(field),
             Some(serde_json::Value::Null)
