@@ -13,11 +13,11 @@ import {
   computed,
   nextTick,
   onMounted,
-  onScopeDispose,
   shallowRef,
   useTemplateRef,
   watch,
 } from 'vue'
+import { createSidebarToggleGesture } from './sidebarToggleGesture'
 
 interface StoredPosition {
   initialized: boolean
@@ -32,7 +32,6 @@ const emit = defineEmits<{
 
 const edgeGap = 12
 const defaultButtonSize = 48
-const dragClickThreshold = 6
 const storageKey = 'codex-proxy:mobile-sidebar-toggle-position'
 
 const toggleEl = useTemplateRef<HTMLElement>('toggleEl')
@@ -57,10 +56,8 @@ const storedPosition = useStorage<StoredPosition>(
   undefined,
   { mergeDefaults: true, shallow: true },
 )
-const pointerStart = shallowRef({ x: edgeGap, y: 136 })
-const ignoreNextClick = shallowRef(false)
+const gesture = createSidebarToggleGesture(() => emit('open'))
 const positionReady = shallowRef(false)
-let ignoreClickTimer: number | undefined
 
 const bounds = computed(() => {
   const buttonWidth = positiveNumber(toggleWidth.value, defaultButtonSize)
@@ -97,42 +94,6 @@ const toggleStyle = computed<CSSProperties>(() => ({
   transform: `translate3d(${x.value}px, ${y.value}px, 0)`,
   touchAction: 'none',
 }))
-
-function handlePointerDown(event: PointerEvent) {
-  pointerStart.value = { x: event.clientX, y: event.clientY }
-  const target = event.currentTarget
-  if (target instanceof HTMLElement)
-    target.setPointerCapture?.(event.pointerId)
-}
-
-function handlePointerUp(event: PointerEvent) {
-  const target = event.currentTarget
-  if (target instanceof HTMLElement)
-    target.releasePointerCapture?.(event.pointerId)
-
-  const moved = Math.hypot(
-    event.clientX - pointerStart.value.x,
-    event.clientY - pointerStart.value.y,
-  )
-  ignoreNextClick.value = true
-  window.clearTimeout(ignoreClickTimer)
-  ignoreClickTimer = window.setTimeout(() => {
-    ignoreNextClick.value = false
-  }, 320)
-
-  if (moved <= dragClickThreshold) {
-    emit('open')
-  }
-}
-
-function handleClick() {
-  if (isDragging.value || ignoreNextClick.value) {
-    ignoreNextClick.value = false
-    return
-  }
-
-  emit('open')
-}
 
 function defaultPosition() {
   const targetY = Math.round(positiveNumber(viewportHeight.value, 760) * 0.36)
@@ -205,10 +166,6 @@ watch(
   },
   { flush: 'post' },
 )
-
-onScopeDispose(() => {
-  window.clearTimeout(ignoreClickTimer)
-})
 </script>
 
 <template>
@@ -227,9 +184,11 @@ onScopeDispose(() => {
           : 'cursor-grab'
       "
       aria-label="打开侧边栏"
-      @pointerdown="handlePointerDown"
-      @pointerup="handlePointerUp"
-      @click="handleClick"
+      @pointerdown="gesture.start"
+      @pointermove="gesture.move"
+      @pointerup="gesture.end"
+      @pointercancel="gesture.cancel"
+      @click="gesture.click"
     >
       <Menu class="size-5" />
     </button>
