@@ -857,6 +857,12 @@ impl Provider for Effects {
     fn catalog_generation(&self) -> ProviderCatalogGeneration {
         ProviderCatalogGeneration::default()
     }
+    fn image_catalog(&self) -> Option<gateway_core::routing::ProviderImageCatalog> {
+        Some(gateway_core::routing::ProviderImageCatalog {
+            models: &["gpt-image-2"],
+            authentication_kind: "oauth",
+        })
+    }
     async fn query_model_capabilities(
         &self,
     ) -> Result<Vec<ProviderModelCapabilities>, ProviderError> {
@@ -1249,6 +1255,10 @@ impl Fixture {
     }
 
     pub(crate) async fn publish_restricted_group(&self, version: u64, assign_other: bool) {
+        self.publish_group(version, assign_other, false).await;
+    }
+
+    pub(crate) async fn publish_group(&self, version: u64, assign_other: bool, allow_images: bool) {
         use gateway_core::{
             policy::{PlaintextClientApiKey, RateLimits},
             routing::{ConfigRevision, snapshot::*},
@@ -1297,12 +1307,13 @@ impl Fixture {
             )],
             vec![
                 SnapshotAccountGroupFacts::new(group, "Restricted".into(), true)
-                    .with_image_generation(false)
+                    .with_image_generation(allow_images)
                     .with_subagents(false),
                 SnapshotAccountGroupFacts::new(other_group, "Other".into(), true),
             ],
             vec![
-                SnapshotProviderAccountFacts::new(account, "openai"),
+                SnapshotProviderAccountFacts::new(account, "openai")
+                    .with_enabled_authentication(Some("oauth".into())),
                 SnapshotProviderAccountFacts::new(other, "openai"),
             ],
             memberships,

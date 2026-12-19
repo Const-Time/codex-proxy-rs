@@ -794,7 +794,7 @@ pub(crate) fn pricing_catalog()
             )
         })
         .collect();
-    for model in IMAGE_MODELS {
+    for model in PUBLIC_IMAGE_MODELS.iter().chain(DATED_IMAGE_MODELS) {
         let bands = [("standard", IMAGE_TEXT_RATES), ("image", IMAGE_TOKEN_RATES)]
             .into_iter()
             .map(|(band, rates)| {
@@ -821,15 +821,18 @@ pub(crate) fn pricing_catalog()
     catalog
 }
 
-const IMAGE_MODELS: &[&str] = &[
+pub(crate) const PUBLIC_IMAGE_MODELS: &[&str] = &[
     "gpt-image-2",
-    "gpt-image-2-2026-04-21",
     "gpt-image-2.5-sunburst",
-    "gpt-image-2.5-sunburst-2026-09-08",
     "gpt-image-2.5-flare",
-    "gpt-image-2.5-flare-2026-09-08",
     "gpt-image-2.6-sunburst",
     "gpt-image-2.6-flare",
+];
+// 日期版本仍适用内置价格，不作为额外型号展示。
+const DATED_IMAGE_MODELS: &[&str] = &[
+    "gpt-image-2-2026-04-21",
+    "gpt-image-2.5-sunburst-2026-09-08",
+    "gpt-image-2.5-flare-2026-09-08",
 ];
 const IMAGE_TEXT_RATES: TokenRates = TokenRates::new(50_000, 0, 12_500);
 const IMAGE_TOKEN_RATES: TokenRates = TokenRates::new(80_000, 300_000, 20_000);
@@ -849,7 +852,8 @@ pub(crate) fn image_calculated_cost(
     let custom = prices
         .get("openai")
         .and_then(|models| models.get(&request.model));
-    let known = IMAGE_MODELS.contains(&request.model.as_str());
+    let known = PUBLIC_IMAGE_MODELS.contains(&request.model.as_str())
+        || DATED_IMAGE_MODELS.contains(&request.model.as_str());
     let rates = |band, builtin| {
         custom
             .and_then(|p| p.bands.get(band))

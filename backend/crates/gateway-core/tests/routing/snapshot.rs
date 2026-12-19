@@ -74,6 +74,13 @@ impl Provider for TestCatalogProvider {
         ProviderCatalogGeneration::new(0)
     }
 
+    fn image_catalog(&self) -> Option<gateway_core::routing::ProviderImageCatalog> {
+        Some(gateway_core::routing::ProviderImageCatalog {
+            models: &["image-a", "image-b", "image-c"],
+            authentication_kind: "oauth",
+        })
+    }
+
     async fn query_model_capabilities(
         &self,
     ) -> Result<Vec<ProviderModelCapabilities>, ProviderError> {
@@ -419,6 +426,107 @@ fn catalog_visibility_requires_a_source_account_in_the_current_scope() {
             !snapshot.public_model_profiles_for_scope(scope).is_empty(),
             visible
         );
+    }
+}
+
+#[test]
+fn image_models_require_one_eligible_account_with_both_account_and_group_access() {
+    use gateway_core::account::{AccountModelAccess, AccountModelAccessMode, ProviderAccountId};
+    use gateway_core::routing::AccountGroupId;
+
+    let member = ProviderAccountId::new("acct_member").unwrap();
+    let outside = ProviderAccountId::new("acct_outside").unwrap();
+    let key = ProviderAccountId::new("acct_api_key").unwrap();
+    let group = AccountGroupId::new("grp_00000000000000000000000000000001").unwrap();
+    let account_access = AccountModelAccess::new(
+        AccountModelAccessMode::Allowlist,
+        vec!["image-a".into(), "image-b".into()],
+    )
+    .unwrap();
+    let group_access =
+        AccountModelAccess::new(AccountModelAccessMode::Denylist, vec!["image-b".into()]).unwrap();
+    // 有些兼容上游的文本目录也会列出生图型号，不能由此向 API Key 账号开放 Images。
+    let collision = ProviderModelCapabilities::new(
+        UpstreamModelId::new("image-c").unwrap(),
+        ModelCapabilities::new([OperationKind::Generate].into(), None),
+    );
+    for (auth, catalog) in [
+        (Some("oauth"), TestCatalogProvider::Unavailable),
+        (
+            Some("api_key"),
+            TestCatalogProvider::Entries(vec![collision]),
+        ),
+        (None, TestCatalogProvider::Empty),
+    ] {
+        let facts = SnapshotFacts::new(
+            revision(1),
+            revision(1),
+            SettingsValues::new(
+                3,
+                0,
+                "smart",
+                BTreeMap::from([
+                    ("alias".into(), "image-a".into()),
+                    ("image-a".into(), "text".into()),
+                ]),
+                None,
+                None,
+            ),
+            vec![SnapshotClientPolicyFacts::new(
+                ClientApiKeyId::new("key_image").unwrap(),
+                PlaintextClientApiKey::new("sk_image").unwrap(),
+                vec![group.clone()],
+                RateLimits::unlimited(),
+            )],
+            vec![
+                SnapshotAccountGroupFacts::new(group.clone(), "Images".into(), true)
+                    .with_model_access(group_access.clone()),
+            ],
+            vec![
+                SnapshotProviderAccountFacts::new(member.clone(), "alpha")
+                    .with_enabled_authentication(auth.map(str::to_owned))
+                    .with_model_access(account_access.clone()),
+                SnapshotProviderAccountFacts::new(outside.clone(), "alpha")
+                    .with_enabled_authentication(Some("oauth".into())),
+                SnapshotProviderAccountFacts::new(key.clone(), "alpha")
+                    .with_enabled_authentication(Some("api_key".into())),
+            ],
+            vec![
+                SnapshotAccountGroupMemberFacts::new(group.clone(), member.clone()),
+                SnapshotAccountGroupMemberFacts::new(group.clone(), key.clone()),
+            ],
+        );
+        let providers = ProviderRegistry::new([Arc::new(catalog) as Arc<dyn Provider>]).unwrap();
+        let snapshot = block_on(
+            RuntimeSnapshotCompiler::new(
+                Arc::new(TestSnapshotStore::new(Ok(facts))),
+                Arc::new(providers),
+            )
+            .compile(),
+        )
+        .unwrap();
+        let scope = snapshot.client_policies().next().unwrap().account_scope();
+        let listed = snapshot.public_models_for_scope(scope);
+        let expected = if auth == Some("oauth") {
+            vec![PublicModelId::new("image-a").unwrap()]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(listed, expected);
+        for name in ["image-a", "image-b", "image-c", "alias", "text"] {
+            let id = PublicModelId::new(name).unwrap();
+            assert_eq!(
+                snapshot.contains_public_model_for_scope(&id, scope),
+                listed.contains(&id),
+                "{name}"
+            );
+        }
+        assert!(
+            !snapshot
+                .public_models()
+                .contains(&PublicModelId::new("image-a").unwrap())
+        );
+        assert!(snapshot.public_model_profiles_for_scope(scope).is_empty());
     }
 }
 

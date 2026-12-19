@@ -56,6 +56,61 @@ async fn group_permissions_run_before_http_request_middleware() {
 }
 
 #[tokio::test]
+async fn image_models_follow_group_permissions_without_changing_the_codex_catalog() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    let f = Fixture::new(Mode::Rewrite, false).await;
+    let get = async |path: &str| {
+        let response = f
+            .app
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header("authorization", "Bearer sk_middleware")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        (
+            response.status(),
+            serde_json::from_slice::<serde_json::Value>(&bytes(response).await).unwrap(),
+        )
+    };
+    for (version, allowed) in [(2, true), (3, false)] {
+        f.publish_group(version, false, allowed).await;
+        let (status, list) = get("/v1/models").await;
+        assert_eq!(status, StatusCode::OK);
+        let data = list["data"].as_array().unwrap();
+        let images = data
+            .iter()
+            .filter(|item| item["id"] == "gpt-image-2")
+            .collect::<Vec<_>>();
+        assert_eq!(images.len(), usize::from(allowed));
+        assert!(data.iter().any(|item| item["id"] == "model-a"));
+        let (status, detail) = get("/v1/models/gpt-image-2").await;
+        if allowed {
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(images[0], &detail);
+        } else {
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert_eq!(detail["error"]["code"], "model_not_found");
+        }
+        let (status, codex) = get("/v1/models?client_version=0.155.0").await;
+        assert_eq!(status, StatusCode::OK);
+        let slugs = codex["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|model| model["slug"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(slugs, ["model-a", "model-b"]);
+    }
+    assert_eq!(f.effects.calls.load(Ordering::SeqCst), 0);
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
 async fn catalog_alias_is_listed_and_executes_through_json_and_sse_with_one_charge() {
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;

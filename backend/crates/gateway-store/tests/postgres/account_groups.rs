@@ -870,6 +870,38 @@ fn context(request_id: &str) -> MutationContext {
     }
 }
 
+#[tokio::test]
+async fn snapshot_exposes_authentication_only_for_enabled_accounts() {
+    use gateway_store::postgres::{PgRuntimeSnapshotRepository, RuntimeSnapshotRepository};
+
+    let Some(db) = TestDatabase::create("snapshot_authentication").await else {
+        return;
+    };
+    seed_account(&db.pool, "acct_off", "openai", "Disabled").await;
+    seed_account(&db.pool, "acct_on", "openai", "Enabled").await;
+    sqlx::query("update provider_accounts set enabled = false where id = 'acct_off'")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let snapshot = PgRuntimeSnapshotRepository::new(db.pool.clone())
+        .load_runtime_snapshot()
+        .await
+        .unwrap();
+    let kinds = snapshot
+        .provider_accounts
+        .iter()
+        .map(|account| {
+            (
+                account.id.as_str(),
+                account.enabled_authentication_kind.as_deref(),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(kinds["acct_off"], None);
+    assert_eq!(kinds["acct_on"], Some("oauth"));
+    db.close().await;
+}
+
 async fn seed_account(pool: &sqlx::PgPool, id: &str, provider: &str, name: &str) {
     sqlx::query(
         "insert into provider_accounts (

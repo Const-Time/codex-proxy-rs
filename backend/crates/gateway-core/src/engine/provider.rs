@@ -536,6 +536,11 @@ pub trait Provider: Send + Sync {
     /// 返回当前进程已经成功发布的目录代次。
     fn catalog_generation(&self) -> ProviderCatalogGeneration;
 
+    /// 声明独立生图端点支持的公开型号，不查询上游。
+    fn image_catalog(&self) -> Option<crate::routing::ProviderImageCatalog> {
+        None
+    }
+
     /// 解释 Provider 差异化观测字段；不参与路由和传输。
     fn request_observation(
         &self,
@@ -763,6 +768,12 @@ impl ProviderRegistry {
 impl crate::routing::ProviderCatalogPort for ProviderRegistry {
     fn catalog_generations(&self) -> BTreeMap<ProviderKind, ProviderCatalogGeneration> {
         self.catalog_generations()
+    }
+    fn image_catalog(
+        &self,
+        provider: &ProviderKind,
+    ) -> Option<crate::routing::ProviderImageCatalog> {
+        self.get(provider)?.image_catalog()
     }
     fn query_model_capabilities(
         &self,

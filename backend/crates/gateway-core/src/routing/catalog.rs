@@ -49,8 +49,17 @@ pub trait ModelCatalogValidator: Send + Sync {
     ) -> Result<(), super::snapshot::RuntimeSnapshotCompileError>;
 }
 
+/// 独立 Images 端点的公开型号与所需认证方式，不参与文本模型路由。
+pub struct ProviderImageCatalog {
+    pub models: &'static [&'static str],
+    pub authentication_kind: &'static str,
+}
+
 pub trait ProviderCatalogPort: Send + Sync {
     fn catalog_generations(&self) -> BTreeMap<ProviderKind, ProviderCatalogGeneration>;
+    fn image_catalog(&self, _provider: &ProviderKind) -> Option<ProviderImageCatalog> {
+        None
+    }
     fn query_model_capabilities(
         &self,
         provider: &ProviderKind,

@@ -55,6 +55,7 @@ pub struct SnapshotAccountGroupData {
 pub struct SnapshotProviderAccountData {
     pub id: String,
     pub provider_kind: String,
+    pub enabled_authentication_kind: Option<String>,
     pub model_access: gateway_core::account::AccountModelAccess,
 }
 
@@ -186,6 +187,7 @@ impl SnapshotStorePort for PgRuntimeSnapshotRepository {
                     ProviderAccountId::new(account.id)
                         .map(|id| {
                             SnapshotProviderAccountFacts::new(id, account.provider_kind)
+                                .with_enabled_authentication(account.enabled_authentication_kind)
                                 .with_model_access(account.model_access)
                         })
                         .map_err(|_| SnapshotStoreError::unavailable())
@@ -360,18 +362,21 @@ async fn load_provider_accounts(
         (
             String,
             String,
+            Option<String>,
             sqlx::types::Json<gateway_core::account::AccountModelAccess>,
         ),
-    >("select id, provider_kind, model_access_json from provider_accounts order by id")
+    >("select id, provider_kind, case when enabled then authentication_kind end, model_access_json
+       from provider_accounts order by id")
     .fetch_all(&mut **transaction)
     .await
     .map_err(|_| postgres_unavailable("load snapshot provider accounts"))
     .map(|rows| {
         rows.into_iter()
             .map(
-                |(id, provider_kind, model_access)| SnapshotProviderAccountData {
+                |(id, provider_kind, enabled_authentication_kind, model_access)| SnapshotProviderAccountData {
                     id,
                     provider_kind,
+                    enabled_authentication_kind,
                     model_access: model_access.0,
                 },
             )

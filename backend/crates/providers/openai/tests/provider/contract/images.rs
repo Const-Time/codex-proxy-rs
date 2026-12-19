@@ -13,6 +13,23 @@ const COMPLETE: &str = concat!(
 );
 const DONE: &str = "data: [DONE]\n\n";
 
+#[tokio::test]
+async fn images_publish_only_the_five_undated_oauth_presets() {
+    let provider = provider(&Arc::new(MemoryAccountStore::default()));
+    let catalog = provider.image_catalog().unwrap();
+    assert_eq!(catalog.authentication_kind, "oauth");
+    assert_eq!(
+        catalog.models,
+        [
+            "gpt-image-2",
+            "gpt-image-2.5-sunburst",
+            "gpt-image-2.5-flare",
+            "gpt-image-2.6-sunburst",
+            "gpt-image-2.6-flare",
+        ]
+    );
+}
+
 async fn run(
     upstream: &str,
     media: &str,

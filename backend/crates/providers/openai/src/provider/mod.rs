@@ -231,6 +231,13 @@ impl Provider for CodexProvider {
         self.catalog.catalog_generation()
     }
 
+    fn image_catalog(&self) -> Option<gateway_core::routing::ProviderImageCatalog> {
+        Some(gateway_core::routing::ProviderImageCatalog {
+            models: crate::transport::usage::PUBLIC_IMAGE_MODELS,
+            authentication_kind: crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH,
+        })
+    }
+
     fn request_observation(
         &self,
         operation: &Operation,

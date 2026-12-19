@@ -185,7 +185,13 @@ OAuth 账号在客户端使用 HTTP/SSE 时仍可能选择上游 WebSocket。API
 `GET /v1/models` 默认返回 OpenAI 兼容列表 `{"object": "list", "data": [...]}`；请求携带非空
 `client_version` query 参数（Codex 客户端）时改为返回 Codex 专用目录合同 `{"models": [...]}`。
 
-全局模型映射只提供别名。列表与单模型详情按映射链的最终目标检查当前 Key 的账号范围、来源账号和模型权限。
+普通列表和单模型详情还会展示可用的 OpenAI 生图型号，包括 `gpt-image-2`、
+`gpt-image-2.5-sunburst`、`gpt-image-2.5-flare`、`gpt-image-2.6-sunburst` 和 `gpt-image-2.6-flare`。
+当前 Key 须允许生图，且授权范围内至少有一个已启用的 OpenAI OAuth 账号同时满足该型号的账号和分组限制。
+不可见的型号在详情接口返回 `404 model_not_found`。目录不实时探测上游额度或可用性。
+这些预设仅用于发现 Images 端点的型号，不加入 Codex 专用目录，也不参与文本模型映射。
+
+全局模型映射只提供文本模型别名。列表与单模型详情按映射链的最终目标检查当前 Key 的账号范围、来源账号和模型权限。
 例如配置 `a → b → c` 后，只有当前 Key 能从同一个 Provider 的目录看到 `c` 时，才展示 `a` 和 `b`。
 如果目标缺失，即使目录里有同名的原模型 `a`，也不会展示它或沿用它的画像，详情返回 `404 model_not_found`。
 目标重新出现在授权目录后，别名随目录更新恢复。目录暂时不可用时，直接请求仍遵循原有的 Provider 转发规则。

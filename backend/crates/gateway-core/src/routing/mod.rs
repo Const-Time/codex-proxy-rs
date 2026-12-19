@@ -7,7 +7,7 @@ pub mod snapshot;
 pub use catalog::{
     ContributedModelAlias, ContributedModelCatalog, ModelCatalogValidator,
     ProviderCatalogGeneration, ProviderCatalogPort, ProviderCatalogUnavailable,
-    ProviderModelCapabilities, ProviderModelContent, ProviderModelDescriptor,
+    ProviderImageCatalog, ProviderModelCapabilities, ProviderModelContent, ProviderModelDescriptor,
     PublicModelDescriptor,
 };
 

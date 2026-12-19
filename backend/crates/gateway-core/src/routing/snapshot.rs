@@ -75,6 +75,7 @@ fn scoped_model_accounts(
 const MAXIMUM_SNAPSHOT_STABILITY_ATTEMPTS: usize = 4;
 
 type ModelCatalogAccounts = BTreeMap<ProviderKind, BTreeMap<String, BTreeSet<ProviderAccountId>>>;
+type ImageModelAccounts = BTreeMap<PublicModelId, Arc<[ProviderAccountId]>>;
 
 /// Store 读取到的一个启用 Client API Key 策略事实。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,6 +174,7 @@ impl SnapshotAccountGroupFacts {
 pub struct SnapshotProviderAccountFacts {
     account_id: ProviderAccountId,
     provider_kind: String,
+    enabled_authentication_kind: Option<String>,
     model_access: crate::account::AccountModelAccess,
 }
 
@@ -182,12 +184,19 @@ impl SnapshotProviderAccountFacts {
         Self {
             account_id,
             provider_kind: provider_kind.into(),
+            enabled_authentication_kind: None,
             model_access: crate::account::AccountModelAccess::all(),
         }
     }
 }
 
 impl SnapshotProviderAccountFacts {
+    #[must_use]
+    pub fn with_enabled_authentication(mut self, kind: Option<String>) -> Self {
+        self.enabled_authentication_kind = kind;
+        self
+    }
+
     #[must_use]
     pub fn with_model_access(mut self, model_access: crate::account::AccountModelAccess) -> Self {
         self.model_access = model_access;
@@ -388,8 +397,29 @@ async fn compile_runtime_snapshot(
     // 目录查询失败表示未知；查询成功后，即使为空，也必须与“已知缺少模型”区分。
     let mut provider_models = Vec::new();
     let mut catalog_accounts: ModelCatalogAccounts = BTreeMap::new();
+    let mut image_accounts = ImageModelAccounts::new();
     let mut known_provider_catalogs = BTreeSet::new();
     for provider in &provider_kinds {
+        // 即使复用文本目录，也要按本次配置重新选择启用且认证方式匹配的账号。
+        if let Some(catalog) = providers.image_catalog(provider) {
+            let accounts: Arc<[_]> = facts
+                .provider_accounts
+                .iter()
+                .filter(|account| {
+                    account.provider_kind == provider.as_str()
+                        && account.enabled_authentication_kind.as_deref()
+                            == Some(catalog.authentication_kind)
+                })
+                .map(|account| account.account_id.clone())
+                .collect();
+            for &name in catalog.models {
+                let id = PublicModelId::new(name)
+                    .map_err(|_| RuntimeSnapshotCompileError::InvalidData)?;
+                if image_accounts.insert(id, Arc::clone(&accounts)).is_some() {
+                    return Err(RuntimeSnapshotCompileError::InvalidData);
+                }
+            }
+        }
         if let Some(previous) = previous {
             if let Some(accounts) = previous.model_catalog_accounts.get(provider) {
                 catalog_accounts.insert(provider.clone(), accounts.clone());
@@ -577,7 +607,8 @@ async fn compile_runtime_snapshot(
         client_policies,
     )
     .map_err(|_| RuntimeSnapshotCompileError::InvalidData)
-    .map(|snapshot| {
+    .map(|mut snapshot| {
+        snapshot.image_model_accounts = Arc::new(image_accounts);
         snapshot
             .with_values(facts.settings, compiled)
             .with_account_directory(account_directory)
@@ -600,6 +631,7 @@ pub struct RuntimeSnapshot {
     provider_catalog_generations: Arc<BTreeMap<ProviderKind, ProviderCatalogGeneration>>,
     known_provider_catalogs: Arc<BTreeSet<ProviderKind>>,
     model_catalog_accounts: Arc<ModelCatalogAccounts>,
+    image_model_accounts: Arc<ImageModelAccounts>,
     account_directory: Arc<RuntimeAccountDirectory>,
     client_policies: Arc<BTreeMap<ClientApiKeyId, ClientPolicy>>,
     min_codex_client_versions: CodexClientMinVersions,
@@ -728,6 +760,7 @@ impl RuntimeSnapshot {
             provider_catalog_generations: Arc::new(BTreeMap::new()),
             known_provider_catalogs: Arc::new(known_provider_catalogs),
             model_catalog_accounts: Arc::default(),
+            image_model_accounts: Arc::default(),
             account_directory: Arc::new(RuntimeAccountDirectory::default()),
             client_policies: Arc::new(client_policy_map),
             min_codex_client_versions: CodexClientMinVersions::default(),
@@ -920,7 +953,7 @@ impl RuntimeSnapshot {
     /// 合并冻结账号范围内实际存在 Provider 的公开模型。
     #[must_use]
     pub fn public_models_for_scope(&self, scope: &FrozenAccountScope) -> Vec<PublicModelId> {
-        scope
+        let mut models = scope
             .provider_kinds()
             .iter()
             .flat_map(|provider| {
@@ -928,9 +961,15 @@ impl RuntimeSnapshot {
                     .into_iter()
                     .filter(|model| self.catalog_model_allowed_for_scope(provider, model, scope))
             })
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect()
+            .collect::<BTreeSet<_>>();
+        for model in self.image_model_accounts.keys() {
+            if self.contains_public_model_for_scope(model, scope) {
+                models.insert(model.clone());
+            } else {
+                models.remove(model);
+            }
+        }
+        models.into_iter().collect()
     }
 
     /// Publish only models with an explicit native wire contract for this endpoint.
@@ -1078,6 +1117,13 @@ impl RuntimeSnapshot {
         public_model: &PublicModelId,
         scope: &FrozenAccountScope,
     ) -> bool {
+        // Images 按原始型号选账号。即使文本目录或别名同名，也不能绕过生图权限。
+        if let Some(accounts) = self.image_model_accounts.get(public_model) {
+            return scope.allows_image_generation()
+                && accounts
+                    .iter()
+                    .any(|id| scope.allows_model(id, public_model.as_str()));
+        }
         scope
             .provider_kinds()
             .iter()
