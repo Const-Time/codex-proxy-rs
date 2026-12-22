@@ -57,7 +57,7 @@ pub use quota::{
     CodexQuotaFact, CodexQuotaRefreshPolicy, CodexQuotaSyncSummary, CodexQuotaWindow,
     CodexQuotaWindowKind, CodexQuotaWindowRole, CodexResetCreditsError, parse_codex_quota_usage,
 };
-pub(crate) use quota::{DEFAULT_RATE_LIMIT_COOLDOWN, observed_quota_window};
+pub(crate) use quota::{IMAGE_RATE_LIMIT_SCOPE, observed_quota_window, rate_limit_deadline};
 pub use refresh::{
     CodexCredentialRefreshError, CodexCredentialRefreshOutcome, CodexCredentialRefreshService,
     DueCodexCredential,

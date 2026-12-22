@@ -352,6 +352,39 @@ async fn invalid_messages_sse_never_creates_a_deliverable_prelude() {
 }
 
 #[tokio::test]
+async fn messages_rate_limit_uses_body_delay_when_header_is_missing() {
+    for (error, seconds) in [
+        (
+            json!({"type":"rate_limit_error","message":"Please wait","retry_after_seconds":9}),
+            9,
+        ),
+        (
+            json!({"type":"rate_limit_error","message":"Please try again in 459ms."}),
+            1,
+        ),
+    ] {
+        let (server, _, provider, request) = messages_fixture().await;
+        Mock::given(method("POST"))
+            .and(path("/anthropic/v1/messages"))
+            .respond_with(ResponseTemplate::new(429).set_body_json(json!({"error":error})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut stream = provider
+            .execute(
+                request,
+                context("req_messages_rate_limit", CancellationToken::new()),
+            )
+            .await
+            .unwrap();
+        let (_, failure) = precommit::stream_failure(&mut stream).await;
+        assert_eq!(failure.kind(), ProviderErrorKind::RateLimited);
+        assert_eq!(failure.upstream_status(), Some(429));
+        assert_eq!(failure.retry_after(), Some(Duration::from_secs(seconds)));
+    }
+}
+
+#[tokio::test]
 async fn messages_redirect_retains_only_upstream_status() {
     let (server, _, provider, request) = messages_fixture().await;
     Mock::given(method("POST"))

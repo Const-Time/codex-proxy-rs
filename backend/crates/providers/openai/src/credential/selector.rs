@@ -13,11 +13,12 @@ use gateway_core::account::{
 };
 use gateway_core::engine::{AttemptContext, ContinuationAttempt};
 use gateway_core::provider_ports::{
-    ProviderLeaseAcquisition, ProviderLeaseGuard, ProviderLeasePort, ProviderLeaseRequest,
-    ProviderSchedulingLeaseRequest, ProviderSessionAffinityKey, ProviderSessionAffinityPort,
-    ProviderSessionExclusionPort, ProviderSessionExclusions, ProviderStoreError,
+    ProviderCooldownScope, ProviderLeaseAcquisition, ProviderLeaseGuard, ProviderLeasePort,
+    ProviderLeaseRequest, ProviderSchedulingLeaseRequest, ProviderSessionAffinityKey,
+    ProviderSessionAffinityPort, ProviderSessionExclusionPort, ProviderSessionExclusions,
+    ProviderStoreError,
 };
-use gateway_core::routing::ProviderKind;
+use gateway_core::routing::{ProviderKind, UpstreamModelId};
 use secrecy::ExposeSecret;
 use thiserror::Error;
 use url::Url;
@@ -26,7 +27,7 @@ use super::ApiKeyProtocol;
 use super::affinity::{CODEX_ROOT_SESSION_TTL, CodexSessionAffinity};
 use super::catalog::CodexCredentialCatalogService;
 use super::cookie::CodexCookiePolicy;
-use super::quota::CodexCredentialQuotaService;
+use super::quota::{CodexCredentialQuotaService, IMAGE_RATE_LIMIT_SCOPE};
 use super::refresh::refresh_recovery_deadline;
 use super::repository::{CodexCredentialRepository, CredentialRepositoryError};
 use super::security::CodexRuntimeAuthentication;
@@ -528,7 +529,7 @@ impl CodexCredentialSelector {
             .await
             .map_err(|_| CredentialSelectionError::Store)?;
         let listed_count = accounts.len();
-        let mut image_ineligible = BTreeSet::new();
+        let mut image_only_exclusions = BTreeSet::new();
         let image_request = matches!(
             model_catalog_eligibility,
             ModelCatalogEligibility::Endpoint { image: true, .. }
@@ -591,7 +592,7 @@ impl CodexCredentialSelector {
                         && within_scope
                         && matches!(reason, "model_policy" | "oauth_required")
                     {
-                        image_ineligible.insert(account.id().clone());
+                        image_only_exclusions.insert(account.id().clone());
                     }
                 }
                 reason.is_none()
@@ -644,26 +645,27 @@ impl CodexCredentialSelector {
                 }
             }
         }
-        let (mut rate_limits, model_limits) = if diagnostic {
+        let (rate_limits, scoped_limits) = if diagnostic {
             Default::default()
         } else {
-            let model = match model_catalog_eligibility {
+            let scope = match model_catalog_eligibility {
+                ModelCatalogEligibility::Endpoint { image: true, .. } => {
+                    Some(IMAGE_RATE_LIMIT_SCOPE)
+                }
                 ModelCatalogEligibility::Required(model)
                     if request.protocol == CredentialProtocol::Responses =>
                 {
-                    Some(model)
+                    UpstreamModelId::new(model)
+                        .ok()
+                        .map(ProviderCooldownScope::upstream_model)
                 }
                 _ => None,
             };
             tokio::join!(
                 self.quota.rate_limits(&accounts),
-                self.quota.model_limits(&accounts, model)
+                self.quota.scoped_limits(&accounts, scope.as_ref())
             )
         };
-        for (id, until) in &model_limits {
-            let account = rate_limits.entry(id.clone()).or_default();
-            *account = Some(account.map_or(*until, |value| value.max(*until)));
-        }
         let account_ids = accounts
             .iter()
             .map(|account| account.id().clone())
@@ -677,9 +679,21 @@ impl CodexCredentialSelector {
             )
             .await?;
         let round_robin_cursor = scheduling.round_robin_cursor();
+        let now = SystemTime::now();
         let candidates = accounts
             .into_iter()
             .map(|account| {
+                let account_limit = rate_limits.get(account.id()).copied().flatten();
+                let scoped_limit = scoped_limits.get(account.id()).copied();
+                // 即使图片冷却已到期或上游指定零等待，本次重试仍会排除刚拒绝的账号。
+                // 仅在该账号对文本仍健康时保留原绑定。
+                if image_request
+                    && (scoped_limit.is_some()
+                        || request.attempt.excluded_accounts().contains(account.id()))
+                    && account.status_projection(now, account_limit).status == AccountStatus::Normal
+                {
+                    image_only_exclusions.insert(account.id().clone());
+                }
                 let health = self
                     .account_feedback
                     .scheduling_signals(&self.provider_kind, account.id());
@@ -698,7 +712,7 @@ impl CodexCredentialSelector {
                         first_output_latency_ms: None,
                     })
                     .with_provider_quota(self.quota.scheduling_signals(&account))
-                    .with_rate_limit(rate_limits.get(account.id()).copied().flatten())
+                    .with_rate_limit(account_limit.max(scoped_limit))
                     .with_recent_requests(self.account_feedback.recent_requests(
                         &self.provider_kind,
                         account.id(),
@@ -746,11 +760,6 @@ impl CodexCredentialSelector {
             )
             .await
         };
-        // An image can borrow an eligible credential without claiming the text session.
-        let preserves_session_binding = pinned_account.is_none()
-            && affinity
-                .bound_account()
-                .is_some_and(|id| image_ineligible.contains(id));
         let cyber_policy_scope = self
             .prepare_cyber_policy_scope(cyber_policy_session_key)
             .await;
@@ -868,9 +877,9 @@ impl CodexCredentialSelector {
                         },
                     )
                     .is_some();
-                let model_retry = candidates
+                let scoped_retry = candidates
                     .iter()
-                    .filter(|candidate| model_limits.contains_key(candidate.account.id()))
+                    .filter(|candidate| scoped_limits.contains_key(candidate.account.id()))
                     .filter(|candidate| !context.excluded_accounts.contains(candidate.account.id()))
                     .filter(|candidate| {
                         context.account_scope.as_ref().is_none_or(|scope| {
@@ -892,7 +901,7 @@ impl CodexCredentialSelector {
                             .ok()
                     })
                     .min();
-                shortest_retry = minimum_duration(shortest_retry, model_retry);
+                shortest_retry = minimum_duration(shortest_retry, scoped_retry);
                 return if eligible_capacity || shortest_retry.is_some() {
                     Err(CredentialSelectionError::CapacityUnavailable {
                         retry_after: minimum_duration(
@@ -975,6 +984,11 @@ impl CodexCredentialSelector {
                         excluded.insert(account.id().clone());
                         continue;
                     }
+                    // 并发首绑可能改变当前亲和账号，在租约成功后判断图片是否仅借号。
+                    let preserves_session_binding = pinned_account.is_none()
+                        && affinity.bound_account().is_some_and(|id| {
+                            id != account.id() && image_only_exclusions.contains(id)
+                        });
                     let initial_affinity_claim = if !diagnostic
                         && !preserves_session_binding
                         && observed_affinity_account.is_none()

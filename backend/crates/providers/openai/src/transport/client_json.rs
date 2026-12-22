@@ -3,6 +3,7 @@
 use std::time::Instant;
 
 use bytes::Bytes;
+use gateway_protocol::openai::events::retry_after_seconds_from_body;
 use reqwest::header::{CONTENT_TYPE, HeaderValue};
 
 use super::{
@@ -91,7 +92,6 @@ impl CodexBackendClient {
         let set_cookie_headers = response_meta::set_cookie_headers(response.headers());
         let rate_limit_headers = response_meta::rate_limit_headers(response.headers());
         let response_metadata = response_meta::response_metadata(response.headers());
-        let retry_after_seconds = retry_after_seconds(response.headers(), None);
         let transport_metrics = CodexTransportMetrics {
             upstream_headers_ms: Some(upstream_headers_ms),
             http_version: Some(http_version),
@@ -99,6 +99,7 @@ impl CodexBackendClient {
         };
 
         if !status.is_success() {
+            let retry_after_seconds = retry_after_seconds(response.headers(), None);
             let content_type = response
                 .headers()
                 .get(CONTENT_TYPE)
@@ -109,6 +110,8 @@ impl CodexBackendClient {
                 .map_err(CodexClientError::HttpJson)?;
             trace.capture("upstream.error.body", &raw_body);
             let error_body = String::from_utf8_lossy(&raw_body).into_owned();
+            let retry_after_seconds =
+                retry_after_seconds.or_else(|| retry_after_seconds_from_body(&error_body));
             return Err(CodexClientError::Upstream {
                 status,
                 body: error_body,

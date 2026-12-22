@@ -648,12 +648,13 @@ fn positive_u64(value: &Value) -> Option<u64> {
 fn retry_after_seconds_from_rate_limit_message(error: &Value) -> Option<u64> {
     let code = error
         .get("code")
-        .or_else(|| error.get("type"))
-        .and_then(Value::as_str)?;
+        .and_then(Value::as_str)
+        .or_else(|| error.get("type").and_then(Value::as_str))?;
     if !matches!(
         code,
         "rate_limit_exceeded"
             | "rate_limit_reached"
+            | "rate_limit_error"
             | "usage_limit_reached"
             | "workspace_owner_usage_limit_reached"
             | "workspace_member_usage_limit_reached"

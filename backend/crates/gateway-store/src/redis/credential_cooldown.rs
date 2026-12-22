@@ -25,15 +25,18 @@ local limited_ms = tonumber(ARGV[4])
 local clock = redis.call('TIME')
 local now_ms = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
 if current > incoming or until_ms <= now_ms then return 0 end
-if current == incoming then
+-- Operation limits survive credential rotation. Advance the write fence without
+-- shortening the active window. Model limits remain revision-specific.
+if current == incoming or #KEYS == 1 then
   local previous = tonumber(redis.call('HGET', KEYS[1], 'until_ms') or '0')
   local limited = tonumber(redis.call('HGET', KEYS[1], 'rate_limited_until_ms') or '0')
-  if previous >= until_ms and limited >= limited_ms then return 0 end
+  if current == incoming and previous >= until_ms and limited >= limited_ms then return 0 end
   until_ms = math.max(previous, until_ms)
   limited_ms = math.max(limited, limited_ms)
 end
 redis.call('HSET', KEYS[1], 'revision', ARGV[1], 'until_ms', until_ms, 'rate_limited_until_ms', limited_ms)
 redis.call('PEXPIREAT', KEYS[1], until_ms + 60000)
+if #KEYS == 1 then return 1 end
 if limited_ms > now_ms then
   redis.call('ZADD', KEYS[2], limited_ms, ARGV[3])
   local latest = redis.call('ZRANGE', KEYS[2], -1, -1, 'WITHSCORES')
@@ -459,7 +462,7 @@ impl CredentialCooldownRepository for RedisCredentialCooldownRepository {
             "provider_account_id",
             provider_account_id,
         )?;
-        // 账号删除：清除该账号的 account key 与全部 model-scoped key。
+        // 账号删除：清除该账号及其全部作用域的冷却。
         // 用 SCAN 精确匹配命名空间内该账号前缀，避免 KEYS 阻塞。
         let mut connection = self.connection.clone();
         let account_key = self.key(provider_account_id)?;
@@ -658,13 +661,19 @@ impl ProviderCooldownPort for RedisCredentialCooldownRepository {
             let key = self
                 .scoped_key(account, cooldown.scope())
                 .map_err(|_| provider_invalid("scoped cooldown key"))?;
-            let index = self
-                .model_index_key(account)
-                .map_err(|_| provider_invalid("model index key"))?;
-            let written: i64 = Script::new(WRITE_SCOPED)
-                .key(key)
-                .key(index)
-                .key(self.active_model_index_key())
+            let script = Script::new(WRITE_SCOPED);
+            let mut write = script.prepare_invoke();
+            write.key(key);
+            // 只有模型作用域进入管理端模型索引，操作名可能与真实模型同名。
+            if matches!(cooldown.scope(), ProviderCooldownScope::UpstreamModel(_)) {
+                write
+                    .key(
+                        self.model_index_key(account)
+                            .map_err(|_| provider_invalid("model index key"))?,
+                    )
+                    .key(self.active_model_index_key());
+            }
+            let written: i64 = write
                 .arg(revision.get())
                 .arg(DateTime::<Utc>::from(cooldown.until()).timestamp_millis())
                 .arg(cooldown.scope().value())
@@ -749,12 +758,16 @@ impl ProviderCooldownPort for RedisCredentialCooldownRepository {
             let key = self
                 .scoped_key(account_id.as_str(), scope)
                 .map_err(|_| provider_invalid("scoped cooldown key"))?;
-            let index = self
-                .model_index_key(account_id.as_str())
-                .map_err(|_| provider_invalid("model index key"))?;
-            let removed: i64 = Script::new(INVALIDATE_SCRIPT)
-                .key(key)
-                .key(index)
+            let script = Script::new(INVALIDATE_SCRIPT);
+            let mut clear = script.prepare_invoke();
+            clear.key(key);
+            if matches!(scope, ProviderCooldownScope::UpstreamModel(_)) {
+                clear.key(
+                    self.model_index_key(account_id.as_str())
+                        .map_err(|_| provider_invalid("model index key"))?,
+                );
+            }
+            let removed: i64 = clear
                 .arg(revision.get())
                 .arg(scope.value())
                 .invoke_async(&mut self.connection.clone())

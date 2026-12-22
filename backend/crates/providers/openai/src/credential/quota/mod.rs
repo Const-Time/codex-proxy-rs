@@ -24,7 +24,10 @@ use gateway_core::account::{
     QuotaAccessChange, QuotaAccessState, QuotaEvidence, QuotaObservation, QuotaObservationTouch,
     QuotaState, QuotaWriteOutcome,
 };
-use gateway_core::provider_ports::{ProviderCooldown, ProviderCooldownPort};
+use gateway_core::operation::OperationKind;
+use gateway_core::provider_ports::{
+    ProviderCooldown, ProviderCooldownPort, ProviderCooldownScope, ProviderScopedCooldown,
+};
 use gateway_protocol::openai::events::{
     ParsedRateLimits, RateLimitDetails, RateLimitWindow, parse_rate_limit_headers,
 };
@@ -54,7 +57,19 @@ use snapshot::{
     scheduling_signals_from_snapshot,
 };
 
-pub(crate) const DEFAULT_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(60);
+const DEFAULT_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(60);
+pub(crate) const IMAGE_RATE_LIMIT_SCOPE: ProviderCooldownScope =
+    ProviderCooldownScope::Operation(OperationKind::GenerateImage);
+
+pub(crate) fn rate_limit_deadline(
+    observed_at: SystemTime,
+    retry_after: Option<Duration>,
+) -> SystemTime {
+    observed_at
+        .checked_add(retry_after.unwrap_or(DEFAULT_RATE_LIMIT_COOLDOWN))
+        .unwrap_or(observed_at)
+}
+
 pub(crate) const QUOTA_SCHEDULING_TTL: Duration = Duration::from_secs(10 * 60);
 const QUOTA_HYDRATION_FAILURE_TTL: Duration = Duration::from_secs(5);
 const PERIODIC_QUOTA_REFRESH_RETRY_INTERVAL: Duration = Duration::from_secs(30 * 60);
@@ -1077,7 +1092,7 @@ impl CodexCredentialQuotaService {
         Ok(true)
     }
 
-    /// 真实 429 的单一事实入口：写入 Redis 临时限流冷却（`until = now + retry_after`）。
+    /// 账号级 429 写入 Redis 临时限流冷却。
     /// 凭据与额度主窗口（额度重置时间）都不改变——临时限流是独立维度，
     /// 到期由 Redis key 过期自动解除，不污染配额耗尽状态。
     /// 已有更晚的冷却不会被缩短（put_if_later）。
@@ -1087,9 +1102,7 @@ impl CodexCredentialQuotaService {
         retry_after: Option<Duration>,
         observed_at: SystemTime,
     ) -> Result<(), CodexCredentialQuotaError> {
-        let until = observed_at
-            .checked_add(retry_after.unwrap_or(DEFAULT_RATE_LIMIT_COOLDOWN))
-            .unwrap_or(observed_at);
+        let until = rate_limit_deadline(observed_at, retry_after);
         self.cooldowns
             .put_if_later(ProviderCooldown::new(
                 account.id().clone(),
@@ -1103,37 +1116,29 @@ impl CodexCredentialQuotaService {
         Ok(())
     }
 
-    pub(crate) async fn record_turn_limit(
+    pub(crate) async fn record_scoped_limit(
         &self,
         account: &ProviderAccount,
         revision: CredentialRevision,
-        model: &gateway_core::routing::UpstreamModelId,
+        scope: ProviderCooldownScope,
         until: SystemTime,
     ) -> Result<(), gateway_core::provider_ports::ProviderStoreError> {
-        use gateway_core::provider_ports::{ProviderCooldownScope, ProviderScopedCooldown};
-        let scoped = ProviderScopedCooldown::new(
-            account.id().clone(),
-            revision,
-            ProviderCooldownScope::upstream_model(model.clone()),
-            until,
-        )
-        .with_rate_limited_until(Some(until));
+        let scoped = ProviderScopedCooldown::new(account.id().clone(), revision, scope, until)
+            .with_rate_limited_until(Some(until));
         self.cooldowns.put_scoped_if_later(scoped).await?;
         Ok(())
     }
 
-    pub(crate) async fn model_limits(
+    pub(crate) async fn scoped_limits(
         &self,
         accounts: &[ProviderAccount],
-        model: Option<&str>,
+        scope: Option<&ProviderCooldownScope>,
     ) -> BTreeMap<ProviderAccountId, SystemTime> {
-        let Some(model) = model.and_then(|id| gateway_core::routing::UpstreamModelId::new(id).ok())
-        else {
+        let Some(scope) = scope else {
             return BTreeMap::new();
         };
-        let scope = gateway_core::provider_ports::ProviderCooldownScope::upstream_model(model);
         let ids: Vec<_> = accounts.iter().map(|a| a.id().clone()).collect();
-        let results = self.cooldowns.read_scoped_many(&ids, &scope).await;
+        let results = self.cooldowns.read_scoped_many(&ids, scope).await;
         let now = SystemTime::now();
         accounts
             .iter()
@@ -1141,9 +1146,16 @@ impl CodexCredentialQuotaService {
             .filter_map(|(account, result)| {
                 let entry = result.ok()??;
                 let until = entry.rate_limited_until()?;
+                // 图片限流属于同一上游账号。Cookie 写回和 OAuth 续期不会重置它。
+                let revision_applies = match scope {
+                    ProviderCooldownScope::Operation(_) => true,
+                    ProviderCooldownScope::UpstreamModel(_) => {
+                        entry.credential_revision() == account.revision()
+                    }
+                };
                 (entry.account_id() == account.id()
-                    && entry.scope() == &scope
-                    && entry.credential_revision() == account.revision()
+                    && entry.scope() == scope
+                    && revision_applies
                     && until > now)
                     .then(|| (account.id().clone(), until))
             })

@@ -13,6 +13,7 @@ use crate::account::{
     OpaqueProviderData, ProviderAccountId, ProviderAccountStore,
 };
 use crate::identity::ProviderKind;
+use crate::operation::OperationKind;
 use crate::policy::ClientApiKeyId;
 use crate::routing::UpstreamModelId;
 use crate::validation::{IdentifierError, validate_text};
@@ -645,6 +646,8 @@ impl ProviderCooldown {
 pub enum ProviderCooldownScope {
     /// 只阻止同一账号调用指定上游模型。
     UpstreamModel(UpstreamModelId),
+    /// 同一账号的操作共享限流窗口，包含未指定模型的请求。凭据轮换不重置窗口。
+    Operation(OperationKind),
 }
 
 impl ProviderCooldownScope {
@@ -657,6 +660,7 @@ impl ProviderCooldownScope {
     pub const fn kind(&self) -> &'static str {
         match self {
             Self::UpstreamModel(_) => "model",
+            Self::Operation(_) => "operation",
         }
     }
 
@@ -664,6 +668,7 @@ impl ProviderCooldownScope {
     pub fn value(&self) -> &str {
         match self {
             Self::UpstreamModel(model) => model.as_str(),
+            Self::Operation(operation) => operation.as_str(),
         }
     }
 }
@@ -780,7 +785,7 @@ pub trait ProviderCooldownPort: Send + Sync {
         through_revision: CredentialRevision,
     ) -> BoxFuture<'a, Result<bool, ProviderStoreError>>;
 
-    /// 删除账号时清除该账号全部 account/model scope cooldown key。
+    /// 删除账号时清除该账号及所有作用域的 cooldown key。
     /// 生命周期与 credential revision 无关；不要求调用方持有 revision。
     fn clear_all<'a>(
         &'a self,

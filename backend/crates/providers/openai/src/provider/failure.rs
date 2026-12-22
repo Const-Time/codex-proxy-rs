@@ -1,8 +1,10 @@
 //! OpenAI 上游失败分类、恢复决策与稳定错误投影。
 
 use super::*;
+use crate::credential::{IMAGE_RATE_LIMIT_SCOPE, rate_limit_deadline};
 use crate::transport::diagnostics::is_capacity_error;
 use crate::transport::protocol::responses::{UsageLimitWindow, is_replaceable_response_prelude};
+use gateway_core::provider_ports::ProviderCooldownScope;
 
 /// OpenAI 失败对 Smart 账号分数的结构化 reason 闭集。
 ///
@@ -367,7 +369,16 @@ pub(super) async fn apply_failure(
             .record_cyber_policy_failure(context.cyber_policy_scope, account)
             .await;
     }
-    if let Some(account_failure) = failure.account_failure {
+    // 图片生成和编辑共享临时限流。只有账号级故障才应驱逐 Responses 连接。
+    let mut scoped_until = failure.model_rate_limit;
+    if context.image_endpoint
+        && let Some(CodexAccountFailure::RateLimited { retry_after }) = failure.account_failure
+    {
+        scoped_until = Some(rate_limit_deadline(
+            std::time::SystemTime::now(),
+            retry_after,
+        ));
+    } else if let Some(account_failure) = failure.account_failure {
         context
             .client
             .evict_websocket_account(account.id().as_str())
@@ -411,15 +422,24 @@ pub(super) async fn apply_failure(
             }
         }
     }
-    // A turn rejection stays terminal for this request. Only later requests for
-    // the same physical model should skip the affected account.
-    if let (Some(until), Some(model)) = (failure.model_rate_limit, context.upstream_model)
-        && let Err(error) = context
-            .quota
-            .record_turn_limit(account, revision, model, until)
-            .await
-    {
-        tracing::warn!(account_id=%account.id(),error=%error,"Failed to persist OpenAI turn cooldown");
+    // 按本次响应保存 Cookie 后的凭据版本写入，避免新冷却被旧版本过滤。
+    if let Some(until) = scoped_until {
+        let scope = if context.image_endpoint {
+            Some(IMAGE_RATE_LIMIT_SCOPE)
+        } else {
+            context
+                .upstream_model
+                .cloned()
+                .map(ProviderCooldownScope::upstream_model)
+        };
+        if let Some(scope) = scope
+            && let Err(error) = context
+                .quota
+                .record_scoped_limit(account, revision, scope, until)
+                .await
+        {
+            tracing::warn!(account_id=%account.id(),error=%error,"Failed to persist OpenAI scoped cooldown");
+        }
     }
 }
 
@@ -1435,14 +1455,10 @@ pub(super) fn map_upstream_failure(
         websocket_transport_retryable: false,
         websocket_cooldown_hint: failure.retry_after_seconds.map(Duration::from_secs),
         model_rate_limit: (category == CodexFailureCategory::TurnRateLimited).then(|| {
-            let now = std::time::SystemTime::now();
-            now.checked_add(
-                failure
-                    .retry_after_seconds
-                    .map(Duration::from_secs)
-                    .unwrap_or(crate::credential::DEFAULT_RATE_LIMIT_COOLDOWN),
+            rate_limit_deadline(
+                std::time::SystemTime::now(),
+                failure.retry_after_seconds.map(Duration::from_secs),
             )
-            .unwrap_or(now)
         }),
         account_failure: account_failure(
             category,

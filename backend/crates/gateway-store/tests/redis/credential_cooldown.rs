@@ -348,6 +348,117 @@ fn runtime_store(
         gateway_store::redis::RedisCredentialLeaseRepository::new(connection, namespace).unwrap(),
     )
 }
+
+#[tokio::test]
+async fn a_newer_credential_cannot_shorten_an_active_operation_limit() {
+    use gateway_core::operation::OperationKind;
+
+    let Some((repository, _, _)) = repository().await else {
+        return;
+    };
+    let id = ProviderAccountId::new("acct_operation_rotation").unwrap();
+    let scope = ProviderCooldownScope::Operation(OperationKind::GenerateImage);
+    let first = CredentialRevision::new(1).unwrap();
+    let next = first.next().unwrap();
+    let until: SystemTime = millisecond_precision(Utc::now() + Duration::seconds(90)).into();
+    let entry = |revision, until| {
+        ProviderScopedCooldown::new(id.clone(), revision, scope.clone(), until)
+            .with_rate_limited_until(Some(until))
+    };
+    assert!(
+        repository
+            .put_scoped_if_later(entry(first, until))
+            .await
+            .unwrap()
+    );
+    assert!(
+        repository
+            .put_scoped_if_later(entry(next, until - StdDuration::from_secs(30)))
+            .await
+            .unwrap()
+    );
+    assert!(!repository.clear_scoped(&id, &scope, first).await.unwrap());
+    assert_eq!(
+        repository.read_scoped(&id, &scope).await.unwrap(),
+        Some(entry(next, until))
+    );
+}
+
+#[tokio::test]
+async fn operation_cooldown_is_revision_fenced_and_never_indexes_or_clears_a_same_named_model() {
+    use gateway_admin::ports::store::AccountRuntimeStore as _;
+    use gateway_core::operation::OperationKind;
+
+    let Some((repository, connection, namespace)) = repository().await else {
+        return;
+    };
+    let runtime = runtime_store(&repository, connection, &namespace);
+    let id = ProviderAccountId::new("acct_operation_limit").unwrap();
+    let revision = CredentialRevision::new(2).unwrap();
+    let images = ProviderCooldownScope::Operation(OperationKind::GenerateImage);
+    let model = ProviderCooldownScope::upstream_model(
+        gateway_core::routing::UpstreamModelId::new(images.value()).unwrap(),
+    );
+    let until: SystemTime = millisecond_precision(Utc::now() + Duration::seconds(90)).into();
+    let entry = |scope, revision, until| {
+        ProviderScopedCooldown::new(id.clone(), revision, scope, until)
+            .with_rate_limited_until(Some(until))
+    };
+    let limit = entry(images.clone(), revision, until);
+    assert!(repository.put_scoped_if_later(limit.clone()).await.unwrap());
+    assert!(
+        !repository
+            .put_scoped_if_later(entry(
+                images.clone(),
+                CredentialRevision::new(1).unwrap(),
+                until + StdDuration::from_secs(30)
+            ))
+            .await
+            .unwrap()
+    );
+    assert!(repository.read(&id).await.unwrap().is_none());
+    assert!(repository.read_scoped(&id, &model).await.unwrap().is_none());
+    assert!(
+        runtime
+            .active_rate_limits()
+            .await
+            .unwrap()
+            .model_cooldowns
+            .is_empty()
+    );
+    let model_limit = entry(model, revision, until + StdDuration::from_secs(10));
+    assert!(
+        repository
+            .put_scoped_if_later(model_limit.clone())
+            .await
+            .unwrap()
+    );
+    repository.clear(&id, revision).await.unwrap();
+    let mut batch = repository
+        .read_scoped_many(std::slice::from_ref(&id), &images)
+        .await;
+    assert_eq!(batch.pop().unwrap().unwrap(), Some(limit.clone()));
+    assert!(
+        repository
+            .clear_scoped(&id, &images, revision)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        runtime.active_rate_limits().await.unwrap().model_cooldowns[id.as_str()],
+        [model_limit]
+    );
+    assert!(repository.put_scoped_if_later(limit).await.unwrap());
+    assert!(repository.clear_all(&id).await.unwrap());
+    assert!(
+        repository
+            .read_scoped(&id, &images)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 #[tokio::test]
 async fn model_cooldowns_are_visible_in_runtime_without_blocking_the_entire_account() {
     use gateway_admin::ports::store::AccountRuntimeStore as _;

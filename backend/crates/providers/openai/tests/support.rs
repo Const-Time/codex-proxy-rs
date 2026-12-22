@@ -1268,11 +1268,11 @@ pub(crate) fn account_policy() -> gateway_core::account::AccountSelectionPolicy 
     )
 }
 
-/// 内存 `ProviderCooldownPort`：只实现 `read`/`put_if_later`（openai selector
-/// 429 冷却路径用），其余 scope 变体测试不涉及，返回占位。
+/// 内存冷却存储与 Redis 一样区分账号、模型和操作。
 #[derive(Clone, Default)]
 pub(crate) struct MemoryCooldownPort {
-    scoped: Arc<Mutex<BTreeMap<(ProviderAccountId, String), ProviderScopedCooldown>>>,
+    scoped:
+        Arc<Mutex<BTreeMap<(ProviderAccountId, ProviderCooldownScope), ProviderScopedCooldown>>>,
     pub(crate) cooldowns: Arc<Mutex<BTreeMap<ProviderAccountId, ProviderCooldown>>>,
 }
 
@@ -1332,25 +1332,47 @@ impl ProviderCooldownPort for MemoryCooldownPort {
 
     fn clear<'a>(
         &'a self,
-        _account_id: &'a ProviderAccountId,
-        _through_revision: CredentialRevision,
+        account_id: &'a ProviderAccountId,
+        through_revision: CredentialRevision,
     ) -> BoxFuture<'a, Result<bool, ProviderStoreError>> {
-        Box::pin(async { Ok(false) })
+        Box::pin(async move {
+            let mut cooldowns = self.cooldowns.lock().unwrap();
+            if cooldowns
+                .get(account_id)
+                .is_some_and(|entry| entry.credential_revision() <= through_revision)
+            {
+                cooldowns.remove(account_id);
+                return Ok(true);
+            }
+            Ok(false)
+        })
     }
 
     fn put_scoped_if_later(
         &self,
-        entry: ProviderScopedCooldown,
+        mut entry: ProviderScopedCooldown,
     ) -> BoxFuture<'_, Result<bool, ProviderStoreError>> {
         Box::pin(async move {
-            let key = (entry.account_id().clone(), entry.scope().value().to_owned());
+            let key = (entry.account_id().clone(), entry.scope().clone());
             let mut scoped = self.scoped.lock().unwrap();
-            if scoped.get(&key).is_some_and(|old| {
-                old.credential_revision() > entry.credential_revision()
+            if let Some(old) = scoped.get(&key) {
+                if old.credential_revision() > entry.credential_revision()
                     || old.credential_revision() == entry.credential_revision()
                         && old.until() >= entry.until()
-            }) {
-                return Ok(false);
+                {
+                    return Ok(false);
+                }
+                if matches!(entry.scope(), ProviderCooldownScope::Operation(_)) {
+                    entry = ProviderScopedCooldown::new(
+                        entry.account_id().clone(),
+                        entry.credential_revision(),
+                        entry.scope().clone(),
+                        entry.until().max(old.until()),
+                    )
+                    .with_rate_limited_until(
+                        entry.rate_limited_until().max(old.rate_limited_until()),
+                    );
+                }
             }
             scoped.insert(key, entry);
             Ok(true)
@@ -1366,7 +1388,7 @@ impl ProviderCooldownPort for MemoryCooldownPort {
                 .scoped
                 .lock()
                 .unwrap()
-                .get(&(id.clone(), scope.value().to_owned()))
+                .get(&(id.clone(), scope.clone()))
                 .cloned())
         })
     }

@@ -733,6 +733,12 @@ Redis 账号运行信号按 128 个账号分批脚本读取，保留请求次序
 OpenAI 常规调度从冻结授权范围提取账号 ID，由 PostgreSQL 在查询中同时过滤 Provider、启用状态和 ID。
 固定账号诊断只读取目标账号，再由原有诊断规则判断资格。账号级 Redis 冷却读取每批最多 128 项，按输入顺序保留每项错误。
 
+OpenAI 按账号和操作记录独立图片端点的临时限流。生成与编辑共享 `generate_image` 冷却，选号时与账号级冷却一起检查。Cookie 写回和 OAuth 续期不会解除或缩短图片冷却，凭据版本仍用于阻止旧请求覆盖较新的记录。操作冷却与模型冷却使用独立的 Redis 键，只有模型冷却进入管理端模型索引。
+
+图片限流不会清空 Responses 连接池。图片请求因限流借用其他账号时保留原有的健康文本会话绑定。即使冷却已到期或上游指定零等待时间，本轮重试仍按已排除的账号判断借用关系。
+
+请求诊断的 `account.selection` 事件在候选账号的 `blocker` 为 `LocalAvailability` 时记录 `localAvailabilityReason`。账号时段关闭记为 `dispatch_hours_closed`，临时限流记为 `rate_limited` 并附 `rateLimitedUntilUnixMs`。其他情况使用账号状态或凭据错误原因码，省略错误原文。
+
 账号调度租约的释放由 Store 注册的关闭任务监督。关闭先拒绝新申请，等待已发出的申请登记，
 取消本实例持有的请求并停止续租，最多等待 2 秒清理 Redis 成员；其他实例的成员保持不变，失败仍依赖原 TTL。
 仅当图片端点的 `x-codex-active-limit` 为 `image_gen` 或 `imagegen_premium`，且该计量项缺少独立额度头时，

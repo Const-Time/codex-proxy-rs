@@ -754,27 +754,43 @@ impl AccountSelector {
         candidate: &AccountCandidate,
         context: &AccountSelectionContext,
     ) -> Option<AccountSchedulingBlocker> {
+        self.scheduling_blocker_with_reason(candidate, context).0
+    }
+
+    /// 诊断与选号共用相同的判定顺序。只返回稳定原因码，不携带凭据错误原文。
+    pub(crate) fn scheduling_blocker_with_reason(
+        &self,
+        candidate: &AccountCandidate,
+        context: &AccountSelectionContext,
+    ) -> (Option<AccountSchedulingBlocker>, Option<&'static str>) {
+        use AccountSchedulingBlocker as Blocker;
         if context
             .account_scope
             .as_ref()
             .is_some_and(|scope| !scope.allows_at(candidate.account.id(), context.now))
         {
-            return Some(AccountSchedulingBlocker::OutsideClientScope);
+            return (Some(Blocker::OutsideClientScope), None);
         }
         if !candidate.account.dispatch_hours().allows_at(context.now) {
-            return Some(AccountSchedulingBlocker::LocalAvailability);
+            return (
+                Some(Blocker::LocalAvailability),
+                Some("dispatch_hours_closed"),
+            );
         }
         if !context.eligibility.bypasses_local_eligibility() {
-            let status = candidate
+            let projection = candidate
                 .account
-                .status_projection(context.now, candidate.signals.rate_limited_until)
-                .status;
-            if status != AccountStatus::Normal {
-                return Some(AccountSchedulingBlocker::LocalAvailability);
+                .status_projection(context.now, candidate.signals.rate_limited_until);
+            if projection.status != AccountStatus::Normal {
+                let reason = projection.error_reason.map_or(
+                    projection.status.as_str(),
+                    super::AccountErrorReason::as_str,
+                );
+                return (Some(Blocker::LocalAvailability), Some(reason));
             }
         }
         if context.excluded_accounts.contains(candidate.account.id()) {
-            return Some(AccountSchedulingBlocker::Excluded);
+            return (Some(Blocker::Excluded), None);
         }
         if candidate.signals.in_flight
             >= candidate
@@ -782,7 +798,7 @@ impl AccountSelector {
                 .effective_concurrency(context.policy.max_concurrent_per_account())
                 .get()
         {
-            return Some(AccountSchedulingBlocker::ConcurrencyLimit);
+            return (Some(Blocker::ConcurrencyLimit), None);
         }
         if candidate
             .signals
@@ -794,9 +810,9 @@ impl AccountSelector {
                     .is_ok_and(|elapsed| elapsed >= context.policy.request_interval())
             })
         {
-            return Some(AccountSchedulingBlocker::RequestInterval);
+            return (Some(Blocker::RequestInterval), None);
         }
-        None
+        (None, None)
     }
 }
 

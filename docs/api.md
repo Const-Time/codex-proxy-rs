@@ -611,6 +611,12 @@ OAuth start 使用：
 
 当可选账号只因本次模型冷却而无法分配时，HTTP 容量错误可带 `Retry-After`。Responses WebSocket 的 `error` 事件可带 `headers["retry-after"]`。两处均以字符串表示向上取整的等待秒数，最小为 1 秒。普通无可用账号的错误不推断模型等待时间。
 
+OpenAI 的 `/v1/images/generations` 和 `/v1/images/edits` 在同一账号上共享图片临时限流，包括不同型号和未指定型号的请求。图片冷却期间，普通对话和独立搜索仍可使用该账号。账号额度耗尽、凭据失效和调度时段限制仍对所有请求生效。图片冷却不计入 `quota.modelRateLimits`。
+
+上游拒绝图片请求时，网关保留其原始错误响应。后续图片请求若因冷却无法分配账号，容量错误可带剩余等待时间。
+
+OpenAI 的图片、独立搜索和 Messages 端点收到 HTTP 错误时，优先采用有效的 `Retry-After`。缺失或无效时，网关从错误正文的结构化字段或已知限流类型的 `try again in` 提示提取等待时间。毫秒和小数秒向上取整到整秒。
+
 ### OpenAI 身份、额度与状态
 
 - OAuth 文件导入接受 camelCase 与 snake_case 的三个 token 字段，内部统一保存为

@@ -4,8 +4,8 @@ use serde_json::json;
 
 use super::TraceContext;
 use crate::account::{
-    AccountCandidate, AccountSelection, AccountSelectionContext, AccountSelector, RotationStrategy,
-    SMART_SCORE_TOLERANCE, smart_score,
+    AccountCandidate, AccountSelection, AccountSelectionContext, AccountSelector, AccountStatus,
+    RotationStrategy, SMART_SCORE_TOLERANCE, smart_score,
 };
 
 // 单个 trace 事件最多 4 KiB；优先保留实际选中的账号。
@@ -35,11 +35,12 @@ impl TraceContext {
             .take(MAX_CANDIDATES)
             .map(|candidate| {
                 let signals = &candidate.signals;
-                json!({
+                let (blocker, reason) =
+                    AccountSelector.scheduling_blocker_with_reason(candidate, context);
+                let mut observation = json!({
                     "accountId": candidate.account.id().as_str(),
                     "weight": candidate.account.weight().get(),
-                    "blocker": AccountSelector.scheduling_blocker(candidate, context)
-                        .map(|blocker| format!("{blocker:?}")),
+                    "blocker": blocker.map(|blocker| format!("{blocker:?}")),
                     "inFlight": signals.in_flight,
                     "recentRequests": signals.recent_requests,
                     "concurrencyLimit": candidate.account
@@ -53,7 +54,17 @@ impl TraceContext {
                     "smartScore": smart.then(|| smart_score(
                         candidate, context.policy.max_concurrent_per_account()
                     )),
-                })
+                });
+                if let Some(reason) = reason {
+                    observation["localAvailabilityReason"] = json!(reason);
+                    if reason == AccountStatus::RateLimited.as_str()
+                        && let Some(until) = signals.rate_limited_until
+                        && let Ok(duration) = until.duration_since(std::time::UNIX_EPOCH)
+                    {
+                        observation["rateLimitedUntilUnixMs"] = json!(duration.as_millis());
+                    }
+                }
+                observation
             })
             .collect::<Vec<_>>();
         self.record(

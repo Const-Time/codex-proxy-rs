@@ -3,6 +3,7 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use futures::StreamExt;
+use gateway_protocol::openai::events::retry_after_seconds_from_body;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue};
 use reqwest::{Method, Response};
 use serde_json::Value;
@@ -191,6 +192,8 @@ async fn messages_upstream_error(
             Err(error) => return CodexClientError::HttpJson(error),
         };
         let body = String::from_utf8_lossy(&raw).into_owned();
+        let retry_after_seconds =
+            retry_after_seconds.or_else(|| retry_after_seconds_from_body(&body));
         let client_response = Box::new(CodexClientVisibleUpstreamResponse::new(
             status,
             content_type,

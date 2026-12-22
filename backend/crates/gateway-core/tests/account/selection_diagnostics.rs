@@ -1,4 +1,8 @@
-use gateway_core::account::{AccountSelector, RotationStrategy};
+use std::time::{Duration, SystemTime};
+
+use gateway_core::account::{
+    AccountSelector, CredentialState, QuotaEvidence, QuotaState, RotationStrategy,
+};
 use gateway_core::diagnostics::TraceContext;
 use serde_json::json;
 
@@ -89,4 +93,61 @@ fn selection_trace_should_explain_when_all_accounts_are_busy() {
     let data = &snapshot["events"][0]["data"];
     assert!(data["selectedAccountId"].is_null());
     assert_eq!(data["candidates"][0]["blocker"], "ConcurrencyLimit");
+}
+
+#[test]
+fn selection_trace_explains_local_availability_without_logging_credential_details() {
+    let mut context = context(RotationStrategy::Smart);
+    context.now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_006_400);
+    let until = context.now + Duration::from_secs(30);
+    let mut closed = candidate("acct_closed", 0, None);
+    closed.account = closed.account.with_dispatch_hours(
+        serde_json::from_value(json!({
+            "enabled":true, "timeZone":"UTC", "windows":[{"start":"09:00","end":"10:00"}]
+        }))
+        .unwrap(),
+    );
+    closed.signals.rate_limited_until = Some(until);
+    let mut limited = candidate("acct_limited", 0, None);
+    limited.signals.rate_limited_until = Some(until);
+    let mut expired = candidate("acct_expired", 0, None);
+    expired.account = expired.account.with_account_facts(
+        true,
+        CredentialState::Expired,
+        QuotaState::unknown(),
+        None,
+        Some("sensitive upstream description".into()),
+    );
+    let mut exhausted = candidate("acct_exhausted", 0, None);
+    exhausted.account = exhausted.account.with_account_facts(
+        true,
+        CredentialState::Ready,
+        QuotaState::exhausted(QuotaEvidence::ProviderDenied, context.now, None),
+        None,
+        None,
+    );
+    let candidates = [closed, limited, expired, exhausted];
+    let trace = TraceContext::new("req_local_availability");
+    let selection = AccountSelector.select(&candidates, &context);
+    assert!(selection.is_none());
+    trace.account_selection(&candidates, &context, selection.as_ref());
+    let snapshot = trace.snapshot().unwrap();
+    let data = &snapshot["events"][0]["data"];
+    assert!(!data.to_string().contains("sensitive upstream description"));
+    let recorded = data["candidates"].as_array().unwrap();
+    assert_eq!(recorded.len(), candidates.len());
+    for (entry, reason) in recorded.iter().zip([
+        "dispatch_hours_closed",
+        "rate_limited",
+        "credential_expired",
+        "quota_exhausted",
+    ]) {
+        assert_eq!(entry["blocker"], "LocalAvailability");
+        assert_eq!(entry["localAvailabilityReason"], reason);
+        if reason == "rate_limited" {
+            assert_eq!(entry["rateLimitedUntilUnixMs"], 1_700_006_430_000_u64);
+        } else {
+            assert!(entry["rateLimitedUntilUnixMs"].is_null());
+        }
+    }
 }

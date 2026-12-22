@@ -458,6 +458,18 @@ fn retry_after_should_round_milliseconds_up_to_one_second() {
 }
 
 #[test]
+fn retry_after_recognizes_a_messages_limit_type_when_the_code_is_null() {
+    let body = json!({
+        "error": {
+            "code": null,
+            "type": "rate_limit_error",
+            "message": "Please try again in 1.325s."
+        }
+    });
+    assert_eq!(retry_after_seconds_from_body(&body.to_string()), Some(2));
+}
+
+#[test]
 fn retry_after_should_not_infer_retry_from_unrelated_error_message() {
     let body = json!({
         "response": {
